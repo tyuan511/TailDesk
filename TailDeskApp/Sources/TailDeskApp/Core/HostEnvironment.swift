@@ -209,7 +209,14 @@ enum HostEnvironment {
         if !clientID.isEmpty {
             comps.queryItems = [URLQueryItem(name: "client_id", value: clientID)]
         }
-        guard let url = comps.url else {
+        let url: URL?
+        if trimmed.contains(":") && !trimmed.hasPrefix("[") {
+            let q = clientID.isEmpty ? "" : "?client_id=\(clientID)"
+            url = URL(string: "http://[\(trimmed)]:\(port)/health\(q)")
+        } else {
+            url = comps.url
+        }
+        guard let url else {
             return ProbeResult(ok: false, rttMs: nil, error: L10n.t("Invalid host address", "无效的主机地址"), health: nil)
         }
 

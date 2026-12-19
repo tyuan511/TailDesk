@@ -223,11 +223,14 @@ final class HEVCEncoder: @unchecked Sendable {
         }
         let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
         let nowNs = tailDeskUptimeNs()
-        // Dynamic static/motion QP switching with 300ms hysteresis: razor-sharp text when static, smooth when scrolling.
+        // Dynamic static/motion QP switching: razor-sharp text when static, smooth when scrolling.
+        // Bypass the 300ms cooldown for an explicit post-scroll settle pass (dirtyRatio == 0.0)
+        // so stopped text snaps immediately to Quality=0.92, while keeping hysteresis during motion.
         let wantStatic = dirtyRatio < 0.015
         let wantMotion = dirtyRatio > 0.15
+        let settleCrisp = (dirtyRatio == 0.0 && !dynamicStaticMode)
         if (wantStatic && !dynamicStaticMode) || (wantMotion && dynamicStaticMode) {
-            if nowNs &- lastQualitySwitchNs >= 300_000_000 {
+            if settleCrisp || (nowNs &- lastQualitySwitchNs >= 300_000_000) {
                 dynamicStaticMode = wantStatic
                 lastQualitySwitchNs = nowNs
                 let q: Double = (dynamicStaticMode && staticSharp) ? 0.92 : 0.72

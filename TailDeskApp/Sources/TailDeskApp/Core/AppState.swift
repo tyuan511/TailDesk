@@ -42,6 +42,42 @@ final class AppState {
         }
     }
     var hostPrivacyActive: Bool = false
+    var hostAccessPolicy: HostAccessPolicy = .autoAllow {
+        didSet {
+            savePreferences()
+            bridge.setHostGovernance(accessPolicy: hostAccessPolicy, confirmTakeover: confirmSessionTakeover)
+        }
+    }
+    var headlessVirtualDisplay: Bool = true { didSet { savePreferences() } }
+    var showHostControlBar: Bool = true {
+        didSet {
+            savePreferences()
+            syncHostControlBar()
+        }
+    }
+    var confirmSessionTakeover: Bool = true {
+        didSet {
+            savePreferences()
+            bridge.setHostGovernance(accessPolicy: hostAccessPolicy, confirmTakeover: confirmSessionTakeover)
+        }
+    }
+    var hostSessionViewOnly: Bool = false
+    var connectedHostPeerName: String = ""
+    var incomingSessionApproval: PendingSessionApproval?
+    var showQuickConnect: Bool = false
+    var selectedDeviceGroup: String = ""
+    var updateInfo: AppUpdateInfo?
+    var isCheckingUpdate: Bool = false
+    var updateStatusMessage: String?
+
+    struct TakeoverPrompt: Identifiable, Sendable {
+        let id = UUID()
+        let machine: MachineRecord
+        let sessionID: String
+        let activePeerName: String
+    }
+    var takeoverPrompt: TakeoverPrompt?
+
     var launchAtLogin: Bool = LaunchAtLoginManager.isEnabled
     var hostDisplays: [DisplayInfo] = []
     var hostActiveDisplayID: UInt32 = CGMainDisplayID()
@@ -125,6 +161,9 @@ final class AppState {
     private let audioPlayer = AudioPlayerEngine()
     private let speakerMute = SystemAudioMuteController()
     private let privacyShield = PrivacyShield()
+    private let virtualDisplay = VirtualDisplayManager()
+    private let hostControlBar = HostControlBarController()
+    private var pendingApprovalReply: (@Sendable (String) -> Void)?
     private let inputDecoder = JSONDecoder()
     private var pendingSourcePaths: [String: String] = [:]
     private var tempZipPaths: Set<String> = []
@@ -223,6 +262,11 @@ final class AppState {
         audioEnabled = prefs.audioEnabled
         muteHostSpeaker = prefs.muteHostSpeaker
         autoLockOnDisconnect = prefs.autoLockOnDisconnect
+        downloadDir = prefs.downloadDir
+        hostAccessPolicy = prefs.hostAccessPolicy
+        headlessVirtualDisplay = prefs.headlessVirtualDisplay
+        showHostControlBar = prefs.showHostControlBar
+        confirmSessionTakeover = prefs.confirmSessionTakeover
         language = prefs.language
         AppLanguageObserver.shared.apply(prefs.language)
         qualityConfig = prefs.qualityConfig
@@ -239,6 +283,7 @@ final class AppState {
         bridge.setDeviceID(deviceID)
         bridge.setDownloadDir(path: downloadDir)
         bridge.setQuality(qualityConfig)
+        bridge.setHostGovernance(accessPolicy: hostAccessPolicy, confirmTakeover: confirmSessionTakeover)
         wireCallbacks()
 
         if devHostPort == nil {
@@ -285,7 +330,12 @@ final class AppState {
             muteHostSpeaker: muteHostSpeaker,
             autoLockOnDisconnect: autoLockOnDisconnect,
             language: language,
-            qualityConfig: qualityConfig
+            qualityConfig: qualityConfig,
+            downloadDir: downloadDir,
+            hostAccessPolicy: hostAccessPolicy,
+            headlessVirtualDisplay: headlessVirtualDisplay,
+            showHostControlBar: showHostControlBar,
+            confirmSessionTakeover: confirmSessionTakeover
         ))
     }
 
@@ -332,8 +382,42 @@ final class AppState {
             }
         }
 
+        hostControlBar.onToggleViewOnly = { [weak self] in
+            self?.toggleHostViewOnly()
+        }
+        hostControlBar.onTogglePrivacy = { [weak self] in
+            self?.toggleHostPrivacyShield()
+        }
+        hostControlBar.onDisconnect = { [weak self] in
+            self?.disconnectHostPeer()
+        }
+
+        bridge.onHostPeerConnected = { [weak self] peerName, _, viewOnly in
+            Task { @MainActor in
+                guard let self else { return }
+                self.connectedHostPeerName = peerName
+                self.hostSessionViewOnly = viewOnly
+                self.powerAssertions.wakeDisplay()
+                self.syncHostControlBar()
+                if self.devHostPort == nil && self.benchScene == nil {
+                    HostControlBarController.postConnectionNotification(peerName: peerName, viewOnly: viewOnly)
+                }
+            }
+        }
+
+        bridge.onSessionApprovalRequest = { [weak self] reqID, name, devID, viaTS, reply in
+            Task { @MainActor in
+                guard let self else { reply("deny"); return }
+                self.pendingApprovalReply = reply
+                self.incomingSessionApproval = PendingSessionApproval(
+                    id: reqID, clientName: name, clientDeviceID: devID, viaTailscale: viaTS
+                )
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+
         bridge.onAudioFrame = { [weak self] pcm in
-            guard let self, self.isViewingRemote, self.audioEnabled else { return }
+            guard let self, self.isHostRoleActive, self.sessionState == "connected" else { return }
             self.audioPlayer.playPCM16(pcm)
         }
 
@@ -346,6 +430,8 @@ final class AppState {
                 self.appendLog("[\(state)] \(msg)")
                 if state == "connected" {
                     if self.isHostRoleActive {
+                        self.powerAssertions.wakeDisplay()
+                        self.audioPlayer.start()
                         self.startHostCaptureIfNeeded()
                     }
                     self.reconnectTask?.cancel()
@@ -362,22 +448,11 @@ final class AppState {
                         if self.muteHostSpeaker {
                             self.speakerMute.applyMute(true)
                         }
-                    } else if self.isViewingRemote {
-                        self.audioPlayer.start()
-                        self.sendCursorModeToHost()
-                        self.startKeepalive()
-                        let cfg = self.qualityConfig
-                        if let payload = self.encodeQualityConfigJSON(cfg) {
-                            self.bridge.sendControlJSON(payload)
-                        }
-                        if self.desiredRemoteDisplayID != 0 {
-                            self.selectRemoteDisplay(self.desiredRemoteDisplayID)
-                        }
+                        self.syncHostControlBar()
                     }
                 } else if state == "disconnected" || (state == "listening" && wasConnected) {
                     self.clipboardSync.stop()
                     self.cursorMonitor.stop()
-                    self.stopKeepalive()
                     self.audioPlayer.stop()
                     self.speakerMute.restore()
                     self.updatePowerAssertions()
@@ -385,9 +460,16 @@ final class AppState {
                         self.sessionState = self.isHosting ? "listening" : "idle"
                         self.privacyShield.hide()
                         self.hostPrivacyActive = false
+                        self.hostControlBar.hide()
+                        self.connectedHostPeerName = ""
+                        self.hostSessionViewOnly = (self.hostAccessPolicy == .viewOnly)
                         self.injector.releaseAll()
                         self.captureTask?.cancel()
                         self.resetDynamicScale()
+                        if self.virtualDisplay.isActive {
+                            self.virtualDisplay.destroy()
+                            Task { await self.refreshLocalDisplays() }
+                        }
                         if !self.isHosting {
                             self.encoder.invalidate()
                         } else {
@@ -397,13 +479,6 @@ final class AppState {
                         if self.autoLockOnDisconnect {
                             PrivacyShield.lockHostScreen()
                             self.appendLog(L10n.t("Remote disconnected; locked local screen", "远端已断开，已自动锁定本机屏幕"))
-                        }
-                    } else if self.isViewingRemote {
-                        self.remotePrivacyActive = false
-                        self.remoteCursorShape = .arrow
-                        self.decoder.invalidate()
-                        if !self.userInitiatedDisconnect {
-                            self.scheduleReconnect()
                         }
                     }
                 }
@@ -455,7 +530,7 @@ final class AppState {
         }
 
         bridge.onInputJSON = { [weak self] json in
-            guard let self, self.isHostRoleActive, !self.devHostIgnoreInput else { return }
+            guard let self, self.isHostRoleActive, !self.devHostIgnoreInput, !self.hostSessionViewOnly else { return }
             guard let data = json.data(using: .utf8),
                   let ev = try? self.inputDecoder.decode(RemoteInputEvent.self, from: data) else { return }
             self.injector.inject(ev)
@@ -749,7 +824,8 @@ final class AppState {
             }
         }
 
-        // Also collapse same deviceID seen over both LAN IP and Tailscale IP (preferring lower RTT).
+        // Also collapse same deviceID seen over both LAN IP and Tailscale IP (preferring lower RTT),
+        // while preserving alternate IP(s) for seamless multi-path failover!
         var byDevice: [String: DiscoveredHostEntry] = [:]
         var anonymous: [DiscoveredHostEntry] = []
         for entry in bySig.values {
@@ -757,25 +833,124 @@ final class AppState {
                 anonymous.append(entry)
                 continue
             }
-            if let existing = byDevice[entry.deviceID] {
-                if entry.isOnline && !existing.isOnline {
-                    byDevice[entry.deviceID] = entry
-                } else if entry.isOnline == existing.isOnline,
-                          (entry.rttMs ?? 9999) < (existing.rttMs ?? 9999) {
-                    byDevice[entry.deviceID] = entry
+            if var existing = byDevice[entry.deviceID] {
+                let preferIncoming = (entry.isOnline && !existing.isOnline) ||
+                    (entry.isOnline == existing.isOnline && (entry.rttMs ?? 9999) < (existing.rttMs ?? 9999))
+                if preferIncoming {
+                    var merged = entry
+                    if !merged.machine.alternateHosts.contains(existing.host) && existing.host != merged.host {
+                        merged.machine.alternateHosts.append(existing.host)
+                    }
+                    if merged.machine.macAddress.isEmpty { merged.machine.macAddress = existing.machine.macAddress }
+                    if merged.machine.group.isEmpty { merged.machine.group = existing.machine.group }
+                    merged.machine.isFavorite = merged.machine.isFavorite || existing.machine.isFavorite
+                    byDevice[entry.deviceID] = merged
+                } else {
+                    if !existing.machine.alternateHosts.contains(entry.host) && entry.host != existing.host {
+                        existing.machine.alternateHosts.append(entry.host)
+                    }
+                    if existing.machine.macAddress.isEmpty { existing.machine.macAddress = entry.machine.macAddress }
+                    if existing.machine.group.isEmpty { existing.machine.group = entry.machine.group }
+                    existing.machine.isFavorite = existing.machine.isFavorite || entry.machine.isFavorite
+                    byDevice[entry.deviceID] = existing
                 }
             } else {
                 byDevice[entry.deviceID] = entry
             }
         }
 
-        discoveredDevices = (Array(byDevice.values) + anonymous).sorted { lhs, rhs in
+        // Enrich discovered entries with any Tailscale MagicDNS name & saved per-device metadata
+        let savedByHost = Dictionary(uniqueKeysWithValues: machines.map { ("\($0.host):\($0.port)", $0) })
+        let allEntries: [DiscoveredHostEntry] = (Array(byDevice.values) + anonymous).map { raw in
+            var e = raw
+            if let saved = savedByHost[e.id] {
+                e.machine.macAddress = saved.macAddress.isEmpty ? e.machine.macAddress : saved.macAddress
+                e.machine.group = saved.group
+                e.machine.isFavorite = saved.isFavorite
+                e.machine.preferredQuality = saved.preferredQuality
+                e.machine.preferredAudio = saved.preferredAudio
+                e.machine.preferredCaptureShortcuts = saved.preferredCaptureShortcuts
+                e.machine.preferredDisplayID = saved.preferredDisplayID
+                e.machine.matchClientResolution = saved.matchClientResolution
+                for alt in saved.alternateHosts where !alt.isEmpty && alt != e.host && !e.machine.alternateHosts.contains(alt) {
+                    e.machine.alternateHosts.append(alt)
+                }
+            }
+            if let tsPeer = tailscalePeers.first(where: { $0.ip == e.host || e.machine.alternateHosts.contains($0.ip) }),
+               !tsPeer.dnsName.isEmpty, tsPeer.dnsName != e.host, !e.machine.alternateHosts.contains(tsPeer.dnsName) {
+                e.machine.alternateHosts.append(tsPeer.dnsName)
+            }
+            return e
+        }
+
+        discoveredDevices = allEntries.sorted { lhs, rhs in
+            if lhs.machine.isFavorite != rhs.machine.isFavorite { return lhs.machine.isFavorite }
             if lhs.isOnline != rhs.isOnline { return lhs.isOnline }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+
+        // Opportunistically learn LAN MAC addresses via ARP for Wake-on-LAN later.
+        let lanIPsToLearn = discoveredDevices.filter { $0.isOnline && $0.source == "lan" && $0.machine.macAddress.isEmpty }.map { ($0.host, $0.port, $0.name) }
+        if !lanIPsToLearn.isEmpty {
+            Task.detached(priority: .background) { [weak self] in
+                for (ip, port, name) in lanIPsToLearn {
+                    if let mac = WakeOnLAN.lookupARP(ip: ip) {
+                        await MainActor.run {
+                            self?.recordLearnedMAC(mac, forHost: ip, port: port, name: name)
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    func addMachine(name: String, host: String, port: UInt16, pin: String, notes: String) {
+    private func recordLearnedMAC(_ mac: String, forHost host: String, port: UInt16, name: String) {
+        if let idx = machines.firstIndex(where: { $0.host == host && $0.port == port }) {
+            if machines[idx].macAddress.isEmpty {
+                machines[idx].macAddress = mac
+                HostEnvironment.saveMachines(machines)
+                rebuildDiscoveredList()
+            }
+        } else if let idx = discoveredDevices.firstIndex(where: { $0.host == host && $0.port == port }) {
+            discoveredDevices[idx].machine.macAddress = mac
+        }
+    }
+
+    var availableDeviceGroups: [String] {
+        let groups = Set(discoveredDevices.map { $0.machine.group.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        return groups.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    var filteredDiscoveredDevices: [DiscoveredHostEntry] {
+        let g = selectedDeviceGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !g.isEmpty else { return discoveredDevices }
+        if g == "__favorites__" {
+            return discoveredDevices.filter { $0.machine.isFavorite }
+        }
+        return discoveredDevices.filter { $0.machine.group.caseInsensitiveCompare(g) == .orderedSame }
+    }
+
+    func toggleFavorite(for entry: DiscoveredHostEntry) {
+        var m = entry.machine
+        m.isFavorite.toggle()
+        updateMachine(m)
+    }
+
+    func wakeDevice(_ machine: MachineRecord) {
+        guard !machine.macAddress.isEmpty else {
+            errorBanner = L10n.t("No MAC address saved for \(machine.name). Add it in Edit Device first.", "未保存「\(machine.name)」的 MAC 地址，请先在编辑设备中填写。")
+            return
+        }
+        switch WakeOnLAN.wake(macAddress: machine.macAddress, targetIP: machine.host) {
+        case .success:
+            showToast(L10n.t("Sent Wake-on-LAN packet to \(machine.name) (\(machine.macAddress))", "已向 \(machine.name) (\(machine.macAddress)) 发送局域网唤醒包"))
+            appendLog(L10n.t("Sent WoL Magic Packet to \(machine.name) [\(machine.macAddress)]", "已发送 WoL 魔术包至 \(machine.name) [\(machine.macAddress)]"))
+        case .failure(let err):
+            errorBanner = err.message
+        }
+    }
+
+    func addMachine(name: String, host: String, port: UInt16, pin: String, notes: String, macAddress: String = "", group: String = "", alternateHosts: [String] = [], isFavorite: Bool = false) {
         let rec = MachineRecord(
             id: UUID().uuidString,
             name: name.isEmpty ? host : name,
@@ -783,7 +958,11 @@ final class AppState {
             port: port,
             pin: pin,
             notes: notes,
-            lastConnectedAt: nil
+            lastConnectedAt: nil,
+            alternateHosts: alternateHosts,
+            macAddress: macAddress.trimmingCharacters(in: .whitespacesAndNewlines),
+            group: group.trimmingCharacters(in: .whitespacesAndNewlines),
+            isFavorite: isFavorite
         )
         machines.append(rec)
         HostEnvironment.saveMachines(machines)
@@ -860,6 +1039,11 @@ final class AppState {
         lanDiscovery.stopAdvertising()
         privacyShield.hide()
         hostPrivacyActive = false
+        hostControlBar.hide()
+        connectedHostPeerName = ""
+        if virtualDisplay.isActive {
+            virtualDisplay.destroy()
+        }
         speakerMute.restore()
         injector.releaseAll()
         Task { await capture.stop() }
@@ -873,8 +1057,75 @@ final class AppState {
     func toggleHostPrivacyShield() {
         hostPrivacyActive.toggle()
         privacyShield.setActive(hostPrivacyActive)
+        syncHostControlBar()
         if let json = encodeControlJSON(["type": "privacy_state", "enabled": hostPrivacyActive]) {
             bridge.sendControlJSON(json)
+        }
+    }
+
+    func toggleHostViewOnly() {
+        hostSessionViewOnly.toggle()
+        if hostSessionViewOnly {
+            injector.releaseAll()
+        }
+        syncHostControlBar()
+        if let json = encodeControlJSON(["type": "host_policy", "view_only": hostSessionViewOnly]) {
+            bridge.sendControlJSON(json)
+        }
+        appendLog(hostSessionViewOnly
+            ? L10n.t("Host switched session to View-Only", "已将当前被控会话切换为仅限观看（只读）")
+            : L10n.t("Host resumed remote input control", "已恢复当前被控会话的键鼠控制"))
+    }
+
+    func respondToIncomingSessionApproval(_ decision: SessionApprovalDecision) {
+        incomingSessionApproval = nil
+        let reply = pendingApprovalReply
+        pendingApprovalReply = nil
+        switch decision {
+        case .allowFull: reply?("allow")
+        case .allowViewOnly: reply?("view_only")
+        case .deny: reply?("deny")
+        }
+    }
+
+    private func syncHostControlBar() {
+        guard isHosting && sessionState == "connected" && showHostControlBar && devHostPort == nil && benchScene == nil else {
+            hostControlBar.hide()
+            return
+        }
+        let name = connectedHostPeerName.isEmpty ? L10n.t("Remote Mac", "远端 Mac") : connectedHostPeerName
+        hostControlBar.show(peerName: name, viewOnly: hostSessionViewOnly, privacyActive: hostPrivacyActive)
+    }
+
+    func checkForUpdates() {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        updateStatusMessage = L10n.t("Checking GitHub releases…", "正在检查最新版本…")
+        Task { @MainActor [weak self] in
+            let res = await UpdateChecker.checkForUpdates()
+            guard let self else { return }
+            self.isCheckingUpdate = false
+            switch res {
+            case .success(let info):
+                self.updateInfo = info
+                self.updateStatusMessage = info.isUpdateAvailable
+                    ? L10n.t("Update available: v\(info.latestVersion)", "发现新版本：v\(info.latestVersion)")
+                    : L10n.t("Up to date (v\(HostEnvironment.appVersion))", "已是最新版本 (v\(HostEnvironment.appVersion))")
+            case .failure(let err):
+                self.updateStatusMessage = err.message
+            }
+        }
+    }
+
+    func pickDownloadDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = L10n.t("Choose Folder", "选择接收目录")
+        if panel.runModal() == .OK, let url = panel.url {
+            updateDownloadDir(url.path)
+            showToast(L10n.t("Download folder updated", "文件接收目录已更新"))
         }
     }
 
@@ -887,6 +1138,11 @@ final class AppState {
         clipboardSync.stop()
         privacyShield.hide()
         hostPrivacyActive = false
+        hostControlBar.hide()
+        connectedHostPeerName = ""
+        if virtualDisplay.isActive {
+            virtualDisplay.destroy()
+        }
         speakerMute.restore()
         injector.releaseAll()
         Task { await capture.stop() }
@@ -973,10 +1229,19 @@ final class AppState {
                 if hostDisplays.isEmpty {
                     await refreshLocalDisplays()
                 }
+                if hostDisplays.isEmpty && headlessVirtualDisplay && VirtualDisplayManager.isSupported {
+                    if let vid = virtualDisplay.createOrUpdate(logicalWidth: 1920, logicalHeight: 1200, hiDPI: true, refreshRate: 60.0) {
+                        hostActiveDisplayID = vid
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        await refreshLocalDisplays()
+                        appendLog(L10n.t("Created headless virtual display (\(vid))", "无头模式已自动创建虚拟显示器 (\(vid))"))
+                    }
+                }
+                let targetDisplayID = hostDisplays.contains(where: { $0.id == displayID }) ? displayID : (hostDisplays.first?.id ?? displayID)
                 let use10 = cfg.prefer10bit && codecStatus.supports10Bit
                 encoder.requestKeyframe()
                 let dims = try await capture.start(
-                    displayID: displayID,
+                    displayID: targetDisplayID,
                     config: cfg,
                     use10Bit: use10,
                     showsCursor: !hideCursor,
@@ -1178,7 +1443,12 @@ final class AppState {
         openRemoteSession(for: machine, sessionID: sid)
     }
 
-    func openRemoteSession(for machine: MachineRecord, sessionID: String? = nil) {
+    func openRemoteSession(
+        for machine: MachineRecord,
+        sessionID: String? = nil,
+        forceTakeover: Bool = false,
+        initialDisplayID: UInt32? = nil
+    ) {
         let sid = sessionID ?? "\(machine.host):\(machine.port)"
         if sessions[sid] != nil {
             connectingHostKey = nil
@@ -1199,13 +1469,21 @@ final class AppState {
             initialQuality: qualityConfig,
             localCursorEnabled: localCursorEnabled,
             clipboardSyncEnabled: clipboardSyncEnabled,
-            audioEnabled: audioEnabled
+            audioEnabled: audioEnabled,
+            initialDisplayID: initialDisplayID
         )
         session.onLog = { [weak self] line in
             self?.appendLog(line)
         }
-        session.onFileEvent = { [weak self] _, json in
-            self?.handleFileEventJSON(json)
+        session.onFileEvent = { [weak self] sid, json in
+            self?.handleFileEventJSON(json, sessionID: sid, peerName: machine.name)
+        }
+        session.onPersistDevicePrefs = { [weak self] updated in
+            self?.persistPerDevicePreferences(updated)
+        }
+        session.onOpenDisplayInNewWindow = { [weak self] targetMachine, dispID in
+            let extraSID = "\(targetMachine.host):\(targetMachine.port)#display-\(dispID)"
+            self?.openRemoteSession(for: targetMachine, sessionID: extraSID, forceTakeover: false, initialDisplayID: dispID)
         }
         session.onClosed = { [weak self] closedID in
             guard let self else { return }
@@ -1217,7 +1495,7 @@ final class AppState {
         isViewingRemote = true
 
         Task { @MainActor [weak self] in
-            let res = await session.connect()
+            let res = await session.connect(forceTakeover: forceTakeover)
             guard let self else { return }
             self.connectingHostKey = nil
             switch res {
@@ -1230,10 +1508,29 @@ final class AppState {
                 self.isViewingRemote = !self.sessions.isEmpty
                 if err.message == "PAIRING_REQUIRED" {
                     self.pairingMachine = machine
+                } else if err.message.hasPrefix("SESSION_BUSY:") {
+                    let peer = String(err.message.dropFirst("SESSION_BUSY:".count))
+                    self.takeoverPrompt = TakeoverPrompt(machine: machine, sessionID: sid, activePeerName: peer)
                 } else {
                     self.errorBanner = L10n.t("Failed to connect to \(machine.name): \(err)", "连接 \(machine.name) 失败: \(err)")
                 }
             }
+        }
+    }
+
+    func confirmTakeover(_ prompt: TakeoverPrompt) {
+        takeoverPrompt = nil
+        openRemoteSession(for: prompt.machine, sessionID: prompt.sessionID, forceTakeover: true)
+    }
+
+    private func persistPerDevicePreferences(_ updated: MachineRecord) {
+        if let idx = machines.firstIndex(where: { $0.id == updated.id || ($0.host == updated.host && $0.port == updated.port) }) {
+            machines[idx].preferredQuality = updated.preferredQuality
+            machines[idx].preferredAudio = updated.preferredAudio
+            machines[idx].preferredCaptureShortcuts = updated.preferredCaptureShortcuts
+            machines[idx].preferredDisplayID = updated.preferredDisplayID
+            machines[idx].matchClientResolution = updated.matchClientResolution
+            HostEnvironment.saveMachines(machines)
         }
     }
 
@@ -1252,152 +1549,38 @@ final class AppState {
         isViewingRemote = false
     }
 
-    func connect(to machine: MachineRecord, isReconnect: Bool = false) {
-        reconnectTask?.cancel()
-        userInitiatedDisconnect = false
-        activeMachine = machine
-        errorBanner = nil
-        isHostRoleActive = false
-        activeRemoteName = machine.name
-        activeRemoteHost = machine.host
-        if !isReconnect {
-            remoteDisplays = []
-            desiredRemoteDisplayID = 0
-            reconnectAttempt = 0
-            isReconnecting = false
+    /// Unified live diagnostics across either active client session(s) or active host session.
+    var diagnosticStats: SessionStats {
+        if let active = sessions.values.first(where: { $0.isConnected }) ?? sessions.values.first {
+            return active.stats
         }
-        renderFps = 0
-        decodeMeter.reset()
-
-        if !isReconnect, let idx = machines.firstIndex(where: { $0.id == machine.id }) {
-            machines[idx].lastConnectedAt = UInt64(Date().timeIntervalSince1970)
-            HostEnvironment.saveMachines(machines)
-        }
-
-        let host = machine.host
-        let port = machine.port
-        let pin = machine.pin
-        Task {
-            let res = await Task.detached { [bridge] in
-                bridge.connectClient(host: host, port: port, pin: pin)
-            }.value
-            guard !self.userInitiatedDisconnect else { return }
-            switch res {
-            case .success:
-                connectingHostKey = nil
-                isViewingRemote = true
-                bridge.setQuality(qualityConfig)
-                appendLog(isReconnect ? L10n.t("Reconnecting TailLink session to \(machine.name)…", "正在重建与 \(machine.name) 的 TailLink 会话…") : L10n.t("Starting TailLink session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 TailLink 会话"))
-            case .failure(let err):
-                connectingHostKey = nil
-                if err.message == "PAIRING_REQUIRED" && !isReconnect {
-                    isViewingRemote = false
-                    pairingMachine = machine
-                    return
-                }
-                if isReconnect && isViewingRemote {
-                    appendLog(L10n.t("Reconnect failed for \(machine.name): \(err)", "重连 \(machine.name) 失败: \(err)"))
-                    scheduleReconnect()
-                } else {
-                    isViewingRemote = false
-                    errorBanner = L10n.t("Failed to connect to \(machine.name): \(err)", "连接 \(machine.name) 失败: \(err)")
-                }
-            }
-        }
+        return stats
     }
 
-    func disconnectSession() {
-        userInitiatedDisconnect = true
-        connectingHostKey = nil
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        isReconnecting = false
-        reconnectAttempt = 0
-        stopKeepalive()
-        if isViewingRemote && inputControlEnabled {
-            bridge.sendInput(.releaseAll)
+    var diagnosticDecodeMs: Double {
+        if let active = sessions.values.first(where: { $0.isConnected }) ?? sessions.values.first {
+            return active.decodeMs
         }
-        if isViewingRemote {
-            bridge.sendControlJSON("{\"type\":\"bye\"}")
+        return decodeMs
+    }
+
+    var diagnosticRenderFps: Double {
+        if let active = sessions.values.first(where: { $0.isConnected }) ?? sessions.values.first {
+            return active.renderFps
         }
-        isViewingRemote = false
-        activeMachine = nil
-        desiredRemoteDisplayID = 0
-        clipboardSync.stop()
-        audioPlayer.stop()
-        remotePrivacyActive = false
-        remoteCursorShape = .arrow
-        codecStatus.width = 0
-        codecStatus.height = 0
-        decoder.invalidate()
-        bridge.disconnect()
-        remoteDisplays = []
-        sessionState = isHosting ? "listening" : "idle"
-        sessionMessage = L10n.t("Disconnected", "已断开")
+        return renderFps
     }
 
-    private func scheduleReconnect() {
-        guard isViewingRemote, !userInitiatedDisconnect, let machine = activeMachine else { return }
-        reconnectTask?.cancel()
-        reconnectAttempt += 1
-        isReconnecting = true
-        let delay = min(15.0, pow(2.0, Double(min(reconnectAttempt - 1, 4))))
-        sessionMessage = String(format: L10n.t("Connection lost. Reconnecting in %.0fs (attempt %d)…", "网络中断，%.0fs 后自动重连（第 %d 次）…"), delay, reconnectAttempt)
-        appendLog(sessionMessage)
-
-        reconnectTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard let self, !Task.isCancelled, self.isViewingRemote, !self.userInitiatedDisconnect else { return }
-            self.connect(to: machine, isReconnect: true)
+    func updateDownloadDir(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        downloadDir = trimmed
+        try? FileManager.default.createDirectory(atPath: trimmed, withIntermediateDirectories: true)
+        bridge.setDownloadDir(path: trimmed)
+        for s in sessions.values {
+            s.updateDownloadDir(trimmed)
         }
-    }
-
-    private func startKeepalive() {
-        stopKeepalive()
-        keepaliveTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                guard let self, !Task.isCancelled, self.isViewingRemote, self.sessionState == "connected" else { continue }
-                let ts = UInt64(Date().timeIntervalSince1970 * 1000)
-                if let json = self.encodeControlJSON(["type": "ping", "ts_ms": ts]) {
-                    self.bridge.sendControlJSON(json)
-                }
-            }
-        }
-    }
-
-    private func stopKeepalive() {
-        keepaliveTask?.cancel()
-        keepaliveTask = nil
-    }
-
-    func selectRemoteDisplay(_ displayID: UInt32) {
-        activeRemoteDisplayID = displayID
-        desiredRemoteDisplayID = displayID
-        if let json = encodeControlJSON(["type": "select_display", "display_id": displayID]) {
-            bridge.sendControlJSON(json)
-        }
-    }
-
-    func selectRemoteDisplay(atIndex index: Int) {
-        guard remoteDisplays.indices.contains(index) else { return }
-        let target = remoteDisplays[index]
-        selectRemoteDisplay(target.id)
-        showToast(L10n.t("Switched to display \(index + 1): \(target.name)", "已切换至显示器 \(index + 1)：\(target.name)"))
-    }
-
-    func toggleAudio() {
-        audioEnabled.toggle()
-        showToast(audioEnabled ? L10n.t("Remote stereo audio enabled", "已开启远端立体声") : L10n.t("Remote audio muted", "已静音远端声音"))
-    }
-
-    func toggleRemotePrivacyScreen() {
-        let next = !remotePrivacyActive
-        remotePrivacyActive = next
-        if let json = encodeControlJSON(["type": "privacy_screen", "enabled": next]) {
-            bridge.sendControlJSON(json)
-        }
-        showToast(next ? L10n.t("Remote privacy screen enabled", "已开启远端防窥黑屏") : L10n.t("Remote privacy screen disabled", "已关闭远端防窥黑屏"))
+        savePreferences()
     }
 
     func applyQualityPreset(_ preset: QualityPreset) {
@@ -1419,8 +1602,9 @@ final class AppState {
                     encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
                 }
             }
-        } else if isViewingRemote, let str = encodeQualityConfigJSON(cfg) {
-            bridge.sendControlJSON(str)
+        }
+        for session in sessions.values where session.isConnected {
+            session.applyQualityConfig(cfg)
         }
     }
 
@@ -1524,66 +1708,6 @@ final class AppState {
         showToast(cfg.prefer10bit ? L10n.t("10-bit color enabled", "已开启 10-bit 色彩") : L10n.t("Switched to 8-bit color", "已切换为 8-bit 色彩"))
     }
 
-    func toggleInputControl() {
-        if inputControlEnabled {
-            bridge.sendInput(.releaseAll)
-        }
-        inputControlEnabled.toggle()
-    }
-
-    func toggleLocalCursor() {
-        localCursorEnabled.toggle()
-        if !localCursorEnabled {
-            remoteCursorShape = .arrow
-        }
-        if isViewingRemote && sessionState == "connected" {
-            sendCursorModeToHost()
-        }
-        showToast(localCursorEnabled ? L10n.t("Local zero-latency cursor enabled", "已开启本地零延迟光标") : L10n.t("Switched to remote cursor", "已切换为远端画面光标"))
-    }
-
-    func toggleClipboardSync() {
-        clipboardSyncEnabled.toggle()
-        clipboardSync.enabled = clipboardSyncEnabled
-        if clipboardSyncEnabled && sessionState == "connected" {
-            clipboardSync.start()
-        } else if !clipboardSyncEnabled {
-            clipboardSync.stop()
-        }
-        showToast(clipboardSyncEnabled ? L10n.t("Clipboard sync enabled", "双向剪贴板已开启") : L10n.t("Clipboard sync paused", "双向剪贴板已暂停"))
-    }
-
-    func toggleCaptureShortcuts() {
-        captureShortcuts.toggle()
-        showToast(captureShortcuts ? L10n.t("Shortcut capture enabled", "已开启系统快捷键透传") : L10n.t("Shortcut capture disabled", "已关闭系统快捷键透传"))
-    }
-
-    func sendShortcut(keyCode: UInt16, flags: NSEvent.ModifierFlags, label: String? = nil) {
-        guard isViewingRemote, inputControlEnabled else { return }
-        let cgFlags = InputModifierSanitizer.cgFlags(from: flags)
-        bridge.sendInput(.keyDown(keyCode: keyCode, flags: cgFlags))
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(45))
-            self?.bridge.sendInput(.keyUp(keyCode: keyCode, flags: cgFlags))
-            try? await Task.sleep(for: .milliseconds(15))
-            self?.bridge.sendInput(.flagsChanged(keyCode: 0, flags: 0))
-        }
-        if let label {
-            showToast(L10n.t("Sent \(label)", "已发送 \(label)"))
-        }
-    }
-
-    func sendInput(_ event: RemoteInputEvent) {
-        guard isViewingRemote, inputControlEnabled else { return }
-        bridge.sendInput(event)
-    }
-
-    private func sendCursorModeToHost() {
-        if let json = encodeControlJSON(["type": "cursor_mode", "hide_remote": localCursorEnabled]) {
-            bridge.sendControlJSON(json)
-        }
-    }
-
     func showToast(_ message: String) {
         toastTask?.cancel()
         transientToast = message
@@ -1644,6 +1768,68 @@ final class AppState {
         }
     }
 
+    // MARK: - Active File Transfer Routing (Multi-Session + Host)
+
+    var activeTransferTargets: [(id: String, label: String)] {
+        var list: [(id: String, label: String)] = []
+        for s in sessions.values.sorted(by: { $0.machine.name.localizedCaseInsensitiveCompare($1.machine.name) == .orderedAscending }) {
+            if s.isConnected || s.stats.filesOpen {
+                list.append((id: s.id, label: s.machine.name))
+            }
+        }
+        if isHosting && sessionState == "connected" && stats.filesOpen {
+            list.append((id: "__host__", label: L10n.t("Connected Peer (Host)", "已连入的主控端（被控）")))
+        }
+        return list
+    }
+
+    var canTransferFiles: Bool {
+        !activeTransferTargets.isEmpty
+    }
+
+    var selectedTransferTargetID: String = ""
+
+    func resolvedTransferTargetID() -> String? {
+        let targets = activeTransferTargets
+        if let match = targets.first(where: { $0.id == selectedTransferTargetID }) {
+            return match.id
+        }
+        return targets.first?.id
+    }
+
+    func sendFilesToSelectedTarget(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        guard let targetID = resolvedTransferTargetID() else {
+            errorBanner = L10n.t("No active connection available for file transfer.", "当前没有可用的已连接会话用于传输文件。")
+            return
+        }
+        if targetID == "__host__" {
+            sendFiles(urls)
+        } else if let session = sessions[targetID] {
+            session.sendFiles(urls)
+        }
+    }
+
+    func pickAndSendFilesToSelectedTarget() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = L10n.t("Send via TailLink", "通过 TailLink 发送")
+        if panel.runModal() == .OK {
+            sendFilesToSelectedTarget(panel.urls)
+        }
+    }
+
+    func cancelFileTransfer(_ item: FileTransferItem) {
+        if let sid = item.sessionID, let session = sessions[sid] {
+            session.cancelFileTransfer(item.transferID)
+        } else {
+            bridge.cancelFile(transferID: item.transferID)
+        }
+        appendLog(L10n.t("Requested cancel for transfer #\(item.transferID)", "已请求取消文件传输 #\(item.transferID)"))
+    }
+
     func cancelFileTransfer(_ transferID: UInt64) {
         bridge.cancelFile(transferID: transferID)
         appendLog(L10n.t("Requested cancel for transfer #\(transferID)", "已请求取消文件传输 #\(transferID)"))
@@ -1654,7 +1840,21 @@ final class AppState {
             errorBanner = L10n.t("Original file not found. Please drag and drop again.", "找不到原文件，请重新拖拽发送")
             return
         }
-        sendFiles([URL(fileURLWithPath: src)])
+        let resumeOffset = (item.transferredBytes > 0 && item.transferredBytes < item.totalBytes) ? item.transferredBytes : 0
+        if let sid = item.sessionID, let session = sessions[sid] {
+            if resumeOffset > 0 {
+                session.sendFileWithResume(path: src, offset: resumeOffset)
+            } else {
+                session.sendFiles([URL(fileURLWithPath: src)])
+            }
+        } else {
+            if resumeOffset > 0 {
+                pendingSourcePaths[URL(fileURLWithPath: src).lastPathComponent] = src
+                bridge.sendFile(path: src, resumeOffset: resumeOffset)
+            } else {
+                sendFiles([URL(fileURLWithPath: src)])
+            }
+        }
     }
 
     func pickAndSendFiles() {
@@ -1737,9 +1937,108 @@ final class AppState {
             if isHostRoleActive, let en = obj["enabled"] as? Bool {
                 hostPrivacyActive = en
                 privacyShield.setActive(en)
+                syncHostControlBar()
                 if let json = encodeControlJSON(["type": "privacy_state", "enabled": en]) {
                     bridge.sendControlJSON(json)
                 }
+            }
+        case "match_resolution":
+            if isHostRoleActive, let enabled = obj["enabled"] as? Bool {
+                if enabled && VirtualDisplayManager.isSupported {
+                    let w = (obj["width"] as? NSNumber)?.uint32Value ?? 1920
+                    let h = (obj["height"] as? NSNumber)?.uint32Value ?? 1200
+                    let hiDPI = (obj["hidpi"] as? Bool) ?? true
+                    let hz = (obj["refresh_rate"] as? NSNumber)?.doubleValue ?? 60.0
+                    if let vid = virtualDisplay.createOrUpdate(logicalWidth: w, logicalHeight: h, hiDPI: hiDPI, refreshRate: hz) {
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            guard let self else { return }
+                            await self.refreshLocalDisplays()
+                            self.switchHostDisplay(to: vid)
+                            self.sendDisplaysToClient()
+                            self.appendLog(L10n.t("Matched virtual display to \(w)×\(h) (\(hiDPI ? "HiDPI" : "1x"))", "已创建自适应虚拟屏 \(w)×\(h) (\(hiDPI ? "HiDPI" : "1x"))"))
+                        }
+                    }
+                } else if !enabled && virtualDisplay.isActive {
+                    virtualDisplay.destroy()
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        guard let self else { return }
+                        await self.refreshLocalDisplays()
+                        if let primary = self.hostDisplays.first(where: { $0.isPrimary }) ?? self.hostDisplays.first {
+                            self.switchHostDisplay(to: primary.id)
+                            self.sendDisplaysToClient()
+                        }
+                    }
+                }
+            }
+        case "power_action":
+            if isHostRoleActive && !hostSessionViewOnly, let action = obj["action"] as? String {
+                switch action {
+                case "wake_display":
+                    powerAssertions.wakeDisplay()
+                case "lock":
+                    PrivacyShield.lockHostScreen()
+                case "sleep":
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+                    proc.arguments = ["sleepnow"]
+                    try? proc.run()
+                case "restart":
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                    proc.arguments = ["-e", "tell application \"System Events\" to restart"]
+                    try? proc.run()
+                default:
+                    break
+                }
+            }
+        case "volume_adjust":
+            if isHostRoleActive && !hostSessionViewOnly, let delta = (obj["delta"] as? NSNumber)?.floatValue {
+                let next = SystemVolumeController.adjustVolume(by: delta)
+                if let json = encodeControlJSON(["type": "volume_state", "volume": Double(next)]) {
+                    bridge.sendControlJSON(json)
+                }
+            }
+        case "fs_list":
+            if isHostRoleActive {
+                let reqPath = (obj["path"] as? String) ?? "~"
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let res = RemoteFileBrowserHost.listDirectory(path: reqPath)
+                    let entriesData = (try? JSONEncoder().encode(res.entries)) ?? Data("[]".utf8)
+                    let entriesObj = (try? JSONSerialization.jsonObject(with: entriesData)) ?? []
+                    await MainActor.run {
+                        guard let self else { return }
+                        var payload: [String: Any] = [
+                            "type": "fs_list_resp",
+                            "path": res.resolvedPath,
+                            "entries": entriesObj,
+                        ]
+                        if let err = res.error { payload["error"] = err }
+                        if let json = self.encodeControlJSON(payload) {
+                            self.bridge.sendControlJSON(json)
+                        }
+                    }
+                }
+            }
+        case "fs_pull":
+            if isHostRoleActive, let reqPath = obj["path"] as? String {
+                let url = RemoteFileBrowserHost.resolvePath(reqPath)
+                sendFiles([url])
+            }
+        case "fs_mkdir":
+            if isHostRoleActive && !hostSessionViewOnly, let reqPath = obj["path"] as? String {
+                let err = RemoteFileBrowserHost.makeDirectory(at: reqPath)
+                var payload: [String: Any] = ["type": "fs_op_resp"]
+                if let err { payload["error"] = err }
+                if let json = encodeControlJSON(payload) { bridge.sendControlJSON(json) }
+            }
+        case "fs_delete":
+            if isHostRoleActive && !hostSessionViewOnly, let reqPath = obj["path"] as? String {
+                let err = RemoteFileBrowserHost.trashItem(at: reqPath)
+                var payload: [String: Any] = ["type": "fs_op_resp"]
+                if let err { payload["error"] = err }
+                if let json = encodeControlJSON(payload) { bridge.sendControlJSON(json) }
             }
         case "privacy_state":
             if !isHostRoleActive, let en = obj["enabled"] as? Bool {
@@ -1752,50 +2051,64 @@ final class AppState {
         }
     }
 
-    private func handleFileEventJSON(_ json: String) {
+    private func handleFileEventJSON(_ json: String, sessionID: String? = nil, peerName: String? = nil) {
         guard let data = json.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String,
-              let tidNum = obj["transfer_id"] as? NSNumber else { return }
+              let tidNum = (obj["transfer_id"] as? NSNumber) ?? (obj["id"] as? NSNumber) else { return }
         let tid = tidNum.uint64Value
-        let dir = (obj["direction"] as? String) ?? "receive"
-        let name = (obj["file_name"] as? String) ?? "file"
+        let itemID = "\(sessionID ?? "host"):\(tid)"
+        let rawDir = (obj["direction"] as? String) ?? "receive"
+        let dir = (rawDir == "recv") ? "receive" : rawDir
+        let existingItem = transfers.first(where: { $0.id == itemID })
+        let name = (obj["file_name"] as? String) ?? (obj["name"] as? String) ?? existingItem?.fileName ?? "file"
+        let sessionPendingSource = sessionID.flatMap { sessions[$0]?.sourcePathForPendingFile(named: name) }
+        let existingSource = existingItem?.sourcePath ?? sessionPendingSource ?? pendingSourcePaths[name]
 
         if type == "progress" {
-            let sent = (obj["transferred_bytes"] as? NSNumber)?.uint64Value ?? 0
-            let total = (obj["total_bytes"] as? NSNumber)?.uint64Value ?? 0
+            let sent = (obj["transferred_bytes"] as? NSNumber)?.uint64Value
+                ?? (obj["transferred"] as? NSNumber)?.uint64Value ?? 0
+            let total = (obj["total_bytes"] as? NSNumber)?.uint64Value
+                ?? (obj["total"] as? NSNumber)?.uint64Value ?? 0
             let speed = (obj["speed_mbps"] as? NSNumber)?.doubleValue ?? 0
-            let existingSource = transfers.first(where: { $0.id == tid })?.sourcePath ?? pendingSourcePaths[name]
             let item = FileTransferItem(
-                id: tid, direction: dir, fileName: name,
+                id: itemID, transferID: tid, sessionID: sessionID, peerName: peerName ?? existingItem?.peerName,
+                direction: dir, fileName: name,
                 transferredBytes: sent, totalBytes: total, speedMbps: speed,
                 completed: false, verified: false, savedPath: nil, error: nil,
                 sourcePath: existingSource
             )
-            if let idx = transfers.firstIndex(where: { $0.id == tid }) {
+            if let idx = transfers.firstIndex(where: { $0.id == itemID }) {
                 transfers[idx] = item
             } else {
                 transfers.insert(item, at: 0)
             }
-        } else if type == "completed" {
-            let total = (obj["total_bytes"] as? NSNumber)?.uint64Value ?? 0
+        } else if type == "completed" || type == "failed" {
+            let total = (obj["total_bytes"] as? NSNumber)?.uint64Value
+                ?? (obj["total"] as? NSNumber)?.uint64Value
+                ?? existingItem?.totalBytes ?? 0
             let verified = (obj["verified"] as? Bool) ?? false
             let saved = obj["saved_path"] as? String
-            let err = obj["error"] as? String
-            let existingSource = transfers.first(where: { $0.id == tid })?.sourcePath ?? pendingSourcePaths[name]
+            let err = (obj["error"] as? String) ?? (type == "failed" ? L10n.t("Transfer failed", "传输失败") : nil)
+            let transferred = err == nil ? total : (existingItem?.transferredBytes ?? 0)
             let item = FileTransferItem(
-                id: tid, direction: dir, fileName: name,
-                transferredBytes: total, totalBytes: total, speedMbps: 0,
-                completed: true, verified: verified, savedPath: saved, error: err,
+                id: itemID, transferID: tid, sessionID: sessionID, peerName: peerName ?? existingItem?.peerName,
+                direction: dir, fileName: name,
+                transferredBytes: transferred, totalBytes: total, speedMbps: 0,
+                completed: true, verified: err == nil && verified, savedPath: saved, error: err,
                 sourcePath: existingSource
             )
-            if let idx = transfers.firstIndex(where: { $0.id == tid }) {
+            if let idx = transfers.firstIndex(where: { $0.id == itemID }) {
                 transfers[idx] = item
             } else {
                 transfers.insert(item, at: 0)
             }
-            if err == nil, let src = existingSource, tempZipPaths.remove(src) != nil {
-                try? FileManager.default.removeItem(atPath: src)
+            if err == nil {
+                if let sid = sessionID {
+                    sessions[sid]?.cleanupTempZipIfNeeded(path: existingSource)
+                } else if let src = existingSource, tempZipPaths.remove(src) != nil {
+                    try? FileManager.default.removeItem(atPath: src)
+                }
             }
             if let err {
                 appendLog(L10n.t("File transfer failed \(name): \(err)", "文件传输失败 \(name): \(err)"))

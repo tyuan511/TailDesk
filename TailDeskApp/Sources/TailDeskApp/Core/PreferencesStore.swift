@@ -16,6 +16,11 @@ struct AppPreferences: Codable, Sendable {
     var autoLockOnDisconnect: Bool = false
     var language: AppLanguage = .system
     var qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
+    var downloadDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Downloads/TailDesk"
+    var hostAccessPolicy: HostAccessPolicy = .autoAllow
+    var headlessVirtualDisplay: Bool = true
+    var showHostControlBar: Bool = true
+    var confirmSessionTakeover: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case deviceID, trustedDevices
@@ -23,6 +28,8 @@ struct AppPreferences: Codable, Sendable {
         case localCursorEnabled, clipboardSyncEnabled, wifiPacing
         case audioEnabled, muteHostSpeaker, autoLockOnDisconnect, language
         case qualityConfig
+        case downloadDir, hostAccessPolicy, headlessVirtualDisplay
+        case showHostControlBar, confirmSessionTakeover
     }
 
     init(
@@ -39,7 +46,12 @@ struct AppPreferences: Codable, Sendable {
         muteHostSpeaker: Bool = false,
         autoLockOnDisconnect: Bool = false,
         language: AppLanguage = .system,
-        qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
+        qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig(),
+        downloadDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Downloads/TailDesk",
+        hostAccessPolicy: HostAccessPolicy = .autoAllow,
+        headlessVirtualDisplay: Bool = true,
+        showHostControlBar: Bool = true,
+        confirmSessionTakeover: Bool = true
     ) {
         self.deviceID = deviceID
         self.trustedDevices = trustedDevices
@@ -55,6 +67,11 @@ struct AppPreferences: Codable, Sendable {
         self.autoLockOnDisconnect = autoLockOnDisconnect
         self.language = language
         self.qualityConfig = qualityConfig
+        self.downloadDir = downloadDir
+        self.hostAccessPolicy = hostAccessPolicy
+        self.headlessVirtualDisplay = headlessVirtualDisplay
+        self.showHostControlBar = showHostControlBar
+        self.confirmSessionTakeover = confirmSessionTakeover
     }
 
     init(from decoder: Decoder) throws {
@@ -73,6 +90,11 @@ struct AppPreferences: Codable, Sendable {
         autoLockOnDisconnect = try c.decodeIfPresent(Bool.self, forKey: .autoLockOnDisconnect) ?? false
         language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
         qualityConfig = try c.decodeIfPresent(QualityConfig.self, forKey: .qualityConfig) ?? QualityPreset.auto.defaultConfig()
+        downloadDir = try c.decodeIfPresent(String.self, forKey: .downloadDir) ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/Downloads/TailDesk"
+        hostAccessPolicy = try c.decodeIfPresent(HostAccessPolicy.self, forKey: .hostAccessPolicy) ?? .autoAllow
+        headlessVirtualDisplay = try c.decodeIfPresent(Bool.self, forKey: .headlessVirtualDisplay) ?? true
+        showHostControlBar = try c.decodeIfPresent(Bool.self, forKey: .showHostControlBar) ?? true
+        confirmSessionTakeover = try c.decodeIfPresent(Bool.self, forKey: .confirmSessionTakeover) ?? true
     }
 }
 

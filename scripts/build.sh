@@ -66,6 +66,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>TailDesk 需要屏幕录制权限以通过 ScreenCaptureKit 捕获并串流本机画面。</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>TailDesk 需要辅助功能权限以注入远程鼠标、滚轮与键盘控制事件。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>TailDesk 需要麦克风权限以在开启双向语音时将声音透传至远端设备。</string>
 </dict>
 </plist>
 PLIST

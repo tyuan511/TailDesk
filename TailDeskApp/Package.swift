@@ -33,6 +33,8 @@ let package = Package(
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("Network"),
+                .linkedFramework("CoreImage"),
+                .linkedFramework("UserNotifications"),
             ]
         )
     ]

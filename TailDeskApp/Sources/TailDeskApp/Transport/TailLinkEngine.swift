@@ -132,33 +132,155 @@ private final class TLIncomingFile {
     let totalBytes: UInt64
     let expectedSHA256: String
     let saveURL: URL
-    let handle: FileHandle?
+    let tempURL: URL
+    private var handle: FileHandle?
     var receivedBytes: UInt64 = 0
     var hasher = SHA256()
     var lastStatsNs: UInt64 = 0
     let startNs: UInt64
+    var writeError: String?
 
-    init(id: UInt64, name: String, totalBytes: UInt64, sha256: String, dir: String) {
+    init(id: UInt64, name: String, totalBytes: UInt64, sha256: String, dir: String, resumeOffset: UInt64 = 0) {
         self.transferID = id
-        self.fileName = name
+        let sanitized = Self.sanitizeFileName(name, fallbackID: id)
+        self.fileName = sanitized
         self.totalBytes = totalBytes
         self.expectedSHA256 = sha256
         self.startNs = tlNowNs()
         self.lastStatsNs = startNs
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        var target = URL(fileURLWithPath: dir).appendingPathComponent(name)
+        let baseDirURL = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL
+        let partialDir = baseDirURL.appendingPathComponent(".taildesk_partial", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: baseDirURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: partialDir, withIntermediateDirectories: true)
+        } catch {
+            self.writeError = error.localizedDescription
+        }
+        var target = baseDirURL.appendingPathComponent(sanitized).standardizedFileURL
+        if !target.path.hasPrefix(baseDirURL.path + "/") && target.path != baseDirURL.path {
+            target = baseDirURL.appendingPathComponent("file-\(id)")
+        }
         if FileManager.default.fileExists(atPath: target.path) {
             let stem = target.deletingPathExtension().lastPathComponent
             let ext = target.pathExtension
             let suffix = String(id % 10000)
-            target = URL(fileURLWithPath: dir).appendingPathComponent(ext.isEmpty ? "\(stem)-\(suffix)" : "\(stem)-\(suffix).\(ext)")
+            target = baseDirURL.appendingPathComponent(ext.isEmpty ? "\(stem)-\(suffix)" : "\(stem)-\(suffix).\(ext)")
         }
         self.saveURL = target
-        FileManager.default.createFile(atPath: target.path, contents: nil)
-        self.handle = try? FileHandle(forWritingTo: target)
+        let safeSha = sha256.filter { $0.isHexDigit }
+        let partName = safeSha.isEmpty ? ".\(target.lastPathComponent).taildesk-\(id).part" : "\(safeSha.prefix(32)).part"
+        let partURL = partialDir.appendingPathComponent(partName)
+        self.tempURL = partURL
+        if writeError == nil {
+            let fm = FileManager.default
+            if resumeOffset > 0, fm.fileExists(atPath: partURL.path),
+               let attrs = try? fm.attributesOfItem(atPath: partURL.path),
+               let existingSize = (attrs[.size] as? NSNumber)?.uint64Value,
+               existingSize >= resumeOffset,
+               let fh = try? FileHandle(forUpdating: partURL) {
+                do {
+                    try fh.truncate(atOffset: resumeOffset)
+                    try fh.seek(toOffset: 0)
+                    var rem = resumeOffset
+                    while rem > 0 {
+                        let toRead = Int(min(rem, 64 * 1024))
+                        guard let chunk = try fh.read(upToCount: toRead), !chunk.isEmpty else { break }
+                        self.hasher.update(data: chunk)
+                        rem -= UInt64(chunk.count)
+                    }
+                    _ = try fh.seekToEnd()
+                    self.receivedBytes = resumeOffset
+                    self.handle = fh
+                } catch {
+                    try? fh.close()
+                    self.writeError = error.localizedDescription
+                }
+            } else if !fm.createFile(atPath: partURL.path, contents: nil) {
+                self.writeError = L10n.t("Failed to create temp file", "无法创建临时文件")
+            } else {
+                do {
+                    self.handle = try FileHandle(forWritingTo: partURL)
+                } catch {
+                    self.writeError = error.localizedDescription
+                }
+            }
+        }
     }
 
-    func close() { try? handle?.close() }
+    func writeChunk(_ chunk: Data) {
+        guard writeError == nil else { return }
+        guard let h = handle else {
+            writeError = L10n.t("File handle unavailable", "文件句柄不可用")
+            return
+        }
+        do {
+            try h.write(contentsOf: chunk)
+            hasher.update(data: chunk)
+            receivedBytes += UInt64(chunk.count)
+        } catch {
+            writeError = error.localizedDescription
+        }
+    }
+
+    func finalizeAndCommit() -> (verified: Bool, savedPath: String?, error: String?) {
+        if let h = handle {
+            handle = nil
+            do {
+                try h.close()
+            } catch {
+                if writeError == nil { writeError = error.localizedDescription }
+            }
+        }
+        if let err = writeError {
+            try? FileManager.default.removeItem(at: tempURL)
+            return (false, nil, err)
+        }
+        guard receivedBytes == totalBytes else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return (false, nil, L10n.t("Incomplete file (\(receivedBytes)/\(totalBytes) bytes)", "文件不完整 (\(receivedBytes)/\(totalBytes) 字节)"))
+        }
+        let actualSHA = hexSHA256(hasher.finalize())
+        guard actualSHA == expectedSHA256 else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return (false, nil, L10n.t("SHA-256 verification failed", "SHA-256 校验失败"))
+        }
+        var dest = saveURL
+        if FileManager.default.fileExists(atPath: dest.path) {
+            let dirURL = dest.deletingLastPathComponent()
+            let stem = dest.deletingPathExtension().lastPathComponent
+            let ext = dest.pathExtension
+            let tag = UUID().uuidString.prefix(6)
+            dest = dirURL.appendingPathComponent(ext.isEmpty ? "\(stem)-\(tag)" : "\(stem)-\(tag).\(ext)")
+        }
+        do {
+            try FileManager.default.moveItem(at: tempURL, to: dest)
+            return (true, dest.path, nil)
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            return (false, nil, error.localizedDescription)
+        }
+    }
+
+    func abortAndCleanup(keepPartial: Bool = false) {
+        if let h = handle {
+            handle = nil
+            try? h.close()
+        }
+        if !keepPartial {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+    }
+
+    static func sanitizeFileName(_ raw: String, fallbackID: UInt64) -> String {
+        let normalized = raw.replacingOccurrences(of: "\\", with: "/")
+        let base = URL(fileURLWithPath: normalized).lastPathComponent
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.isEmpty || base == "." || base == ".." || base.contains("/") {
+            return "file-\(fallbackID)"
+        }
+        return base
+    }
 }
 
 /// Reusable pre-allocated frame reassembly buffer (eliminates per-frame `malloc` + 350 KB `memset`!).
@@ -435,6 +557,9 @@ final class TailLinkEngine: @unchecked Sendable {
     var onAudioFrame: ((Data) -> Void)?
     var onPairingRequest: ((PendingPairingRequest) -> Void)?
     var onTrustedPeersChanged: (() -> Void)?
+    var onHostPeerConnected: ((String, String, Bool) -> Void)?
+    /// Called on host when `hostAccessPolicyRaw == "ask_every_time"`. Reply with `"allow"`, `"view_only"`, or `"deny"`.
+    var onSessionApprovalRequest: ((String, String, String, Bool, @escaping @Sendable (String) -> Void) -> Void)?
 
     private struct PendingPairSession {
         let requestID: String
@@ -453,6 +578,10 @@ final class TailLinkEngine: @unchecked Sendable {
     private let identity: DeviceIdentityManager
     private let trustStore: TrustedPeerStore
     private var allowLoopbackAutoPair: Bool = false
+    private var hostAccessPolicyRaw: String = "auto_allow"
+    private var confirmSessionTakeover: Bool = false
+    private var activePeerEdPub: String = ""
+    private var activePeerName: String = ""
     private var activePairingCode: ActivePairingCode?
     private var pendingPairSessions: [String: PendingPairSession] = [:]
 
@@ -505,7 +634,12 @@ final class TailLinkEngine: @unchecked Sendable {
     private var txRefreshReqPending: Bool = false
     private var txCancelledFiles: Set<UInt64> = []
     private var txFileTasks: [UInt64: Task<Void, Never>] = [:]
+    private var txFileMeta: [UInt64: (name: String, totalBytes: UInt64)] = [:]
     private var nextTransferID: UInt64 = 1
+    // Dedicated serial disk I/O queue so APFS writes/flushes never stall the UDP ioLoop.
+    private let fileIOQueue = DispatchQueue(label: "com.taildesk.taillink.fileio", qos: .utility)
+    private var fileIOGen: UInt64 = 0
+    private var activeFileGen: UInt64 = 0
 
     // ioThread-local state (ZERO locks on hot path!)
     private var nextFrameID: UInt32 = 1
@@ -553,6 +687,8 @@ final class TailLinkEngine: @unchecked Sendable {
 
     private var lane1RxExpected: UInt32 = 1
     private var lane1OOO: [UInt32: (TLMType, Data)] = [:]
+    private var txPendingFileEnds: [UInt64: UInt32] = [:]
+    // Accessed exclusively on fileIOQueue.
     private var incomingFiles: [UInt64: TLIncomingFile] = [:]
 
     // Reusable 12-slot RX video frame pool (covers 200ms @ 60fps for 120ms WAN + NACK RTT!)
@@ -965,6 +1101,11 @@ final class TailLinkEngine: @unchecked Sendable {
         lock.lock()
         let dList = displays
         let allowLoopback = allowLoopbackAutoPair
+        let policyRaw = hostAccessPolicyRaw
+        let guardTakeover = confirmSessionTakeover
+        let currentlyActive = sessionActive
+        let currentPeerPub = activePeerEdPub
+        let currentPeerName = activePeerName
         lock.unlock()
 
         // Trust check:
@@ -973,6 +1114,7 @@ final class TailLinkEngine: @unchecked Sendable {
         // 3) Local single-Mac `--dev-host` loopback (`127.0.0.1` <-> `127.0.0.1`)
         // 4) Otherwise (unpaired LAN device) -> MANDATORY PAIRING!
         var viaTailscale = false
+        let isLoopbackPeer = allowLoopback && (peerIP == "127.0.0.1" || peerIP == "::1") && (localIP == "127.0.0.1" || localIP == "::1")
         let alreadyTrusted = trustStore.isTrusted(pubKeyB64: req.clientEdPub)
         if alreadyTrusted {
             trustStore.touch(pubKeyB64: req.clientEdPub)
@@ -983,7 +1125,7 @@ final class TailLinkEngine: @unchecked Sendable {
                 let resolvedName = req.clientName.isEmpty ? (tsCheck.hostName ?? clientFP) : req.clientName
                 _ = trustStore.trust(name: resolvedName, pubKeyB64: req.clientEdPub, viaTailscale: true)
                 onTrustedPeersChanged?()
-            } else if allowLoopback && peerIP == "127.0.0.1" && localIP == "127.0.0.1" {
+            } else if isLoopbackPeer {
                 // Single-Mac dev-host loopback test mode only
             } else {
                 return TailLinkConnectResponse(
@@ -1000,6 +1142,65 @@ final class TailLinkEngine: @unchecked Sendable {
                     encrypt: true,
                     error: L10n.t("Pairing required on LAN", "局域网首次连接需要配对")
                 )
+            }
+        }
+
+        let resolvedPeerName = req.clientName.isEmpty ? clientFP : req.clientName
+
+        // Multi-client takeover guard: avoid silently kicking another active controller unless explicitly confirmed.
+        if guardTakeover && currentlyActive && !req.forceTakeover && !currentPeerPub.isEmpty && currentPeerPub != req.clientEdPub {
+            return TailLinkConnectResponse(
+                ok: false,
+                protoVersion: TailLinkSecurity.protocolVersion,
+                pairingRequired: false,
+                sessionID: "",
+                hostName: HostEnvironment.localInfo().hostname,
+                hostEdPub: identity.publicKeyBase64,
+                hostPubKey: "",
+                hostUDPPort: 0,
+                maxPayload: 1172,
+                displays: [],
+                encrypt: true,
+                sessionBusy: true,
+                activePeerName: currentPeerName.isEmpty ? L10n.t("another device", "另一台设备") : currentPeerName,
+                error: "SESSION_BUSY"
+            )
+        }
+
+        // Host access policy: optionally require explicit local confirmation on every incoming connection.
+        var sessionViewOnly = (policyRaw == "view_only")
+        if policyRaw == "ask_every_time", !isLoopbackPeer, let askCB = onSessionApprovalRequest {
+            final class DecisionBox: @unchecked Sendable {
+                var value: String = "deny"
+            }
+            let box = DecisionBox()
+            let sem = DispatchSemaphore(value: 0)
+            let reqID = UUID().uuidString
+            askCB(reqID, resolvedPeerName, clientFP, viaTailscale) { decision in
+                box.value = decision
+                sem.signal()
+            }
+            let waited = sem.wait(timeout: .now() + 25.0)
+            if waited != .success || box.value == "deny" {
+                return TailLinkConnectResponse(
+                    ok: false,
+                    protoVersion: TailLinkSecurity.protocolVersion,
+                    pairingRequired: false,
+                    sessionID: "",
+                    hostName: HostEnvironment.localInfo().hostname,
+                    hostEdPub: identity.publicKeyBase64,
+                    hostPubKey: "",
+                    hostUDPPort: 0,
+                    maxPayload: 1172,
+                    displays: [],
+                    encrypt: true,
+                    error: waited == .success
+                        ? L10n.t("Connection declined by host user", "被控端用户拒绝了本次连接")
+                        : L10n.t("Host approval timed out", "等待被控端确认超时")
+                )
+            }
+            if box.value == "view_only" {
+                sessionViewOnly = true
             }
         }
 
@@ -1045,7 +1246,13 @@ final class TailLinkEngine: @unchecked Sendable {
             )
         }
 
+        lock.lock()
+        activePeerEdPub = req.clientEdPub
+        activePeerName = resolvedPeerName
+        lock.unlock()
+
         startSession(fd: fd, cipher: derivedCipher, tag: tag, ctrlKey: cKey, payloadMTU: mtuPayload, isHost: true, peerLabel: "\(peerIP):\(req.clientUDPPort)")
+        onHostPeerConnected?(resolvedPeerName, clientFP, sessionViewOnly)
         return TailLinkConnectResponse(
             ok: true,
             protoVersion: TailLinkSecurity.protocolVersion,
@@ -1061,13 +1268,21 @@ final class TailLinkEngine: @unchecked Sendable {
             displays: dList,
             encrypt: true,
             viaTailscale: viaTailscale,
+            viewOnly: sessionViewOnly,
             error: nil
         )
     }
 
+    func setHostGovernance(accessPolicyRaw: String, confirmTakeover: Bool) {
+        lock.lock()
+        hostAccessPolicyRaw = accessPolicyRaw
+        confirmSessionTakeover = confirmTakeover
+        lock.unlock()
+    }
+
     // MARK: - Client Lifecycle & Pairing A
 
-    func connectClient(host: String, port: UInt16, pin: String = "", encrypt: Bool? = nil) -> Result<TailLinkConnectResponse, TailDeskError> {
+    func connectClient(host: String, port: UInt16, pin: String = "", encrypt: Bool? = nil, forceTakeover: Bool = false) -> Result<TailLinkConnectResponse, TailDeskError> {
         stopSession()
         lock.lock()
         role = "client"
@@ -1075,7 +1290,8 @@ final class TailLinkEngine: @unchecked Sendable {
         lock.unlock()
         onState?("connecting", L10n.t("Connecting to \(host):\(port) (TailLink)…", "正在连接 \(host):\(port) (TailLink)…"))
 
-        guard let (fd, localUDPPort) = Self.openUDPSocket(connectHost: nil, connectPort: 0) else {
+        let preferIPv6 = host.contains(":")
+        guard let (fd, localUDPPort) = Self.openUDPSocket(connectHost: nil, connectPort: 0, preferIPv6: preferIPv6) else {
             return .failure(TailDeskError(message: L10n.t("Failed to create UDP socket", "无法创建 UDP Socket")))
         }
 
@@ -1093,7 +1309,8 @@ final class TailLinkEngine: @unchecked Sendable {
             clientNonce: clientNonce,
             clientSig: clientSig,
             clientUDPPort: localUDPPort,
-            encrypt: true
+            encrypt: true,
+            forceTakeover: forceTakeover
         )
 
         switch TailLinkSignalingClient.connect(host: host, port: port, request: req) {
@@ -1261,8 +1478,17 @@ final class TailLinkEngine: @unchecked Sendable {
         clipboardMessage.removeAll()
         txLane0Queue.append((.control, Data(#"{"type":"tl_bulk_clip_v1"}"#.utf8)))
         txCancelledFiles.removeAll()
+        txFileMeta.removeAll()
         let q = quality
         lock.unlock()
+
+        let sessionFileGen = fileIOQueue.sync { () -> UInt64 in
+            for (_, f) in incomingFiles { f.abortAndCleanup() }
+            incomingFiles.removeAll()
+            fileIOGen &+= 1
+            return fileIOGen
+        }
+        activeFileGen = sessionFileGen
 
         // Reset ioThread-local state before thread starts.
         nextFrameID = 1
@@ -1274,6 +1500,7 @@ final class TailLinkEngine: @unchecked Sendable {
         txRingByFID.removeAll(keepingCapacity: true)
         txReliableLane0.removeAll()
         txReliableLane1.removeAll()
+        txPendingFileEnds.removeAll()
         lane0RxExpected = 1
         lane0OOO.removeAll()
         lane0FragBuf.removeAll()
@@ -1383,18 +1610,44 @@ final class TailLinkEngine: @unchecked Sendable {
         let ciph = cipher
         let tasks = txFileTasks.values
         txFileTasks.removeAll()
+        let remainingTxMeta = txFileMeta
+        txFileMeta.removeAll()
         running = false
         sessionActive = false
         udpFD = -1
         cipher = nil
         let thread = ioThread
         ioThread = nil
-        let incFiles = Array(incomingFiles.values)
-        incomingFiles.removeAll()
         lock.unlock()
 
         for task in tasks { task.cancel() }
-        for f in incFiles { f.close() }
+        for (tid, meta) in remainingTxMeta {
+            emitFileEvent([
+                "type": "failed",
+                "transfer_id": tid,
+                "direction": "send",
+                "file_name": meta.name,
+                "total_bytes": meta.totalBytes,
+                "error": L10n.t("Disconnected", "连接已断开"),
+            ])
+        }
+        fileIOQueue.async { [weak self] in
+            guard let self else { return }
+            self.fileIOGen &+= 1
+            let aborted = Array(self.incomingFiles.values)
+            self.incomingFiles.removeAll()
+            for f in aborted {
+                f.abortAndCleanup()
+                self.emitFileEvent([
+                    "type": "failed",
+                    "transfer_id": f.transferID,
+                    "direction": "receive",
+                    "file_name": f.fileName,
+                    "total_bytes": f.totalBytes,
+                    "error": L10n.t("Disconnected", "连接已断开"),
+                ])
+            }
+        }
 
         if wasRunning && fd >= 0 {
             // Replay-safe AES-256-GCM encrypted BYE with monotonic sequence number
@@ -1552,16 +1805,23 @@ final class TailLinkEngine: @unchecked Sendable {
         lock.lock()
         txCancelledFiles.insert(transferID)
         let task = txFileTasks.removeValue(forKey: transferID)
+        let meta = txFileMeta.removeValue(forKey: transferID)
         lock.unlock()
         task?.cancel()
         var payload = Data(capacity: 8)
         withUnsafeBytes(of: transferID.littleEndian) { payload.append(contentsOf: $0) }
         enqueueLane1(type: .fileCancel, payload: payload)
-        emitFileEvent([
+        var ev: [String: Any] = [
             "type": "failed",
-            "id": transferID,
+            "transfer_id": transferID,
+            "direction": "send",
             "error": L10n.t("Cancelled", "已取消"),
-        ])
+        ]
+        if let meta {
+            ev["file_name"] = meta.name
+            ev["total_bytes"] = meta.totalBytes
+        }
+        emitFileEvent(ev)
     }
 
     private func fileTransferStatus(tid: UInt64) -> (cancelled: Bool, qDepth: Int) {
@@ -1570,7 +1830,7 @@ final class TailLinkEngine: @unchecked Sendable {
         return (txCancelledFiles.contains(tid), txLane1Queue.count - bulkHead)
     }
 
-    func sendFile(path: String) {
+    func sendFile(path: String, resumeOffset: UInt64 = 0) {
         let url = URL(fileURLWithPath: path)
         guard FileManager.default.fileExists(atPath: path) else { return }
         lock.lock()
@@ -1585,26 +1845,60 @@ final class TailLinkEngine: @unchecked Sendable {
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
                   let totalBytes = (attrs[.size] as? NSNumber)?.uint64Value,
                   let fh = try? FileHandle(forReadingFrom: url) else {
-                self.emitFileEvent(["type": "failed", "id": tid, "error": L10n.t("Cannot read file", "无法读取文件")])
+                self.emitFileEvent([
+                    "type": "failed",
+                    "transfer_id": tid,
+                    "direction": "send",
+                    "file_name": fileName,
+                    "error": L10n.t("Cannot read file", "无法读取文件"),
+                ])
                 return
             }
             defer { try? fh.close() }
 
+            self.lock.withLock {
+                self.txFileMeta[tid] = (fileName, totalBytes)
+            }
+
+            let clampedOffset = min(resumeOffset, totalBytes)
             var hasher = SHA256()
-            while let chunk = try? fh.read(upToCount: 64 * 1024), !chunk.isEmpty {
-                if Task.isCancelled { return }
-                hasher.update(data: chunk)
+            do {
+                while let chunk = try fh.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                    if Task.isCancelled { return }
+                    hasher.update(data: chunk)
+                }
+                try fh.seek(toOffset: clampedOffset)
+            } catch {
+                self.lock.withLock {
+                    self.txFileMeta.removeValue(forKey: tid)
+                    self.txFileTasks.removeValue(forKey: tid)
+                }
+                self.emitFileEvent([
+                    "type": "failed",
+                    "transfer_id": tid,
+                    "direction": "send",
+                    "file_name": fileName,
+                    "total_bytes": totalBytes,
+                    "error": error.localizedDescription,
+                ])
+                return
             }
             let sha = hexSHA256(hasher.finalize())
-            try? fh.seek(toOffset: 0)
 
-            let startMeta: [String: Any] = ["id": tid, "name": fileName, "size": totalBytes, "sha256": sha]
+            let startMeta: [String: Any] = [
+                "id": tid,
+                "name": fileName,
+                "size": totalBytes,
+                "sha256": sha,
+                "offset": clampedOffset,
+            ]
             guard let startJSON = try? JSONSerialization.data(withJSONObject: startMeta) else { return }
             self.enqueueLane1(type: .fileStart, payload: startJSON)
 
-            var sent: UInt64 = 0
+            var sent: UInt64 = clampedOffset
             let startNs = tlNowNs()
             var lastProgNs = startNs
+            var readErr: String?
 
             while !Task.isCancelled {
                 let st = self.fileTransferStatus(tid: tid)
@@ -1613,7 +1907,14 @@ final class TailLinkEngine: @unchecked Sendable {
                     try? await Task.sleep(nanoseconds: 3_000_000)
                     continue
                 }
-                guard let chunk = try? fh.read(upToCount: chunkMTU), !chunk.isEmpty else { break }
+                let chunk: Data
+                do {
+                    guard let next = try fh.read(upToCount: chunkMTU), !next.isEmpty else { break }
+                    chunk = next
+                } catch {
+                    readErr = error.localizedDescription
+                    break
+                }
                 var pkt = Data(capacity: 8 + chunk.count)
                 withUnsafeBytes(of: tid.littleEndian) { pkt.append(contentsOf: $0) }
                 pkt.append(chunk)
@@ -1624,30 +1925,43 @@ final class TailLinkEngine: @unchecked Sendable {
                 if now &- lastProgNs >= 100_000_000 || sent >= totalBytes {
                     lastProgNs = now
                     let secs = max(0.001, Double(now &- startNs) / 1_000_000_000.0)
+                    let newlySent = sent >= clampedOffset ? (sent - clampedOffset) : sent
                     self.emitFileEvent([
                         "type": "progress",
-                        "id": tid,
+                        "transfer_id": tid,
                         "direction": "send",
-                        "name": fileName,
-                        "transferred": sent,
-                        "total": totalBytes,
-                        "speed_mbps": (Double(sent) * 8.0) / (secs * 1_000_000.0),
+                        "file_name": fileName,
+                        "transferred_bytes": sent,
+                        "total_bytes": totalBytes,
+                        "speed_mbps": (Double(newlySent) * 8.0) / (secs * 1_000_000.0),
                     ])
                 }
             }
 
             if Task.isCancelled { return }
+            if let err = readErr ?? (sent != totalBytes ? L10n.t("File size changed during transfer", "传输过程中文件大小发生变化") : nil) {
+                self.lock.withLock {
+                    self.txFileMeta.removeValue(forKey: tid)
+                    self.txFileTasks.removeValue(forKey: tid)
+                }
+                var cancelData = Data(capacity: 8)
+                withUnsafeBytes(of: tid.littleEndian) { cancelData.append(contentsOf: $0) }
+                self.enqueueLane1(type: .fileCancel, payload: cancelData)
+                self.emitFileEvent([
+                    "type": "failed",
+                    "transfer_id": tid,
+                    "direction": "send",
+                    "file_name": fileName,
+                    "total_bytes": totalBytes,
+                    "error": err,
+                ])
+                return
+            }
+
             var endData = Data(capacity: 8)
             withUnsafeBytes(of: tid.littleEndian) { endData.append(contentsOf: $0) }
             self.enqueueLane1(type: .fileEnd, payload: endData)
-            self.emitFileEvent([
-                "type": "completed",
-                "id": tid,
-                "direction": "send",
-                "name": fileName,
-                "total": totalBytes,
-                "verified": true,
-            ])
+            // Completion event is emitted by ioLoop once the peer ACKs fileEnd and all prior chunks.
         }
         lock.lock(); txFileTasks[tid] = task; lock.unlock()
     }
@@ -1853,9 +2167,41 @@ final class TailLinkEngine: @unchecked Sendable {
             let wasRunning = running
             running = false
             sessionActive = false
+            let tasks = Array(txFileTasks.values)
+            txFileTasks.removeAll()
+            let remainingTxMeta = txFileMeta
+            txFileMeta.removeAll()
             let isHosting = signalingServer != nil
             state = isHosting ? "listening" : "disconnected"
             lock.unlock()
+            for task in tasks { task.cancel() }
+            for (tid, meta) in remainingTxMeta {
+                emitFileEvent([
+                    "type": "failed",
+                    "transfer_id": tid,
+                    "direction": "send",
+                    "file_name": meta.name,
+                    "total_bytes": meta.totalBytes,
+                    "error": L10n.t("Disconnected", "连接已断开"),
+                ])
+            }
+            fileIOQueue.async { [weak self] in
+                guard let self else { return }
+                self.fileIOGen &+= 1
+                let aborted = Array(self.incomingFiles.values)
+                self.incomingFiles.removeAll()
+                for f in aborted {
+                    f.abortAndCleanup()
+                    self.emitFileEvent([
+                        "type": "failed",
+                        "transfer_id": f.transferID,
+                        "direction": "receive",
+                        "file_name": f.fileName,
+                        "total_bytes": f.totalBytes,
+                        "error": L10n.t("Disconnected", "连接已断开"),
+                    ])
+                }
+            }
             if wasRunning {
                 onState?(isHosting ? "listening" : "disconnected", L10n.t("Peer disconnected", "远端连接已断开"))
             }
@@ -2331,6 +2677,10 @@ final class TailLinkEngine: @unchecked Sendable {
 
             let seq = lane1TxSeq
             lane1TxSeq &+= 1
+            if type == .fileEnd, payload.count >= 8 {
+                let tid = payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) }
+                txPendingFileEnds[tid] = seq
+            }
             txReliableLane1[seq] = PendingReliable(lane: 1, seq: seq, msgType: type, fragIdx: 0, fragTotal: 1, payload: payload, lastSentNs: now, attempts: 1, inPacer: wifiPacing)
             if wifiPacing {
                 pacerBulkQ.append(.lane1Packet(seq: seq, type: type, flags: kTLFlagLane1, payload: payload))
@@ -2771,6 +3121,35 @@ final class TailLinkEngine: @unchecked Sendable {
                     let rttQ = (minRttMs < 9000 && fastRttMs > 0) ? max(0.0, fastRttMs - minRttMs) : 0.0
                     if rttQ < 20.0 {
                         lane1Cwnd = min(64, lane1Cwnd + 1)
+                    }
+                    if !txPendingFileEnds.isEmpty {
+                        var completedTIDs: [UInt64] = []
+                        for (tid, endSeq) in txPendingFileEnds {
+                            let hasUnackedUpToEnd = txReliableLane1.keys.contains {
+                                Int32(bitPattern: endSeq &- $0) >= 0
+                            }
+                            if !hasUnackedUpToEnd {
+                                completedTIDs.append(tid)
+                            }
+                        }
+                        for tid in completedTIDs {
+                            txPendingFileEnds.removeValue(forKey: tid)
+                            lock.lock()
+                            let cancelled = txCancelledFiles.contains(tid)
+                            let meta = txFileMeta.removeValue(forKey: tid)
+                            txFileTasks.removeValue(forKey: tid)
+                            lock.unlock()
+                            if !cancelled, let meta {
+                                emitFileEvent([
+                                    "type": "completed",
+                                    "transfer_id": tid,
+                                    "direction": "send",
+                                    "file_name": meta.name,
+                                    "total_bytes": meta.totalBytes,
+                                    "verified": true,
+                                ])
+                            }
+                        }
                     }
                 }
             } else {
@@ -3457,48 +3836,94 @@ final class TailLinkEngine: @unchecked Sendable {
                   let name = obj["name"] as? String,
                   let total = (obj["size"] as? NSNumber)?.uint64Value,
                   let sha = obj["sha256"] as? String else { return }
+            let resumeOff = (obj["offset"] as? NSNumber)?.uint64Value ?? 0
             lock.lock(); let dir = downloadDir; lock.unlock()
-            let f = TLIncomingFile(id: tid, name: name, totalBytes: total, sha256: sha, dir: dir)
-            incomingFiles[tid] = f
-            emitFileEvent([
-                "type": "progress", "id": tid, "direction": "recv", "name": name,
-                "transferred": 0, "total": total, "speed_mbps": 0.0,
-            ])
+            let gen = activeFileGen
+            fileIOQueue.async { [weak self] in
+                guard let self, self.fileIOGen == gen else { return }
+                let f = TLIncomingFile(id: tid, name: name, totalBytes: total, sha256: sha, dir: dir, resumeOffset: resumeOff)
+                if let err = f.writeError {
+                    f.abortAndCleanup()
+                    self.emitFileEvent([
+                        "type": "failed",
+                        "transfer_id": tid,
+                        "direction": "receive",
+                        "file_name": f.fileName,
+                        "total_bytes": total,
+                        "error": err,
+                    ])
+                    return
+                }
+                self.incomingFiles[tid] = f
+                self.emitFileEvent([
+                    "type": "progress", "transfer_id": tid, "direction": "receive", "file_name": f.fileName,
+                    "transferred_bytes": f.receivedBytes, "total_bytes": total, "speed_mbps": 0.0,
+                ])
+            }
         case .fileChunk:
             guard data.count >= 8 else { return }
             let tid = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) }
-            guard let f = incomingFiles[tid] else { return }
             let chunk = data.subdata(in: 8..<data.count)
-            try? f.handle?.write(contentsOf: chunk)
-            f.hasher.update(data: chunk)
-            f.receivedBytes += UInt64(chunk.count)
-            let now = tlNowNs()
-            if now &- f.lastStatsNs >= 100_000_000 {
-                f.lastStatsNs = now
-                let secs = max(0.001, Double(now &- f.startNs) / 1_000_000_000.0)
-                emitFileEvent([
-                    "type": "progress", "id": tid, "direction": "recv", "name": f.fileName,
-                    "transferred": f.receivedBytes, "total": f.totalBytes,
-                    "speed_mbps": (Double(f.receivedBytes) * 8.0) / (secs * 1_000_000.0),
-                ])
+            let gen = activeFileGen
+            fileIOQueue.async { [weak self] in
+                guard let self, self.fileIOGen == gen, let f = self.incomingFiles[tid] else { return }
+                f.writeChunk(chunk)
+                let now = tlNowNs()
+                if now &- f.lastStatsNs >= 100_000_000 {
+                    f.lastStatsNs = now
+                    let secs = max(0.001, Double(now &- f.startNs) / 1_000_000_000.0)
+                    self.emitFileEvent([
+                        "type": "progress", "transfer_id": tid, "direction": "receive", "file_name": f.fileName,
+                        "transferred_bytes": f.receivedBytes, "total_bytes": f.totalBytes,
+                        "speed_mbps": (Double(f.receivedBytes) * 8.0) / (secs * 1_000_000.0),
+                    ])
+                }
             }
         case .fileEnd:
             guard data.count >= 8 else { return }
             let tid = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) }
-            guard let f = incomingFiles.removeValue(forKey: tid) else { return }
-            f.close()
-            let verified = hexSHA256(f.hasher.finalize()) == f.expectedSHA256
-            emitFileEvent([
-                "type": "completed", "id": tid, "direction": "recv", "name": f.fileName,
-                "total": f.totalBytes, "verified": verified, "saved_path": f.saveURL.path,
-            ])
+            let gen = activeFileGen
+            fileIOQueue.async { [weak self] in
+                guard let self, self.fileIOGen == gen, let f = self.incomingFiles.removeValue(forKey: tid) else { return }
+                let result = f.finalizeAndCommit()
+                if let err = result.error {
+                    self.emitFileEvent([
+                        "type": "failed",
+                        "transfer_id": tid,
+                        "direction": "receive",
+                        "file_name": f.fileName,
+                        "total_bytes": f.totalBytes,
+                        "verified": false,
+                        "error": err,
+                    ])
+                } else {
+                    self.emitFileEvent([
+                        "type": "completed",
+                        "transfer_id": tid,
+                        "direction": "receive",
+                        "file_name": f.fileName,
+                        "total_bytes": f.totalBytes,
+                        "verified": result.verified,
+                        "saved_path": result.savedPath ?? f.saveURL.path,
+                    ])
+                }
+            }
         case .fileCancel:
             guard data.count >= 8 else { return }
             let tid = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) }
-            if let f = incomingFiles.removeValue(forKey: tid) {
-                f.close()
-                try? FileManager.default.removeItem(at: f.saveURL)
-                emitFileEvent(["type": "failed", "id": tid, "error": L10n.t("Cancelled", "已取消")])
+            let gen = activeFileGen
+            fileIOQueue.async { [weak self] in
+                guard let self, self.fileIOGen == gen, let f = self.incomingFiles.removeValue(forKey: tid) else { return }
+                f.abortAndCleanup(keepPartial: f.receivedBytes > 0)
+                self.emitFileEvent([
+                    "type": "failed",
+                    "transfer_id": tid,
+                    "direction": "receive",
+                    "file_name": f.fileName,
+                    "transferred_bytes": f.receivedBytes,
+                    "total_bytes": f.totalBytes,
+                    "error": L10n.t("Cancelled (resumable)", "已取消（支持断点续传）"),
+                ])
             }
         default:
             break
@@ -3683,8 +4108,10 @@ final class TailLinkEngine: @unchecked Sendable {
 
     // MARK: - Socket Helpers (IPv4 + MagicDNS / Bonjour Hostname Resolution)
 
-    private static func openUDPSocket(connectHost: String?, connectPort: UInt16) -> (Int32, UInt16)? {
-        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    private static func openUDPSocket(connectHost: String?, connectPort: UInt16, preferIPv6: Bool = false) -> (Int32, UInt16)? {
+        let wantV6 = preferIPv6 || (connectHost?.contains(":") == true)
+        let family: Int32 = wantV6 ? AF_INET6 : AF_INET
+        let fd = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return nil }
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
@@ -3695,28 +4122,51 @@ final class TailLinkEngine: @unchecked Sendable {
         var qos: Int32 = 4 // NET_SERVICE_TYPE_VI
         setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &qos, socklen_t(MemoryLayout<Int32>.size))
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr.s_addr = INADDR_ANY
-        let br = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        var localPort: UInt16 = 0
+        if wantV6 {
+            var v6Only: Int32 = 0
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size))
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = 0
+            addr6.sin6_addr = in6addr_any
+            let br = withUnsafePointer(to: &addr6) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
             }
-        }
-        guard br == 0 else { Darwin.close(fd); return nil }
-
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len)
+            guard br == 0 else { Darwin.close(fd); return nil }
+            var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            _ = withUnsafeMutablePointer(to: &addr6) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(fd, $0, &len)
+                }
             }
+            localPort = UInt16(bigEndian: addr6.sin6_port)
+        } else {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr.s_addr = INADDR_ANY
+            let br = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard br == 0 else { Darwin.close(fd); return nil }
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(fd, $0, &len)
+                }
+            }
+            localPort = UInt16(bigEndian: addr.sin_port)
         }
-        let localPort = UInt16(bigEndian: addr.sin_port)
 
         if let host = connectHost, connectPort > 0 {
-            guard connectUDPSocket(fd: fd, host: host, port: connectPort) else {
+            guard connectUDPSocket(fd: fd, host: host, port: connectPort, family: family) else {
                 Darwin.close(fd)
                 return nil
             }
@@ -3724,15 +4174,22 @@ final class TailLinkEngine: @unchecked Sendable {
         return (fd, localPort)
     }
 
-    private static func connectUDPSocket(fd: Int32, host: String, port: UInt16) -> Bool {
+    private static func connectUDPSocket(fd: Int32, host: String, port: UInt16, family: Int32 = AF_UNSPEC) -> Bool {
         var hints = addrinfo()
-        hints.ai_family = AF_INET
+        hints.ai_family = family
         hints.ai_socktype = SOCK_DGRAM
         hints.ai_protocol = IPPROTO_UDP
         var resPtr: UnsafeMutablePointer<addrinfo>?
         let rc = getaddrinfo(host, String(port), &hints, &resPtr)
         guard rc == 0, let first = resPtr else { return false }
         defer { freeaddrinfo(first) }
-        return Darwin.connect(fd, first.pointee.ai_addr, first.pointee.ai_addrlen) == 0
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let ai = cur {
+            if Darwin.connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0 {
+                return true
+            }
+            cur = ai.pointee.ai_next
+        }
+        return false
     }
 }

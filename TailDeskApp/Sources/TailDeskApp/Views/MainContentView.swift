@@ -48,6 +48,13 @@ struct MainContentView: View {
                 if state.selectedSection == .devices {
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button {
+                            state.showQuickConnect = true
+                        } label: {
+                            Label(L10n.t("Quick Connect", "快速连接"), systemImage: "magnifyingglass")
+                        }
+                        .help(L10n.t("Quick Connect (⌘K)", "快速搜索连接 (⌘K)"))
+
+                        Button {
                             Task { await state.refreshTailscaleAndProbes() }
                         } label: {
                             HugeLabel(L10n.t("Refresh", "刷新"), icon: .refresh, size: 15)
@@ -71,8 +78,8 @@ struct MainContentView: View {
             }
         }
         .sheet(isPresented: $showAddSheet) {
-            MachineFormSheet(title: L10n.t("Add Device", "手动添加设备")) { name, host, port, notes in
-                state.addMachine(name: name, host: host, port: port, pin: "", notes: notes)
+            MachineFormSheet(title: L10n.t("Add Device", "手动添加设备")) { name, host, port, notes, mac, group, alts, fav in
+                state.addMachine(name: name, host: host, port: port, pin: "", notes: notes, macAddress: mac, group: group, alternateHosts: alts, isFavorite: fav)
             }
         }
         .sheet(item: $state.editingMachine) { machine in
@@ -81,16 +88,55 @@ struct MainContentView: View {
                 initialName: machine.name,
                 initialHost: machine.host,
                 initialPort: machine.port,
-                initialNotes: machine.notes
-            ) { name, host, port, notes in
+                initialNotes: machine.notes,
+                initialMAC: machine.macAddress,
+                initialGroup: machine.group,
+                initialAlternateHosts: machine.alternateHosts.joined(separator: ", "),
+                initialFavorite: machine.isFavorite
+            ) { name, host, port, notes, mac, group, alts, fav in
                 var updated = machine
                 updated.name = name.isEmpty ? host : name
                 updated.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
                 updated.port = port
                 updated.pin = ""
                 updated.notes = notes
+                updated.macAddress = mac.trimmingCharacters(in: .whitespacesAndNewlines)
+                updated.group = group.trimmingCharacters(in: .whitespacesAndNewlines)
+                updated.alternateHosts = alts
+                updated.isFavorite = fav
                 state.updateMachine(updated)
             }
+        }
+        .sheet(isPresented: $state.showQuickConnect) {
+            QuickConnectSheet(state: state)
+        }
+        .sheet(item: $state.incomingSessionApproval) { req in
+            IncomingSessionApprovalSheet(
+                request: req,
+                onDeny: { state.respondToIncomingSessionApproval(.deny) },
+                onAllowViewOnly: { state.respondToIncomingSessionApproval(.allowViewOnly) },
+                onAllowFull: { state.respondToIncomingSessionApproval(.allowFull) }
+            )
+        }
+        .alert(
+            L10n.t("Session Already Active", "该设备正在被远程控制"),
+            isPresented: Binding(
+                get: { state.takeoverPrompt != nil },
+                set: { if !$0 { state.takeoverPrompt = nil } }
+            ),
+            presenting: state.takeoverPrompt
+        ) { prompt in
+            Button(L10n.t("Cancel", "取消"), role: .cancel) {
+                state.takeoverPrompt = nil
+            }
+            Button(L10n.t("Take Over", "强制接管"), role: .destructive) {
+                state.confirmTakeover(prompt)
+            }
+        } message: { prompt in
+            Text(L10n.t(
+                "\"\(prompt.machine.name)\" is currently controlled by \"\(prompt.activePeerName)\". Taking over will disconnect their session.",
+                "「\(prompt.machine.name)」当前正被「\(prompt.activePeerName)」控制。强制接管将断开对方会话，是否继续？"
+            ))
         }
         .sheet(item: $state.pairingMachine) { machine in
             ClientPairingSheet(state: state, machine: machine) {
@@ -203,6 +249,13 @@ struct MainContentView: View {
                         }
                         Spacer()
                         Button {
+                            state.toggleHostViewOnly()
+                        } label: {
+                            Text(state.hostSessionViewOnly ? L10n.t("Allow Control", "允许操控") : L10n.t("View-Only", "切只读"))
+                        }
+                        .buttonStyle(.glass)
+
+                        Button {
                             state.toggleHostPrivacyShield()
                         } label: {
                             HugeLabel(
@@ -278,14 +331,32 @@ struct MainContentView: View {
                     .frame(maxWidth: .infinity)
                 }
             } else {
+                let groups = state.availableDeviceGroups
+                let hasFavs = state.discoveredDevices.contains(where: { $0.machine.isFavorite })
+                if !groups.isEmpty || hasFavs {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            groupPill(title: L10n.t("All", "全部"), tag: "")
+                            if hasFavs {
+                                groupPill(title: L10n.t("★ Favorites", "★ 收藏"), tag: "__favorites__")
+                            }
+                            ForEach(groups, id: \.self) { g in
+                                groupPill(title: g, tag: g)
+                            }
+                        }
+                    }
+                }
+
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], spacing: 16) {
-                    ForEach(state.discoveredDevices) { entry in
+                    ForEach(state.filteredDiscoveredDevices) { entry in
                         DeviceCard(
                             entry: entry,
                             isConnecting: state.connectingHostKey == entry.id,
                             isSessionOpen: state.sessions[entry.id] != nil,
                             onConnect: { state.requestConnect(to: entry) },
                             onDisconnect: { state.closeSession(id: entry.id) },
+                            onToggleFavorite: { state.toggleFavorite(for: entry) },
+                            onWake: entry.machine.macAddress.isEmpty ? nil : { state.wakeDevice(entry.machine) },
                             onEdit: { state.editingMachine = entry.machine },
                             onDelete: entry.isSaved ? { state.removeMachine(entry.machine) } : nil
                         )
@@ -298,29 +369,55 @@ struct MainContentView: View {
     // MARK: - 2. 传输
 
     private var filesSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let targets = state.activeTransferTargets
+        return VStack(alignment: .leading, spacing: 16) {
             GlassCard {
-                HStack(spacing: 16) {
-                    HugeIconView(.uploadTray, size: 28)
-                        .foregroundStyle(.cyan)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(L10n.t("Drop files or folders here to send", "拖拽文件或文件夹到这里发送"))
-                            .font(.headline)
-                        Text(L10n.t("Downloads: \(state.downloadDir)", "接收目录：\(state.downloadDir)"))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 16) {
+                        HugeIconView(.uploadTray, size: 28)
+                            .foregroundStyle(.cyan)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(L10n.t("Drop files or folders here to send", "拖拽文件或文件夹到这里发送"))
+                                .font(.headline)
+                            Text(L10n.t("Downloads: \(state.downloadDir)", "接收目录：\(state.downloadDir)"))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(L10n.t("Change Folder", "更改目录")) {
+                            state.pickDownloadDirectory()
+                        }
+                        .buttonStyle(.glass)
+                        Button(L10n.t("Open Folder", "打开目录")) {
+                            try? FileManager.default.createDirectory(atPath: state.downloadDir, withIntermediateDirectories: true)
+                            NSWorkspace.shared.open(URL(fileURLWithPath: state.downloadDir))
+                        }
+                        .buttonStyle(.glass)
+                        Button(L10n.t("Choose Files / Folders", "选择文件 / 文件夹")) {
+                            state.pickAndSendFilesToSelectedTarget()
+                        }
+                        .buttonStyle(.glassProminent)
+                        .disabled(!state.canTransferFiles)
                     }
-                    Spacer()
-                    Button(L10n.t("Open Folder", "打开目录")) {
-                        try? FileManager.default.createDirectory(atPath: state.downloadDir, withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(URL(fileURLWithPath: state.downloadDir))
+
+                    if targets.count > 1 {
+                        HStack(spacing: 8) {
+                            Text(L10n.t("Target Session:", "目标连接："))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker(L10n.t("Target Session", "目标连接"), selection: Binding(
+                                get: { state.resolvedTransferTargetID() ?? "" },
+                                set: { state.selectedTransferTargetID = $0 }
+                            )) {
+                                ForEach(targets, id: \.id) { t in
+                                    Text(t.label).tag(t.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: 260, alignment: .leading)
+                        }
                     }
-                    .buttonStyle(.glass)
-                    Button(L10n.t("Choose Files / Folders", "选择文件 / 文件夹")) {
-                        state.pickAndSendFiles()
-                    }
-                    .buttonStyle(.glassProminent)
-                    .disabled(!state.stats.filesOpen)
                 }
             }
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
@@ -328,7 +425,7 @@ struct MainContentView: View {
                     _ = p.loadObject(ofClass: URL.self) { url, _ in
                         guard let url else { return }
                         Task { @MainActor in
-                            state.sendFiles([url])
+                            state.sendFilesToSelectedTarget([url])
                         }
                     }
                 }
@@ -336,7 +433,7 @@ struct MainContentView: View {
             }
 
             if state.transfers.isEmpty {
-                Text(state.stats.filesOpen ? L10n.t("No transfers yet. Paste files with ⌘C / ⌘V inside the viewer to send directly.", "暂无传输记录，支持远程画面内直接 ⌘C / ⌘V 粘贴文件发送。") : L10n.t("Connect to a device to transfer files at high speed.", "连接设备后即可双向高速传输。"))
+                Text(state.canTransferFiles ? L10n.t("No transfers yet. Paste files with ⌘C / ⌘V inside the viewer to send directly.", "暂无传输记录，支持远程画面内直接 ⌘C / ⌘V 粘贴文件发送。") : L10n.t("Connect to a device to transfer files at high speed.", "连接设备后即可双向高速传输。"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -350,13 +447,22 @@ struct MainContentView: View {
                                     .foregroundStyle(item.direction == "send" ? .cyan : .green)
                                 Text(item.fileName)
                                     .font(.callout.weight(.semibold))
+                                if let peer = item.peerName, !peer.isEmpty {
+                                    Text(peer)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                }
                                 Spacer()
                                 if item.completed {
                                     if let err = item.error {
                                         HStack(spacing: 8) {
                                             Text(err).font(.caption).foregroundStyle(.red)
                                             if item.direction == "send", item.sourcePath != nil {
-                                                Button(L10n.t("Retry", "重试")) {
+                                                let canResume = item.transferredBytes > 0 && item.transferredBytes < item.totalBytes
+                                                Button(canResume ? L10n.t("Resume", "断点续传") : L10n.t("Retry", "重试")) {
                                                     state.retryFileTransfer(item)
                                                 }
                                                 .buttonStyle(.glass)
@@ -374,7 +480,7 @@ struct MainContentView: View {
                                             .font(.caption.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                         Button {
-                                            state.cancelFileTransfer(item.id)
+                                            state.cancelFileTransfer(item)
                                         } label: {
                                             HugeIconView(.cancelCircle, size: 15)
                                                 .foregroundStyle(.secondary)
@@ -416,7 +522,19 @@ struct MainContentView: View {
         if state.stats.rttMs > 0 {
             parts.append(String(format: L10n.t("RTT %.0fms", "延迟 %.0fms"), state.stats.rttMs))
         }
-        return parts.isEmpty ? L10n.t("Remote session active (DTLS-SRTP)", "远端会话已建立（DTLS-SRTP 加密）") : parts.joined(separator: " · ")
+        return parts.isEmpty ? L10n.t("Remote session active (TailLink AES-256-GCM)", "远端会话已建立（TailLink AES-256-GCM 加密）") : parts.joined(separator: " · ")
+    }
+
+    private func groupPill(title: String, tag: String) -> some View {
+        let selected = state.selectedDeviceGroup == tag
+        return Button(title) {
+            state.selectedDeviceGroup = tag
+        }
+        .font(.caption.weight(selected ? .semibold : .medium))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(selected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.05), in: Capsule())
+        .buttonStyle(.plain)
     }
 
     private func formatBytes(_ n: UInt64) -> String {
@@ -434,6 +552,8 @@ private struct DeviceCard: View {
     var isSessionOpen: Bool
     var onConnect: () -> Void
     var onDisconnect: () -> Void
+    var onToggleFavorite: () -> Void
+    var onWake: (() -> Void)?
     var onEdit: () -> Void
     var onDelete: (() -> Void)?
 
@@ -447,12 +567,36 @@ private struct DeviceCard: View {
                             Text(entry.name)
                                 .font(.headline)
                                 .lineLimit(1)
+                            if !entry.machine.group.isEmpty {
+                                Text(entry.machine.group)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                            }
                         }
-                        Text("\(entry.host) · \(L10n.sourceLabel(for: entry.source))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 5) {
+                            Text("\(entry.host) · \(L10n.sourceLabel(for: entry.source))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if !entry.machine.alternateHosts.isEmpty {
+                                Text("+\(entry.machine.alternateHosts.count)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.cyan)
+                                    .help(L10n.t("Failover routes: \(entry.machine.alternateHosts.joined(separator: ", "))", "备用故障切换路径：\(entry.machine.alternateHosts.joined(separator: ", "))"))
+                            }
+                        }
                     }
                     Spacer()
+                    Button(action: onToggleFavorite) {
+                        Image(systemName: entry.machine.isFavorite ? "star.fill" : "star")
+                            .font(.caption)
+                            .foregroundStyle(entry.machine.isFavorite ? .yellow : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(entry.machine.isFavorite ? L10n.t("Remove Favorite", "取消收藏") : L10n.t("Favorite", "置顶收藏"))
+
                     if let rtt = entry.rttMs, entry.isOnline {
                         Text(String(format: "%.0f ms", rtt))
                             .font(.caption2.monospacedDigit().weight(.medium))
@@ -467,28 +611,40 @@ private struct DeviceCard: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button(action: onConnect) {
-                        HStack(spacing: 6) {
-                            if isConnecting {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(L10n.t("Connecting…", "连接中…"))
-                            } else if isSessionOpen {
-                                Text(L10n.t("View Window", "查看窗口"))
-                            } else {
-                                Text(L10n.t("Connect", "连接"))
-                            }
+                    if !entry.isOnline, let onWake {
+                        Button(action: onWake) {
+                            Label(L10n.t("Wake (WoL)", "局域网唤醒"), systemImage: "power")
+                                .frame(maxWidth: .infinity)
                         }
-                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.glass)
+                    } else {
+                        Button(action: onConnect) {
+                            HStack(spacing: 6) {
+                                if isConnecting {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text(L10n.t("Connecting…", "连接中…"))
+                                } else if isSessionOpen {
+                                    Text(L10n.t("View Window", "查看窗口"))
+                                } else {
+                                    Text(L10n.t("Connect", "连接"))
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .disabled(!entry.isOnline || isConnecting)
                     }
-                    .buttonStyle(.glassProminent)
-                    .disabled(!entry.isOnline || isConnecting)
 
                     Menu {
                         if isSessionOpen {
                             Button(L10n.t("Disconnect", "断开连接"), role: .destructive, action: onDisconnect)
                             Divider()
                         }
+                        if let onWake {
+                            Button(L10n.t("Wake-on-LAN (WoL)", "发送局域网唤醒包"), action: onWake)
+                        }
+                        Button(entry.machine.isFavorite ? L10n.t("Unfavorite", "取消收藏") : L10n.t("Favorite", "置顶收藏"), action: onToggleFavorite)
                         Button(L10n.t("Edit", "编辑"), action: onEdit)
                         if let onDelete {
                             Button(L10n.t("Delete", "删除"), role: .destructive, action: onDelete)
@@ -510,8 +666,12 @@ private struct MachineFormSheet: View {
     @State private var host: String
     @State private var port: UInt16
     @State private var notes: String
+    @State private var macAddress: String
+    @State private var group: String
+    @State private var alternateHostsText: String
+    @State private var isFavorite: Bool
 
-    var onSave: (String, String, UInt16, String) -> Void
+    var onSave: (String, String, UInt16, String, String, String, [String], Bool) -> Void
 
     init(
         title: String,
@@ -519,13 +679,21 @@ private struct MachineFormSheet: View {
         initialHost: String = "",
         initialPort: UInt16 = 7788,
         initialNotes: String = "",
-        onSave: @escaping (String, String, UInt16, String) -> Void
+        initialMAC: String = "",
+        initialGroup: String = "",
+        initialAlternateHosts: String = "",
+        initialFavorite: Bool = false,
+        onSave: @escaping (String, String, UInt16, String, String, String, [String], Bool) -> Void
     ) {
         self.title = title
         self._name = State(initialValue: initialName)
         self._host = State(initialValue: initialHost)
         self._port = State(initialValue: initialPort)
         self._notes = State(initialValue: initialNotes)
+        self._macAddress = State(initialValue: initialMAC)
+        self._group = State(initialValue: initialGroup)
+        self._alternateHostsText = State(initialValue: initialAlternateHosts)
+        self._isFavorite = State(initialValue: initialFavorite)
         self.onSave = onSave
     }
 
@@ -535,8 +703,12 @@ private struct MachineFormSheet: View {
                 .font(.title2.weight(.bold))
             Form {
                 TextField(L10n.t("Name", "名称"), text: $name, prompt: Text(L10n.t("e.g. Mac mini", "例如 Mac mini")))
-                TextField(L10n.t("IP / Hostname", "IP / 主机名"), text: $host, prompt: Text(L10n.t("LAN or Tailscale IP", "192.168.x.x 或 Tailscale IP")))
+                TextField(L10n.t("IP / Hostname", "IP / 主机名"), text: $host, prompt: Text(L10n.t("LAN, IPv6, Tailscale IP or MagicDNS", "局域网 IP / IPv6 / Tailscale IP 或 MagicDNS")))
+                TextField(L10n.t("Backup Hosts", "备用地址"), text: $alternateHostsText, prompt: Text(L10n.t("Comma-separated failover IPs", "逗号分隔，断线自动故障切换")))
                 TextField(L10n.t("Port", "端口"), value: $port, format: .number.grouping(.never))
+                TextField(L10n.t("MAC (WoL)", "MAC 地址（唤醒）"), text: $macAddress, prompt: Text("AA:BB:CC:DD:EE:FF"))
+                TextField(L10n.t("Group", "设备分组"), text: $group, prompt: Text(L10n.t("e.g. Office / Home", "例如 办公室 / 家里")))
+                Toggle(L10n.t("Pin as Favorite", "置顶收藏"), isOn: $isFavorite)
                 TextField(L10n.t("Notes", "备注"), text: $notes)
             }
             .formStyle(.grouped)
@@ -546,7 +718,11 @@ private struct MachineFormSheet: View {
                 Button(L10n.t("Cancel", "取消")) { dismiss() }
                     .buttonStyle(.glass)
                 Button(L10n.t("Save", "保存")) {
-                    onSave(name, host, port, notes)
+                    let alts = alternateHostsText
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    onSave(name, host, port, notes, macAddress, group, alts, isFavorite)
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)
@@ -554,7 +730,39 @@ private struct MachineFormSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 400)
+        .frame(width: 440)
+    }
+}
+
+private struct IncomingSessionApprovalSheet: View {
+    let request: PendingSessionApproval
+    var onDeny: () -> Void
+    var onAllowViewOnly: () -> Void
+    var onAllowFull: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(L10n.t("Incoming Remote Connection", "收到远程连接请求"))
+                .font(.title2.weight(.bold))
+            Text(L10n.t(
+                "\"\(request.clientName)\" (\(request.clientDeviceID)) wants to connect to this Mac via \(request.viaTailscale ? "Tailscale" : "LAN").",
+                "「\(request.clientName)」(\(request.clientDeviceID)) 正在通过\(request.viaTailscale ? " Tailscale " : "局域网")请求连接此 Mac。"
+            ))
+            .font(.callout)
+            .foregroundStyle(.secondary)
+
+            HStack {
+                Button(L10n.t("Deny", "拒绝"), role: .destructive, action: onDeny)
+                    .buttonStyle(.glass)
+                Spacer()
+                Button(L10n.t("View-Only", "仅允许观看"), action: onAllowViewOnly)
+                    .buttonStyle(.glass)
+                Button(L10n.t("Allow Control", "允许控制"), action: onAllowFull)
+                    .buttonStyle(.glassProminent)
+            }
+        }
+        .padding(22)
+        .frame(width: 430)
     }
 }
 

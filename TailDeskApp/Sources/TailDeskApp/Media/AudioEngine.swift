@@ -528,3 +528,134 @@ final class SystemAudioMuteController {
         AudioObjectSetPropertyData(dev, &addr, 0, nil, size, &val)
     }
 }
+
+/// Reads and adjusts the host Mac's default output volume (`0.0 ... 1.0`) for remote volume controls.
+enum SystemVolumeController {
+    static func defaultOutputDevice() -> AudioObjectID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var devID = AudioObjectID(0)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let rc = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devID)
+        return rc == noErr && devID != 0 ? devID : nil
+    }
+
+    static func getVolume() -> Float? {
+        guard let dev = defaultOutputDevice() else { return nil }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var vol: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        let rc = AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &vol)
+        return rc == noErr ? vol : nil
+    }
+
+    static func setVolume(_ value: Float) {
+        guard let dev = defaultOutputDevice() else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var vol = max(0.0, min(1.0, value))
+        let size = UInt32(MemoryLayout<Float32>.size)
+        AudioObjectSetPropertyData(dev, &addr, 0, nil, size, &vol)
+    }
+
+    static func adjustVolume(by delta: Float) -> Float {
+        let cur = getVolume() ?? 0.5
+        let next = max(0.0, min(1.0, cur + delta))
+        setVolume(next)
+        return next
+    }
+}
+
+/// Captures local Mac microphone input and encodes to hardware AAC-ELD 48kHz stereo 10ms frames
+/// for two-way voice passthrough (client -> host).
+final class MicrophoneCaptureEngine: @unchecked Sendable {
+    var onEncodedPacket: ((Data) -> Void)?
+
+    private let engine = AVAudioEngine()
+    private let encoder = AudioAACELDEncoder()
+    private let lock = NSLock()
+    private var running = false
+    private let targetFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: AudioPCMCodec.sampleRate,
+        channels: AudioPCMCodec.channels,
+        interleaved: false
+    )!
+
+    func start() -> Bool {
+        lock.lock()
+        if running { lock.unlock(); return true }
+        lock.unlock()
+
+        let input = engine.inputNode
+        let hwFmt = input.outputFormat(forBus: 0)
+        guard hwFmt.sampleRate > 0, hwFmt.channelCount > 0 else { return false }
+        let converter = AVAudioConverter(from: hwFmt, to: targetFormat)
+        encoder.reset()
+
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 960, format: hwFmt) { [weak self] buffer, _ in
+            guard let self else { return }
+            let outBuf: AVAudioPCMBuffer
+            if let converter {
+                let ratio = self.targetFormat.sampleRate / max(1.0, hwFmt.sampleRate)
+                let cap = AVAudioFrameCount(max(480, Int((Double(buffer.frameLength) * ratio).rounded(.up)) + 64))
+                guard let converted = AVAudioPCMBuffer(pcmFormat: self.targetFormat, frameCapacity: cap) else { return }
+                var provided = false
+                var err: NSError?
+                let st = converter.convert(to: converted, error: &err) { _, outStatus in
+                    if provided { outStatus.pointee = .noDataNow; return nil }
+                    provided = true
+                    outStatus.pointee = .haveData
+                    return buffer
+                }
+                guard st != .error, converted.frameLength > 0 else { return }
+                outBuf = converted
+            } else {
+                outBuf = buffer
+            }
+
+            let n = Int(outBuf.frameLength)
+            guard n > 0, let chL = outBuf.floatChannelData?[0] else { return }
+            let chR = outBuf.floatChannelData?[1] ?? chL
+            var left = [Float32](repeating: 0, count: n)
+            var right = [Float32](repeating: 0, count: n)
+            for i in 0..<n {
+                left[i] = max(-1.0, min(1.0, chL[i]))
+                right[i] = max(-1.0, min(1.0, chR[i]))
+            }
+            for pkt in self.encoder.encode(left: left, right: right) {
+                self.onEncodedPacket?(pkt)
+            }
+        }
+
+        do {
+            try engine.start()
+            lock.lock(); running = true; lock.unlock()
+            return true
+        } catch {
+            input.removeTap(onBus: 0)
+            return false
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        guard running else { lock.unlock(); return }
+        running = false
+        lock.unlock()
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        encoder.reset()
+    }
+}

@@ -244,6 +244,46 @@ struct SettingsView: View {
 
                 SettingsDivider()
 
+                SettingsRow(
+                    title: L10n.t("Host Access Policy", "被控访问策略"),
+                    subtitle: L10n.t("Choose whether incoming sessions get full control, read-only view, or ask every time", "控制连入设备默认获得完全操控、仅限观看，或每次连接均弹窗确认")
+                ) {
+                    Picker(L10n.t("Host Access Policy", "被控访问策略"), selection: $state.hostAccessPolicy) {
+                        ForEach(HostAccessPolicy.allCases) { p in
+                            Text(p.title).tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 190, alignment: .trailing)
+                }
+
+                SettingsDivider()
+
+                SettingsToggleRow(
+                    title: L10n.t("Floating Host Control Bar", "被控时显示悬浮控制条"),
+                    subtitle: L10n.t("Show a discreet local overlay to switch View-Only or disconnect (hidden from remote stream)", "有设备连入时在屏幕底部显示可拖拽控制条，随时切只读或断开（对远端不可见）"),
+                    isOn: $state.showHostControlBar
+                )
+
+                SettingsDivider()
+
+                SettingsToggleRow(
+                    title: L10n.t("Confirm Session Takeover", "多客户端抢占需确认"),
+                    subtitle: L10n.t("Warn a second device instead of silently disconnecting the active controller", "已有设备控制本机时，另一台设备连入需确认接管，避免静默踢人"),
+                    isOn: $state.confirmSessionTakeover
+                )
+
+                SettingsDivider()
+
+                SettingsToggleRow(
+                    title: L10n.t("Headless Virtual Display", "无头 Mac 自动虚拟屏"),
+                    subtitle: L10n.t("Create a HiDPI CGVirtualDisplay automatically when no physical monitor is connected", "Mac mini 无显示器或合盖时自动创建 HiDPI 虚拟屏以保证正常采集"),
+                    isOn: $state.headlessVirtualDisplay
+                )
+
+                SettingsDivider()
+
                 SettingsToggleRow(
                     title: L10n.t("Mute Host Speakers", "被控期间静音本机"),
                     subtitle: L10n.t("Automatically mute local speakers during remote sessions", "有设备连入时自动静音本机扬声器"),
@@ -262,7 +302,7 @@ struct SettingsView: View {
 
                 SettingsToggleRow(
                     title: L10n.t("Lock Screen on Disconnect", "断开后自动锁屏"),
-                    subtitle: L10n.t("Immediately lock this Mac when the remote session ends", "远端结束连接后立即锁定本机屏幕"),
+                    subtitle: L10n.t("Immediately lock this Mac when the remote session ends (Note: macOS blocks ScreenCaptureKit & CGEvent on the Lock Screen — you must unlock physically before reconnecting)", "远端断开后立即锁屏（注意：macOS 禁止普通应用在锁屏界面采集和输入密码，无人值守机器请慎用）"),
                     isOn: $state.autoLockOnDisconnect
                 )
             }
@@ -281,6 +321,42 @@ struct SettingsView: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .frame(width: 156, alignment: .trailing)
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("Download Folder", "默认文件接收目录"),
+                    subtitle: state.downloadDir
+                ) {
+                    Button(L10n.t("Change…", "更改目录…")) {
+                        state.pickDownloadDirectory()
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("Software Updates", "软件更新"),
+                    subtitle: state.updateStatusMessage ?? L10n.t("Current version v\(HostEnvironment.appVersion)", "当前版本 v\(HostEnvironment.appVersion)")
+                ) {
+                    HStack(spacing: 8) {
+                        if let info = state.updateInfo, info.isUpdateAvailable {
+                            Button(L10n.t("Download v\(info.latestVersion)", "下载 v\(info.latestVersion)")) {
+                                NSWorkspace.shared.open(info.releaseURL)
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                        }
+                        Button(state.isCheckingUpdate ? L10n.t("Checking…", "检查中…") : L10n.t("Check Now", "检查更新")) {
+                            state.checkForUpdates()
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(state.isCheckingUpdate)
+                    }
                 }
 
                 SettingsDivider()
@@ -393,10 +469,10 @@ struct SettingsView: View {
 
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 10) {
-                        DiagnosticMetricTile(label: "RTT", value: String(format: "%.0f ms", state.stats.rttMs))
-                        DiagnosticMetricTile(label: L10n.t("BWE", "带宽估计"), value: String(format: "%.1f Mbps", state.stats.bweMbps))
-                        DiagnosticMetricTile(label: L10n.t("Loss", "丢包率"), value: String(format: "%.1f%%", state.stats.lossPct))
-                        DiagnosticMetricTile(label: L10n.t("Enc / Dec", "编 / 解码"), value: String(format: "%.1f / %.1f ms", state.encodeMs, state.decodeMs))
+                        DiagnosticMetricTile(label: "RTT", value: String(format: "%.0f ms", state.diagnosticStats.rttMs))
+                        DiagnosticMetricTile(label: L10n.t("BWE", "带宽估计"), value: String(format: "%.1f Mbps", state.diagnosticStats.bweMbps))
+                        DiagnosticMetricTile(label: L10n.t("Loss", "丢包率"), value: String(format: "%.1f%%", state.diagnosticStats.lossPct))
+                        DiagnosticMetricTile(label: L10n.t("Enc / Dec", "编 / 解码"), value: String(format: "%.1f / %.1f ms", state.encodeMs, state.diagnosticDecodeMs))
                     }
 
                     VStack(alignment: .leading, spacing: 8) {

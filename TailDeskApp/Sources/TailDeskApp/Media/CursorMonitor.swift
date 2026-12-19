@@ -11,7 +11,8 @@ final class CursorMonitor {
 
     private var timer: Timer?
     private var lastShape: RemoteCursorShape?
-    private var hashToShape: [Data: RemoteCursorShape] = [:]
+    private var lastFingerprint: UInt64 = 0
+    private var hashToShape: [UInt64: RemoteCursorShape] = [:]
 
     init() {
         buildLookupTable()
@@ -20,11 +21,13 @@ final class CursorMonitor {
     func start() {
         stop()
         lastShape = nil
+        lastFingerprint = 0
         let shape = detectCurrentShape()
         lastShape = shape
         onShapeChange?(shape)
 
-        timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        // 40 Hz (25ms) responsive cursor shape updates using lightweight CGImage byte hash (zero TIFF encoding).
+        timer = Timer.scheduledTimer(withTimeInterval: 0.025, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.tick()
             }
@@ -35,10 +38,15 @@ final class CursorMonitor {
         timer?.invalidate()
         timer = nil
         lastShape = nil
+        lastFingerprint = 0
     }
 
     private func tick() {
-        let shape = detectCurrentShape()
+        let current = NSCursor.currentSystem ?? .arrow
+        let fp = fastFingerprint(for: current)
+        guard fp != lastFingerprint else { return }
+        lastFingerprint = fp
+        let shape = hashToShape[fp] ?? .arrow
         if shape != lastShape {
             lastShape = shape
             onShapeChange?(shape)
@@ -67,24 +75,55 @@ final class CursorMonitor {
             (.iBeamCursorForVerticalLayout, .iBeamVertical),
         ]
         for (cursor, shape) in candidates {
-            if let digest = imageDigest(for: cursor.image) {
-                hashToShape[digest] = shape
+            let fp = fastFingerprint(for: cursor)
+            if fp != 0 {
+                hashToShape[fp] = shape
             }
         }
     }
 
     private func detectCurrentShape() -> RemoteCursorShape {
         let current = NSCursor.currentSystem ?? .arrow
-        if let digest = imageDigest(for: current.image),
-           let shape = hashToShape[digest] {
-            return shape
-        }
-        return .arrow
+        let fp = fastFingerprint(for: current)
+        lastFingerprint = fp
+        return hashToShape[fp] ?? .arrow
     }
 
-    private func imageDigest(for image: NSImage) -> Data? {
-        guard let tiff = image.tiffRepresentation else { return nil }
-        return Data(SHA256.hash(data: tiff))
+    /// Lightweight FNV-1a fingerprint over cursor hotspot + dimensions + raw CGImage pixels
+    /// (avoids expensive 20 Hz `NSImage.tiffRepresentation` + SHA-256 on `@MainActor`).
+    private func fastFingerprint(for cursor: NSCursor) -> UInt64 {
+        var h: UInt64 = 14695981039346656037
+        @inline(__always) func mix(_ v: UInt64) {
+            h ^= v
+            h &*= 1099511628211
+        }
+        let img = cursor.image
+        mix(UInt64(bitPattern: Int64(cursor.hotSpot.x.rounded())))
+        mix(UInt64(bitPattern: Int64(cursor.hotSpot.y.rounded())))
+        mix(UInt64(bitPattern: Int64(img.size.width.rounded())))
+        mix(UInt64(bitPattern: Int64(img.size.height.rounded())))
+
+        if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           let provider = cg.dataProvider,
+           let cfData = provider.data,
+           let ptr = CFDataGetBytePtr(cfData) {
+            let len = CFDataGetLength(cfData)
+            mix(UInt64(cg.width))
+            mix(UInt64(cg.height))
+            // Stride by 8 bytes for sub-microsecond hashing while distinguishing all cursor shapes.
+            var i = 0
+            while i + 8 <= len {
+                let word = UnsafeRawPointer(ptr.advanced(by: i)).loadUnaligned(as: UInt64.self)
+                mix(word)
+                i += 8
+            }
+            return h
+        }
+        if let tiff = img.tiffRepresentation {
+            let digest = SHA256.hash(data: tiff)
+            return digest.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        }
+        return h
     }
 
     static func nsCursor(for shape: RemoteCursorShape) -> NSCursor {

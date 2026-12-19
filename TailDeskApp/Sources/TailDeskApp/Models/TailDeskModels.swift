@@ -1,5 +1,40 @@
 import Foundation
 
+enum HostAccessPolicy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case autoAllow = "auto_allow"
+    case viewOnly = "view_only"
+    case askEveryTime = "ask_every_time"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .autoAllow: L10n.t("Allow Full Control", "自动允许完全控制")
+        case .viewOnly: L10n.t("View-Only (Read Only)", "仅限观看（禁止操控）")
+        case .askEveryTime: L10n.t("Ask Before Allowing", "每次连接弹窗确认")
+        }
+    }
+}
+
+struct RemoteFileEntry: Codable, Identifiable, Hashable, Sendable {
+    var id: String { path }
+    var name: String
+    var path: String
+    var isDirectory: Bool
+    var size: UInt64
+    var modifiedAt: UInt64
+}
+
+struct LatencyBreakdownSample: Sendable {
+    var captureToEncodeMs: Double = 0
+    var encodeToTxMs: Double = 0
+    var networkMs: Double = 0
+    var decodeMs: Double = 0
+    var renderMs: Double = 0
+    var totalE2EMs: Double = 0
+    var timestamp: TimeInterval = 0
+}
+
 struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var name: String
@@ -8,10 +43,84 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
     var pin: String
     var notes: String
     var lastConnectedAt: UInt64?
+    var alternateHosts: [String] = []
+    var macAddress: String = ""
+    var group: String = ""
+    var isFavorite: Bool = false
+    var preferredQuality: QualityConfig? = nil
+    var preferredAudio: Bool? = nil
+    var preferredCaptureShortcuts: Bool? = nil
+    var preferredDisplayID: UInt32? = nil
+    var matchClientResolution: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id, name, host, port, pin, notes
         case lastConnectedAt = "last_connected_at"
+        case alternateHosts = "alternate_hosts"
+        case macAddress = "mac_address"
+        case group
+        case isFavorite = "is_favorite"
+        case preferredQuality = "preferred_quality"
+        case preferredAudio = "preferred_audio"
+        case preferredCaptureShortcuts = "preferred_capture_shortcuts"
+        case preferredDisplayID = "preferred_display_id"
+        case matchClientResolution = "match_client_resolution"
+    }
+
+    init(
+        id: String,
+        name: String,
+        host: String,
+        port: UInt16,
+        pin: String,
+        notes: String,
+        lastConnectedAt: UInt64?,
+        alternateHosts: [String] = [],
+        macAddress: String = "",
+        group: String = "",
+        isFavorite: Bool = false,
+        preferredQuality: QualityConfig? = nil,
+        preferredAudio: Bool? = nil,
+        preferredCaptureShortcuts: Bool? = nil,
+        preferredDisplayID: UInt32? = nil,
+        matchClientResolution: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.port = port
+        self.pin = pin
+        self.notes = notes
+        self.lastConnectedAt = lastConnectedAt
+        self.alternateHosts = alternateHosts
+        self.macAddress = macAddress
+        self.group = group
+        self.isFavorite = isFavorite
+        self.preferredQuality = preferredQuality
+        self.preferredAudio = preferredAudio
+        self.preferredCaptureShortcuts = preferredCaptureShortcuts
+        self.preferredDisplayID = preferredDisplayID
+        self.matchClientResolution = matchClientResolution
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decode(UInt16.self, forKey: .port)
+        pin = try c.decodeIfPresent(String.self, forKey: .pin) ?? ""
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        lastConnectedAt = try c.decodeIfPresent(UInt64.self, forKey: .lastConnectedAt)
+        alternateHosts = try c.decodeIfPresent([String].self, forKey: .alternateHosts) ?? []
+        macAddress = try c.decodeIfPresent(String.self, forKey: .macAddress) ?? ""
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        preferredQuality = try c.decodeIfPresent(QualityConfig.self, forKey: .preferredQuality)
+        preferredAudio = try c.decodeIfPresent(Bool.self, forKey: .preferredAudio)
+        preferredCaptureShortcuts = try c.decodeIfPresent(Bool.self, forKey: .preferredCaptureShortcuts)
+        preferredDisplayID = try c.decodeIfPresent(UInt32.self, forKey: .preferredDisplayID)
+        matchClientResolution = try c.decodeIfPresent(Bool.self, forKey: .matchClientResolution) ?? false
     }
 }
 
@@ -102,7 +211,7 @@ enum QualityPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct QualityConfig: Codable, Equatable, Sendable {
+struct QualityConfig: Codable, Equatable, Hashable, Sendable {
     var preset: QualityPreset
     var maxBitrateMbps: Double
     var minBitrateMbps: Double
@@ -258,7 +367,10 @@ struct SessionStats: Codable, Sendable {
 }
 
 struct FileTransferItem: Identifiable, Sendable {
-    let id: UInt64
+    let id: String
+    let transferID: UInt64
+    var sessionID: String? = nil
+    var peerName: String? = nil
     var direction: String
     var fileName: String
     var transferredBytes: UInt64
@@ -381,17 +493,18 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 
 enum RemoteInputEvent: Codable, Sendable {
     case mouseMove(x: Double, y: Double)
+    case mouseMoveDelta(dx: Double, dy: Double)
     case mouseDrag(button: Int, x: Double, y: Double)
     case mouseDown(button: Int, x: Double, y: Double, clickCount: Int)
     case mouseUp(button: Int, x: Double, y: Double, clickCount: Int)
-    case scroll(dx: Double, dy: Double, continuous: Bool)
+    case scroll(dx: Double, dy: Double, continuous: Bool, phase: UInt32 = 0, momentumPhase: UInt32 = 0)
     case keyDown(keyCode: UInt16, flags: UInt64)
     case keyUp(keyCode: UInt16, flags: UInt64)
     case flagsChanged(keyCode: UInt16, flags: UInt64)
     case releaseAll
 
     enum CodingKeys: String, CodingKey {
-        case type, x, y, button, clickCount, dx, dy, continuous, keyCode, flags
+        case type, x, y, button, clickCount, dx, dy, continuous, phase, momentumPhase, keyCode, flags
     }
 
     init(from decoder: Decoder) throws {
@@ -400,6 +513,8 @@ enum RemoteInputEvent: Codable, Sendable {
         switch t {
         case "mouse_move":
             self = .mouseMove(x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y))
+        case "mouse_move_delta":
+            self = .mouseMoveDelta(dx: try c.decode(Double.self, forKey: .dx), dy: try c.decode(Double.self, forKey: .dy))
         case "mouse_drag":
             self = .mouseDrag(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y))
         case "mouse_down":
@@ -407,7 +522,13 @@ enum RemoteInputEvent: Codable, Sendable {
         case "mouse_up":
             self = .mouseUp(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y), clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount) ?? 1)
         case "scroll":
-            self = .scroll(dx: try c.decode(Double.self, forKey: .dx), dy: try c.decode(Double.self, forKey: .dy), continuous: try c.decodeIfPresent(Bool.self, forKey: .continuous) ?? true)
+            self = .scroll(
+                dx: try c.decode(Double.self, forKey: .dx),
+                dy: try c.decode(Double.self, forKey: .dy),
+                continuous: try c.decodeIfPresent(Bool.self, forKey: .continuous) ?? true,
+                phase: try c.decodeIfPresent(UInt32.self, forKey: .phase) ?? 0,
+                momentumPhase: try c.decodeIfPresent(UInt32.self, forKey: .momentumPhase) ?? 0
+            )
         case "key_down":
             self = .keyDown(keyCode: try c.decode(UInt16.self, forKey: .keyCode), flags: try c.decodeIfPresent(UInt64.self, forKey: .flags) ?? 0)
         case "key_up":
@@ -428,6 +549,10 @@ enum RemoteInputEvent: Codable, Sendable {
             try c.encode("mouse_move", forKey: .type)
             try c.encode(x, forKey: .x)
             try c.encode(y, forKey: .y)
+        case let .mouseMoveDelta(dx, dy):
+            try c.encode("mouse_move_delta", forKey: .type)
+            try c.encode(dx, forKey: .dx)
+            try c.encode(dy, forKey: .dy)
         case let .mouseDrag(button, x, y):
             try c.encode("mouse_drag", forKey: .type)
             try c.encode(button, forKey: .button)
@@ -445,11 +570,13 @@ enum RemoteInputEvent: Codable, Sendable {
             try c.encode(x, forKey: .x)
             try c.encode(y, forKey: .y)
             try c.encode(clickCount, forKey: .clickCount)
-        case let .scroll(dx, dy, continuous):
+        case let .scroll(dx, dy, continuous, phase, momentumPhase):
             try c.encode("scroll", forKey: .type)
             try c.encode(dx, forKey: .dx)
             try c.encode(dy, forKey: .dy)
             try c.encode(continuous, forKey: .continuous)
+            if phase != 0 { try c.encode(phase, forKey: .phase) }
+            if momentumPhase != 0 { try c.encode(momentumPhase, forKey: .momentumPhase) }
         case let .keyDown(keyCode, flags):
             try c.encode("key_down", forKey: .type)
             try c.encode(keyCode, forKey: .keyCode)

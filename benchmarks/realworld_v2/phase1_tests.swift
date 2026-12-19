@@ -348,13 +348,70 @@ struct Phase1Tests {
         precondition(timestamps == (0..<10).map { UInt64($0 * 16_667) }, "out-of-order video")
         precondition(vCount == 10, "expected 10 encrypted frames, got \(vCount)")
 
+        // File transfer roundtrip: verify async disk I/O, atomic .part commit, SHA-256, and UI JSON schema
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("tl-file-test-\(UUID().uuidString)")
+        let srcURL = tmpDir.appendingPathComponent("sample-notes.bin")
+        let rxDir = tmpDir.appendingPathComponent("downloads")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        var payload = Data(count: 192 * 1024)
+        payload.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            for i in 0..<p.count { p[i] = UInt8((i &* 31 &+ 17) & 0xFF) }
+        }
+        try? payload.write(to: srcURL)
+        client.setDownloadDir(path: rxDir.path)
+
+        var txCompleted = false
+        var rxCompleted = false
+        var rxSavedPath = ""
+        host.onFileEventJSON = { json in
+            guard let d = json.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+            if (obj["type"] as? String) == "completed",
+               (obj["direction"] as? String) == "send",
+               (obj["transfer_id"] as? NSNumber) != nil,
+               (obj["file_name"] as? String) == "sample-notes.bin",
+               (obj["verified"] as? Bool) == true {
+                lock.lock(); txCompleted = true; lock.unlock()
+            }
+        }
+        client.onFileEventJSON = { json in
+            guard let d = json.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+            if (obj["type"] as? String) == "completed",
+               (obj["direction"] as? String) == "receive",
+               (obj["transfer_id"] as? NSNumber) != nil,
+               (obj["file_name"] as? String) == "sample-notes.bin",
+               (obj["verified"] as? Bool) == true,
+               let saved = obj["saved_path"] as? String {
+                lock.lock(); rxCompleted = true; rxSavedPath = saved; lock.unlock()
+            }
+        }
+        host.sendFile(path: srcURL.path)
+        for _ in 0..<80 {
+            lock.lock(); let done = txCompleted && rxCompleted; lock.unlock()
+            if done { break }
+            usleep(25_000)
+        }
+        lock.lock()
+        let fTx = txCompleted
+        let fRx = rxCompleted
+        let savedPath = rxSavedPath
+        lock.unlock()
+        precondition(fTx && fRx, "expected both ACK-confirmed send and verified receive completion (tx=\(fTx), rx=\(fRx))")
+        let savedData = try? Data(contentsOf: URL(fileURLWithPath: savedPath))
+        precondition(savedData == payload, "received file bytes mismatch")
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: rxDir.path)) ?? []
+        precondition(!leftovers.contains(where: { $0.hasSuffix(".part") }), "stale .part temp file remained: \(leftovers)")
+
         // Disconnect sends monotonic AES-256-GCM BYE -> host cleanly returns to listening!
         client.disconnect()
         usleep(120_000)
         lock.lock(); let st = hostState; lock.unlock()
         precondition(st == "listening", "expected host 'listening' after encrypted BYE, got '\(st)'")
         host.stopHost()
-        print("  PASS: 10 ordered frames, input fence, clipboard reassembly and clean disconnect")
+        print("  PASS: 10 ordered frames, input fence, clipboard reassembly, verified file transfer and clean disconnect")
     }
 
     static func testKeyBurstPacing() {

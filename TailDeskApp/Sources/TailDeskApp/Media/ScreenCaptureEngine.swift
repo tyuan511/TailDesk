@@ -27,8 +27,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var cadence = FrameCadence()
     private var nextFrameNs: UInt64 = 0
     private var pending: (buffer: CVPixelBuffer, pts: CMTime, dirty: Double, displayNs: UInt64, arrivalNs: UInt64)?
+    private var lastEmittedFrame: (buffer: CVPixelBuffer, pts: CMTime, dirty: Double)?
     private var sampleStreamID: ObjectIdentifier?
     private var trailingTimer: DispatchSourceTimer?
+    private var crispSettleTimer: DispatchSourceTimer?
     private let diagnostics = ProcessInfo.processInfo.environment["TAILDESK_STAGE_TIMING"] == "1"
     private var nextLog: UInt64 = 0
     private var ticks = 0
@@ -338,8 +340,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             nextFrameNs = 0
             cadence = FrameCadence()
             pending = nil
+            lastEmittedFrame = nil
             trailingTimer?.cancel()
             trailingTimer = nil
+            crispSettleTimer?.cancel()
+            crispSettleTimer = nil
             staticFrameStreak = 0
             nextLog = 0
         }
@@ -391,6 +396,13 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
 
         guard periodNs > 0 else { return }
+        // Motion resumed: cancel any armed post-scroll crisp refinement pass and
+        // immediately release its retained IOSurface back to ScreenCaptureKit.
+        if crispSettleTimer != nil || lastEmittedFrame != nil {
+            crispSettleTimer?.cancel()
+            crispSettleTimer = nil
+            lastEmittedFrame = nil
+        }
         // A small dirty region can still contain typing or a moving pointer.
         // Only throttle prolonged runs with no reported changed area.
         if staticFrameStreak > 4 && dirtyRatio > 0 {
@@ -438,6 +450,29 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
         if diagnostics { submitted += 1 }
         onPixelBuffer?(frame.buffer, frame.pts, frame.dirty, frame.displayNs, frame.arrivalNs)
+
+        // Post-scroll crisp refinement: when motion stops, macOS stops delivering .complete
+        // frames, leaving the softer motion-QP frame on screen. Arm a single 180ms settle pass
+        // that re-submits the latest frame with dirtyRatio = 0.0 so HEVC upgrades to Quality=0.92.
+        crispSettleTimer?.cancel()
+        crispSettleTimer = nil
+        if frame.dirty > 0.05 {
+            lastEmittedFrame = (frame.buffer, frame.pts, frame.dirty)
+            let timer = DispatchSource.makeTimerSource(flags: [], queue: sampleQueue)
+            timer.setEventHandler { [weak self] in
+                guard let self, let settled = self.lastEmittedFrame else { return }
+                self.lastEmittedFrame = nil
+                self.crispSettleTimer?.cancel()
+                self.crispSettleTimer = nil
+                let crispPts = CMTimeAdd(settled.pts, CMTime(value: 180, timescale: 1000))
+                self.onPixelBuffer?(settled.buffer, crispPts, 0.0, 0, tailDeskUptimeNs())
+            }
+            timer.schedule(deadline: .now() + .milliseconds(180))
+            crispSettleTimer = timer
+            timer.activate()
+        } else {
+            lastEmittedFrame = nil
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {

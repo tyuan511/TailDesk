@@ -131,8 +131,10 @@ final class ClipboardSync {
         guard enabled, !Task.isCancelled, NSPasteboard.general.changeCount == changeCount else { return }
         if transfer.kind == "text", let text = String(data: data, encoding: .utf8) {
             applyRemoteText(text, hash: transfer.hash)
-        } else if transfer.kind == "png" {
-            applyRemotePNG(data, hash: transfer.hash)
+        } else if transfer.kind == "rtf" {
+            applyRemoteRTF(data, hash: transfer.hash)
+        } else if transfer.kind == "png" || transfer.kind == "jpeg" {
+            applyRemoteImage(data, kind: transfer.kind, hash: transfer.hash)
         }
     }
 
@@ -149,19 +151,36 @@ final class ClipboardSync {
         }
 
         // Prefer image when the clipboard explicitly contains a screenshot/image (without text or with TIFF/PNG).
-        if let pngData = readClipboardPNG(pb) {
-            guard pngData.count <= Self.maxPayloadBytes else { return }
-            let hash = sha256Hex(pngData)
+        if let (imgKind, imgData) = readClipboardImage(pb) {
+            if imgData.count > Self.maxPayloadBytes {
+                onSyncNotice?(L10n.t("Clipboard image too large (>12 MB), skipped", "剪贴板图片超过 12 MB，已跳过同步"))
+                return
+            }
+            let hash = sha256Hex(imgData)
             guard hash != lastAppliedHash, hash != lastSentHash else { return }
             lastSentHash = hash
-            sendChunked(kind: "png", data: pngData, hash: hash)
-            onSyncNotice?(L10n.t("Synced local clipboard image (\(formatBytes(pngData.count)))", "已同步本地图片剪贴板 (\(formatBytes(pngData.count)))"))
+            sendChunked(kind: imgKind, data: imgData, hash: hash)
+            onSyncNotice?(L10n.t("Synced local clipboard image (\(formatBytes(imgData.count)))", "已同步本地图片剪贴板 (\(formatBytes(imgData.count)))"))
+            return
+        }
+
+        // Sync rich text (RTF) when copied from Notes/Pages/Keynote/Mail if within limit
+        if let rtf = pb.data(forType: .rtf), !rtf.isEmpty, rtf.count <= 2 * 1024 * 1024,
+           let plain = pb.string(forType: .string), !plain.isEmpty {
+            let hash = sha256Hex(rtf)
+            guard hash != lastAppliedHash, hash != lastSentHash else { return }
+            lastSentHash = hash
+            sendChunked(kind: "rtf", data: rtf, hash: hash)
+            onSyncNotice?(L10n.t("Synced local rich text (\(plain.count) chars)", "已同步本地富文本剪贴板 (\(plain.count) 字)"))
             return
         }
 
         if let text = pb.string(forType: .string), !text.isEmpty {
             let data = Data(text.utf8)
-            guard data.count <= Self.maxPayloadBytes else { return }
+            if data.count > Self.maxPayloadBytes {
+                onSyncNotice?(L10n.t("Clipboard text too large (>12 MB), skipped", "剪贴板文本超过 12 MB，已跳过同步"))
+                return
+            }
             let hash = sha256Hex(data)
             guard hash != lastAppliedHash, hash != lastSentHash else { return }
             lastSentHash = hash
@@ -237,43 +256,76 @@ final class ClipboardSync {
         onSyncNotice?(L10n.t("Received remote clipboard text (\(text.count) chars)", "已接收远端文本剪贴板 (\(text.count) 字)"))
     }
 
-    private func applyRemotePNG(_ data: Data, hash: String) {
-        guard hash != lastAppliedHash, NSImage(data: data) != nil else { return }
+    private func applyRemoteRTF(_ data: Data, hash: String) {
+        guard hash != lastAppliedHash else { return }
         lastAppliedHash = hash
         lastSentHash = hash
 
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setData(data, forType: .png)
+        pb.setData(data, forType: .rtf)
+        if let attr = NSAttributedString(rtf: data, documentAttributes: nil) {
+            pb.setString(attr.string, forType: .string)
+        }
+        lastObservedChangeCount = pb.changeCount
+        onSyncNotice?(L10n.t("Received remote rich text clipboard", "已接收远端富文本剪贴板"))
+    }
+
+    private func applyRemoteImage(_ data: Data, kind: String, hash: String) {
+        guard hash != lastAppliedHash, let img = NSImage(data: data) else { return }
+        lastAppliedHash = hash
+        lastSentHash = hash
+
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        if kind == "png" {
+            pb.setData(data, forType: .png)
+        } else if let tiff = img.tiffRepresentation {
+            pb.setData(tiff, forType: .tiff)
+        }
         lastObservedChangeCount = pb.changeCount
         onSyncNotice?(L10n.t("Received remote clipboard image (\(formatBytes(data.count)))", "已接收远端图片剪贴板 (\(formatBytes(data.count)))"))
     }
 
-    private func readClipboardPNG(_ pb: NSPasteboard) -> Data? {
-        // If clipboard has plain text AND no explicit PNG/TIFF (common in browsers/editors), prefer text.
+    /// Reads PNG/TIFF image from pasteboard; automatically transcodes oversized (>12MB) PNGs to high-quality JPEG.
+    private func readClipboardImage(_ pb: NSPasteboard) -> (kind: String, data: Data)? {
         let types = pb.types ?? []
         let hasImage = types.contains(.png) || types.contains(.tiff)
         if !hasImage { return nil }
-        // If it's a web/editor snippet that also contains plain text + tiny icon, prefer text unless PNG was directly copied.
         if types.contains(.string) && !types.contains(.png) {
             return nil
         }
 
         if let png = pb.data(forType: .png), !png.isEmpty {
-            return png
+            if png.count <= Self.maxPayloadBytes {
+                return ("png", png)
+            }
+            if let rep = NSBitmapImageRep(data: png),
+               let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]),
+               jpg.count <= Self.maxPayloadBytes {
+                return ("jpeg", jpg)
+            }
+            return ("png", png)
         }
         if let tiff = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            return png
+           let rep = NSBitmapImageRep(data: tiff) {
+            if let png = rep.representation(using: .png, properties: [:]), png.count <= Self.maxPayloadBytes {
+                return ("png", png)
+            }
+            if let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+                return ("jpeg", jpg)
+            }
         }
         return nil
     }
 
     private func currentClipboardHash() -> String? {
         let pb = NSPasteboard.general
-        if let png = readClipboardPNG(pb) {
-            return sha256Hex(png)
+        if let (_, imgData) = readClipboardImage(pb) {
+            return sha256Hex(imgData)
+        }
+        if let rtf = pb.data(forType: .rtf), !rtf.isEmpty {
+            return sha256Hex(rtf)
         }
         if let text = pb.string(forType: .string), !text.isEmpty {
             return sha256Hex(Data(text.utf8))

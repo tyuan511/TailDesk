@@ -39,6 +39,9 @@ final class InputInjector: @unchecked Sendable {
     private var pressedKeys: Set<UInt16> = []
     private var pressedMouseButtons: Set<Int> = []
     private var lastCursorPoint: CGPoint = .zero
+    private var scrollRemX: Double = 0
+    private var scrollRemY: Double = 0
+    private var lastScrollNs: UInt64 = 0
 
     static func hasAccessibilityPermission(prompt: Bool = false) -> Bool {
         let opts = ["AXTrustedCheckOptionPrompt": prompt] as CFDictionary
@@ -58,8 +61,34 @@ final class InputInjector: @unchecked Sendable {
             lock.unlock()
 
             let (type, btn) = dragEventType(for: activeBtn)
-            CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn)?
-                .post(tap: .cghidEventTap)
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
+                if let b = activeBtn, b >= 2 {
+                    ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(b))
+                }
+                ev.post(tap: .cghidEventTap)
+            }
+
+        case let .mouseMoveDelta(dx, dy):
+            lock.lock()
+            var pt = lastCursorPoint
+            if pt == .zero {
+                pt = CGPoint(x: bounds.midX, y: bounds.midY)
+            }
+            pt.x = max(bounds.minX, min(bounds.maxX - 1, pt.x + dx))
+            pt.y = max(bounds.minY, min(bounds.maxY - 1, pt.y + dy))
+            lastCursorPoint = pt
+            let activeBtn = activeDragButtonLocked()
+            lock.unlock()
+
+            let (type, btn) = dragEventType(for: activeBtn)
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
+                ev.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
+                ev.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
+                if let b = activeBtn, b >= 2 {
+                    ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(b))
+                }
+                ev.post(tap: .cghidEventTap)
+            }
 
         case let .mouseDrag(button, x, y):
             let pt = mapPoint(x: x, y: y, bounds: bounds)
@@ -69,8 +98,12 @@ final class InputInjector: @unchecked Sendable {
             lock.unlock()
 
             let (type, btn) = dragEventType(for: button)
-            CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn)?
-                .post(tap: .cghidEventTap)
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
+                if button >= 2 {
+                    ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+                }
+                ev.post(tap: .cghidEventTap)
+            }
 
         case let .mouseDown(button, x, y, clickCount):
             let pt = mapPoint(x: x, y: y, bounds: bounds)
@@ -82,6 +115,9 @@ final class InputInjector: @unchecked Sendable {
             let (type, btn) = mouseButtonDown(button)
             if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
                 ev.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
+                if button >= 2 {
+                    ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+                }
                 ev.post(tap: .cghidEventTap)
             }
 
@@ -95,14 +131,39 @@ final class InputInjector: @unchecked Sendable {
             let (type, btn) = mouseButtonUp(button)
             if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
                 ev.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
+                if button >= 2 {
+                    ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+                }
                 ev.post(tap: .cghidEventTap)
             }
 
-        case let .scroll(dx, dy, continuous):
+        case let .scroll(dx, dy, continuous, phase, momentumPhase):
             let units: CGScrollEventUnit = continuous ? .pixel : .line
-            let w1 = Int32(dy.rounded())
-            let w2 = Int32(dx.rounded())
-            guard w1 != 0 || w2 != 0 else { return }
+            let w1: Int32
+            let w2: Int32
+            if continuous {
+                // Accumulate fractional trackpad deltas so slow precision scrolling never gets rounded to 0.
+                let now = tailDeskUptimeNs()
+                lock.lock()
+                if now &- lastScrollNs > 150_000_000 {
+                    scrollRemX = 0
+                    scrollRemY = 0
+                }
+                lastScrollNs = now
+                if (dx > 0 && scrollRemX < 0) || (dx < 0 && scrollRemX > 0) { scrollRemX = 0 }
+                if (dy > 0 && scrollRemY < 0) || (dy < 0 && scrollRemY > 0) { scrollRemY = 0 }
+                let totalY = dy + scrollRemY
+                let totalX = dx + scrollRemX
+                w1 = Int32(totalY.rounded(.towardZero))
+                w2 = Int32(totalX.rounded(.towardZero))
+                scrollRemY = totalY - Double(w1)
+                scrollRemX = totalX - Double(w2)
+                lock.unlock()
+            } else {
+                w1 = Int32(dy.rounded())
+                w2 = Int32(dx.rounded())
+            }
+            guard w1 != 0 || w2 != 0 || phase != 0 || momentumPhase != 0 || (continuous && (abs(dy) >= 0.05 || abs(dx) >= 0.05)) else { return }
             if let ev = CGEvent(
                 scrollWheelEvent2Source: nil,
                 units: units,
@@ -112,6 +173,18 @@ final class InputInjector: @unchecked Sendable {
                 wheel3: 0
             ) {
                 ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: continuous ? 1 : 0)
+                if continuous {
+                    ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(w1))
+                    ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(w2))
+                    ev.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Int64((dy * 65536.0).rounded()))
+                    ev.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Int64((dx * 65536.0).rounded()))
+                }
+                if phase != 0 {
+                    ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase))
+                }
+                if momentumPhase != 0 {
+                    ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentumPhase))
+                }
                 ev.post(tap: .cghidEventTap)
             }
 
@@ -183,7 +256,10 @@ final class InputInjector: @unchecked Sendable {
         if pressedMouseButtons.contains(1) || CGEventSource.buttonState(.combinedSessionState, button: .right) {
             return 1
         }
-        if pressedMouseButtons.contains(2) || CGEventSource.buttonState(.combinedSessionState, button: .center) {
+        if let extra = pressedMouseButtons.first(where: { $0 >= 2 }) {
+            return extra
+        }
+        if CGEventSource.buttonState(.combinedSessionState, button: .center) {
             return 2
         }
         return nil
@@ -193,7 +269,7 @@ final class InputInjector: @unchecked Sendable {
         switch button {
         case 0: (.leftMouseDragged, .left)
         case 1: (.rightMouseDragged, .right)
-        case 2: (.otherMouseDragged, .center)
+        case let b? where b >= 2: (.otherMouseDragged, .center)
         default: (.mouseMoved, .left)
         }
     }
@@ -210,7 +286,7 @@ final class InputInjector: @unchecked Sendable {
     private func mouseButtonDown(_ button: Int) -> (CGEventType, CGMouseButton) {
         switch button {
         case 1: (.rightMouseDown, .right)
-        case 2: (.otherMouseDown, .center)
+        case let b where b >= 2: (.otherMouseDown, .center)
         default: (.leftMouseDown, .left)
         }
     }
@@ -218,7 +294,7 @@ final class InputInjector: @unchecked Sendable {
     private func mouseButtonUp(_ button: Int) -> (CGEventType, CGMouseButton) {
         switch button {
         case 1: (.rightMouseUp, .right)
-        case 2: (.otherMouseUp, .center)
+        case let b where b >= 2: (.otherMouseUp, .center)
         default: (.leftMouseUp, .left)
         }
     }

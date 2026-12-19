@@ -6,17 +6,23 @@ struct RemoteViewerView: View {
     var onDisconnect: () -> Void
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var isFullScreen = false
+    @State private var fullScreenBarVisible = false
+    @State private var fullScreenBarPinned = false
+    @State private var hideBarTask: Task<Void, Never>?
     @State private var barHeight: CGFloat = 34
     @State private var trafficLightClearance: CGFloat = 88
     @State private var hostedWindow: NSWindow?
     @State private var appliedInitialSize = false
+    @State private var showFileBrowser = false
 
     var body: some View {
         let _ = AppLanguageObserver.shared.language
         VStack(spacing: 0) {
-            viewerTitleBar
+            if !isFullScreen {
+                viewerTitleBar
+            }
 
-            ZStack {
+            ZStack(alignment: .top) {
                 Color(red: 0.04, green: 0.04, blue: 0.06)
 
                 MetalVideoView(
@@ -25,33 +31,113 @@ struct RemoteViewerView: View {
                     localCursorEnabled: session.localCursorEnabled,
                     remoteCursorShape: session.remoteCursorShape,
                     captureShortcuts: session.captureShortcuts,
+                    relativeMouseMode: session.relativeMouseMode,
                     scaleMode: session.videoScaleMode,
+                    zoomScale: session.zoomScale,
                     onInputEvent: { session.sendInput($0) },
                     onFileDrop: { session.sendFiles($0) },
-                    onTopEdgeHover: { _ in },
+                    onTopEdgeHover: { hovering in
+                        guard isFullScreen else { return }
+                        handleFullScreenTopHover(hovering)
+                    },
                     onSelectDisplayIndex: { idx in
                         session.selectRemoteDisplay(atIndex: idx)
+                    },
+                    onZoomChanged: { z in
+                        session.zoomScale = z
+                    },
+                    onEscapeShortcuts: {
+                        if session.captureShortcuts {
+                            session.captureShortcuts = false
+                            session.showToast(L10n.t("Shortcut capture exited (⌃⌥Esc)", "已退出系统快捷键透传（⌃⌥Esc）"))
+                        }
+                    },
+                    onShortcutTapPermissionNeeded: {
+                        session.showToast(L10n.t("Grant Accessibility to capture ⌘Tab / ⌘Space", "授予辅助功能权限可拦截 ⌘Tab / ⌘Space"))
+                    },
+                    onExitRelativeMouse: {
+                        if session.relativeMouseMode {
+                            session.relativeMouseMode = false
+                            session.showToast(L10n.t("Relative mouse released (⌃⌥Esc)", "已释放相对鼠标锁定（⌃⌥Esc）"))
+                        }
                     }
                 )
 
-                if session.isReconnecting || session.codecStatus.width == 0 {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .controlSize(.large)
-                        Text(session.isReconnecting
-                            ? L10n.t("Reconnecting to \(session.machine.name)…", "正在重新连接 \(session.machine.name)…")
-                            : L10n.t("Connecting to \(session.machine.name)…", "正在连接 \(session.machine.name)…"))
-                            .font(.headline)
-                        Text(session.sessionMessage)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Button(session.isReconnecting ? L10n.t("Cancel Reconnect", "取消重连") : L10n.t("Cancel", "取消连接")) {
-                            closeViewer()
+                if isFullScreen && (fullScreenBarVisible || fullScreenBarPinned) {
+                    viewerTitleBar
+                        .clipShape(Capsule())
+                        .glassEffect(.regular, in: Capsule())
+                        .padding(.horizontal, 18)
+                        .padding(.top, 10)
+                        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                        .onHover { inside in
+                            handleFullScreenTopHover(inside)
                         }
-                        .buttonStyle(.glass)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if session.zoomScale > 1.02 {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 8) {
+                            Text(String(format: "%.0f%%", session.zoomScale * 100))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                            Button(L10n.t("Reset Zoom", "重置缩放")) {
+                                session.zoomScale = 1.0
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .glassEffect(.regular, in: Capsule())
+                        .padding(.bottom, 14)
                     }
-                    .padding(24)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                }
+
+                if session.isReconnecting || session.codecStatus.width == 0 {
+                    VStack {
+                        Spacer()
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .controlSize(.large)
+                            Text(session.isReconnecting
+                                ? L10n.t("Reconnecting to \(session.machine.name)…", "正在重新连接 \(session.machine.name)…")
+                                : L10n.t("Connecting to \(session.machine.name)…", "正在连接 \(session.machine.name)…"))
+                                .font(.headline)
+                            Text(session.sessionMessage)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 10) {
+                                if session.isReconnecting {
+                                    Button(L10n.t("Reconnect Now", "立即重试")) {
+                                        session.reconnectNow()
+                                    }
+                                    .buttonStyle(.glassProminent)
+                                }
+                                Button(session.isReconnecting ? L10n.t("Cancel Reconnect", "取消重连") : L10n.t("Cancel", "取消连接")) {
+                                    closeViewer()
+                                }
+                                .buttonStyle(.glass)
+                            }
+                        }
+                        .padding(24)
+                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        Spacer()
+                    }
+                }
+
+                if session.showStatsOverlay {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            LatencyHUDView(session: session)
+                                .padding(.top, isFullScreen && (fullScreenBarVisible || fullScreenBarPinned) ? 58 : 14)
+                                .padding(.trailing, 14)
+                        }
+                        Spacer()
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
                 }
 
                 if let toast = session.transientToast {
@@ -61,15 +147,17 @@ struct RemoteViewerView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .glassEffect(.regular, in: Capsule())
-                            .padding(.top, 12)
+                            .padding(.top, isFullScreen && (fullScreenBarVisible || fullScreenBarPinned) ? 56 : 12)
                         Spacer()
                     }
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
-            .animation(.easeInOut(duration: 0.16), value: session.transientToast)
+            .animation(.easeInOut(duration: 0.18), value: session.transientToast)
+            .animation(.snappy(duration: 0.2), value: fullScreenBarVisible)
+            .animation(.snappy(duration: 0.2), value: fullScreenBarPinned)
         }
-        .ignoresSafeArea(.container, edges: .top)
+        .ignoresSafeArea(.container, edges: isFullScreen ? .all : .top)
         .background(WindowAccessor { win in
             if hostedWindow !== win {
                 hostedWindow = win
@@ -90,11 +178,14 @@ struct RemoteViewerView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
             if let win = note.object as? NSWindow, win === hostedWindow {
                 isFullScreen = true
+                fullScreenBarVisible = false
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
             if let win = note.object as? NSWindow, win === hostedWindow {
                 isFullScreen = false
+                fullScreenBarVisible = false
+                hideBarTask?.cancel()
                 syncTrafficLightMetrics(for: win)
             }
         }
@@ -106,11 +197,29 @@ struct RemoteViewerView: View {
                 dismissWindow(id: "viewer", value: session.id)
             }
         }
+        .sheet(isPresented: $showFileBrowser) {
+            RemoteFileBrowserSheet(session: session)
+        }
     }
 
     private func closeViewer() {
+        hideBarTask?.cancel()
         onDisconnect()
         dismissWindow(id: "viewer", value: session.id)
+    }
+
+    private func handleFullScreenTopHover(_ hovering: Bool) {
+        hideBarTask?.cancel()
+        if hovering {
+            fullScreenBarVisible = true
+        } else if !fullScreenBarPinned {
+            hideBarTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(700))
+                if !Task.isCancelled && !fullScreenBarPinned {
+                    fullScreenBarVisible = false
+                }
+            }
+        }
     }
 
     private func applyInitialWindowSizeIfReady(for win: NSWindow?) {
@@ -167,10 +276,26 @@ struct RemoteViewerView: View {
         HStack(spacing: 14) {
             HStack(spacing: 14) {
                 HStack(spacing: 8) {
-                    StatusDot(active: session.sessionState == "connected", color: .green)
+                    StatusDot(active: session.sessionState == "connected", color: session.hostEnforcedViewOnly ? .orange : .green)
                     Text(session.machine.name)
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
+                    if session.hostEnforcedViewOnly {
+                        Text(L10n.t("View-Only", "仅限观看"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(.orange.opacity(0.16), in: Capsule())
+                    }
+                    if session.isRecording {
+                        HStack(spacing: 4) {
+                            Circle().fill(.red).frame(width: 6, height: 6)
+                            Text("REC")
+                                .font(.caption2.monospaced().weight(.bold))
+                                .foregroundStyle(.red)
+                        }
+                    }
                 }
                 .padding(.leading, isFullScreen ? 16 : trafficLightClearance)
 
@@ -208,7 +333,22 @@ struct RemoteViewerView: View {
                             }
                         }
                         Divider()
+                        if session.remoteDisplays.count > 1 {
+                            Menu(L10n.t("Open Display in New Window", "在新窗口打开显示器")) {
+                                ForEach(Array(session.remoteDisplays.enumerated()), id: \.element.id) { idx, d in
+                                    Button("\(idx + 1). \(d.name) (\(d.resolutionLabel))") {
+                                        session.onOpenDisplayInNewWindow?(session.machine, d.id)
+                                    }
+                                }
+                            }
+                            Divider()
+                        }
                     }
+                    Toggle(L10n.t("Match Local Screen (Virtual Display)", "自适应匹配本机分辨率（虚拟屏）"), isOn: Binding(
+                        get: { session.matchClientResolution },
+                        set: { _ in session.toggleMatchClientResolution(for: hostedWindow) }
+                    ))
+                    Divider()
                     Section(L10n.t("Bitrate", "码率")) {
                         Picker(L10n.t("Bitrate", "码率"), selection: Binding(
                             get: { session.currentBitrateChoice },
@@ -305,6 +445,26 @@ struct RemoteViewerView: View {
                 .buttonStyle(.plain)
                 .help(session.audioEnabled ? L10n.t("Audio enabled", "声音已开启") : L10n.t("Audio muted", "声音已静音"))
 
+                Button {
+                    showFileBrowser = true
+                } label: {
+                    titleBarIcon(.fileUpload)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("Remote File Browser", "远端文件浏览器"))
+
+                Button {
+                    session.toggleMicPassthrough()
+                } label: {
+                    Image(systemName: session.micPassthroughEnabled ? "mic.fill" : "mic.slash")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(session.micPassthroughEnabled ? Color.cyan : Color.secondary)
+                        .frame(width: 28, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(session.micPassthroughEnabled ? L10n.t("Microphone passthrough ON", "麦克风透传已开启") : L10n.t("Microphone passthrough OFF", "开启双向麦克风透传"))
+
                 Menu {
                     Menu(L10n.t("Send Shortcut", "发送快捷键")) {
                         Button(L10n.t("⌘ Tab  Switch App", "⌘ Tab  切换应用")) { session.sendShortcut(keyCode: 48, flags: [.command], label: "⌘ Tab") }
@@ -316,11 +476,18 @@ struct RemoteViewerView: View {
                         Button(L10n.t("⌘ ⌥ Esc  Force Quit", "⌘ ⌥ Esc  强制退出")) { session.sendShortcut(keyCode: 53, flags: [.command, .option], label: "⌘ ⌥ Esc") }
                         Button(L10n.t("⌃ ⌘ Q  Lock Screen", "⌃ ⌘ Q  锁屏")) { session.sendShortcut(keyCode: 12, flags: [.control, .command], label: "⌃ ⌘ Q") }
                     }
-                    Toggle(L10n.t("Capture Shortcuts", "快捷键透传"), isOn: Binding(
+                    Toggle(L10n.t("Capture Shortcuts (⌃⌥Esc exit)", "快捷键透传（⌃⌥Esc 退出）"), isOn: Binding(
                         get: { session.captureShortcuts },
                         set: { _ in session.toggleCaptureShortcuts() }
                     ))
+                    Toggle(L10n.t("Relative Mouse Lock (⌃⌥Esc exit)", "相对鼠标锁定（⌃⌥Esc 退出）"), isOn: Binding(
+                        get: { session.relativeMouseMode },
+                        set: { _ in session.toggleRelativeMouseMode() }
+                    ))
                     Divider()
+                    if isFullScreen {
+                        Toggle(L10n.t("Pin Fullscreen Toolbar", "固定全屏顶部工具栏"), isOn: $fullScreenBarPinned)
+                    }
                     Toggle(L10n.t("Local Zero-Latency Cursor", "本地零延迟光标"), isOn: Binding(
                         get: { session.localCursorEnabled },
                         set: { _ in session.toggleLocalCursor() }
@@ -335,16 +502,47 @@ struct RemoteViewerView: View {
                     ))
                     Divider()
                     Button {
+                        showFileBrowser = true
+                    } label: {
+                        HugeLabel(L10n.t("Remote File Browser", "远端文件浏览器"), icon: .transfers, size: 14)
+                    }
+                    Button {
                         session.pickAndSendFiles()
                     } label: {
                         HugeLabel(L10n.t("Send Files / Folders", "发送文件 / 文件夹"), icon: .fileUpload, size: 14)
                     }
+                    Divider()
+                    Button {
+                        session.takeLocalScreenshot()
+                    } label: {
+                        Label(L10n.t("Save Screenshot to Desktop", "截屏并保存到桌面"), systemImage: "camera")
+                    }
+                    Button {
+                        session.toggleRecording()
+                    } label: {
+                        Label(
+                            session.isRecording ? L10n.t("Stop Session Recording", "停止录制会话") : L10n.t("Record Session (HEVC MP4)", "录制会话视频 (MP4)"),
+                            systemImage: session.isRecording ? "stop.circle.fill" : "record.circle"
+                        )
+                    }
+                    Divider()
+                    Menu(L10n.t("Remote Volume & Power", "远端音量与电源")) {
+                        Button(L10n.t("Volume Up (+10%)", "调高远端音量 (+10%)")) { session.adjustRemoteVolume(delta: 0.1) }
+                        Button(L10n.t("Volume Down (-10%)", "调低远端音量 (-10%)")) { session.adjustRemoteVolume(delta: -0.1) }
+                        Divider()
+                        Button(L10n.t("Wake Remote Display", "唤醒远端显示器")) { session.sendRemotePowerAction("wake_display", label: L10n.t("Wake Display", "唤醒屏幕")) }
+                        Button(L10n.t("Lock Remote Screen", "锁定远端屏幕")) { session.sendRemotePowerAction("lock", label: L10n.t("Lock Screen", "锁屏")) }
+                        Button(L10n.t("Sleep Remote Mac", "让远端 Mac 休眠")) { session.sendRemotePowerAction("sleep", label: L10n.t("Sleep", "休眠")) }
+                        Button(L10n.t("Restart Remote Mac…", "重启远端 Mac…")) { session.sendRemotePowerAction("restart", label: L10n.t("Restart", "重启")) }
+                    }
+                    Divider()
                     Button {
                         session.requestKeyframe()
                     } label: {
                         HugeLabel(L10n.t("Refresh Stream", "刷新画面"), icon: .reload, size: 14)
                     }
                     Toggle(L10n.t("Titlebar Metrics", "顶部状态指标"), isOn: $session.showHUD)
+                    Toggle(L10n.t("Live Latency HUD", "延迟拆解监控浮层"), isOn: $session.showStatsOverlay)
                     Divider()
                     Button {
                         hostedWindow?.toggleFullScreen(nil)

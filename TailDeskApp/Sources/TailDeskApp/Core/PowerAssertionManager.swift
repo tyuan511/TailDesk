@@ -48,6 +48,19 @@ final class PowerAssertionManager {
         }
     }
 
+    /// Actively wakes a dimmed or sleeping host display when a remote session starts or requests wake.
+    func wakeDisplay() {
+        var id: IOPMAssertionID = 0
+        let rc = IOPMAssertionDeclareUserActivity(
+            "TailDesk 远端会话唤醒屏幕" as CFString,
+            kIOPMUserActiveLocal,
+            &id
+        )
+        if rc == kIOReturnSuccess && id != 0 {
+            IOPMAssertionRelease(id)
+        }
+    }
+
     func releaseAll() {
         update(preventSystem: false, preventDisplay: false)
     }

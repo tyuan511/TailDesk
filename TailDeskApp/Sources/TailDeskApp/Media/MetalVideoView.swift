@@ -42,7 +42,7 @@ final class MetalSharedResources: @unchecked Sendable {
             float4 position [[position]];
             float2 uv;
         };
-        vertex VertexOut vs_main(uint vid [[vertex_id]], constant float2 *scale [[buffer(0)]]) {
+        vertex VertexOut vs_main(uint vid [[vertex_id]], constant float4 *xform [[buffer(0)]]) {
             const float2 positions[4] = {
                 float2(-1.0, -1.0),
                 float2( 1.0, -1.0),
@@ -55,13 +55,15 @@ final class MetalSharedResources: @unchecked Sendable {
                 float2(0.0, 0.0),
                 float2(1.0, 0.0)
             };
+            float4 xf = *xform;
             VertexOut out;
-            out.position = float4(positions[vid] * (*scale), 0.0, 1.0);
+            out.position = float4(positions[vid] * xf.xy + xf.zw, 0.0, 1.0);
             out.uv = uvs[vid];
             return out;
         }
-        // Zero-copy BT.709 / BT.601 bi-planar YUV (NV12 / P010) -> RGB on GPU.
-        // flags: bit 0 = fullRange, bit 1 = bt601, bit 2 = 10-bit (P010)
+        // Zero-copy BT.709 / BT.601 bi-planar YUV (NV12 / P010) -> RGB on GPU
+        // with optional 5-tap Contrast-Adaptive Luma Sharpening (CAS-inspired, halo-free).
+        // flags: bit 0 = fullRange, bit 1 = bt601, bit 2 = 10-bit (P010), bit 3 = subtle sharpen
         fragment float4 fs_yuv(
             VertexOut in [[stage_in]],
             texture2d<float> yTex [[texture(0)]],
@@ -73,6 +75,22 @@ final class MetalSharedResources: @unchecked Sendable {
             bool fullRange = ((*flags) & 1u) != 0u;
             bool isBT601 = ((*flags) & 2u) != 0u;
             bool is10Bit = ((*flags) & 4u) != 0u;
+            bool sharpen = ((*flags) & 8u) != 0u;
+            if (sharpen) {
+                float2 texel = 1.0 / float2(yTex.get_width(), yTex.get_height());
+                float n = yTex.sample(samp, in.uv + float2(0.0, -texel.y)).r;
+                float s = yTex.sample(samp, in.uv + float2(0.0,  texel.y)).r;
+                float w = yTex.sample(samp, in.uv + float2(-texel.x, 0.0)).r;
+                float e = yTex.sample(samp, in.uv + float2( texel.x, 0.0)).r;
+                float mn = min(y, min(min(n, s), min(w, e)));
+                float mx = max(y, max(max(n, s), max(w, e)));
+                float contrast = mx - mn;
+                // Gentle adaptive weight: sharpens crisp text/UI edges without amplifying flat noise.
+                float amp = clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0);
+                float weight = -0.24 * sqrt(amp) * smoothstep(0.015, 0.12, contrast);
+                float sharpened = (y + weight * (n + s + w + e)) / (1.0 + 4.0 * weight);
+                y = clamp(sharpened, mn, mx);
+            }
             float uvMid = is10Bit ? (32768.0 / 65535.0) : (128.0 / 255.0);
             float2 uv = uvTex.sample(samp, in.uv).rg - uvMid;
             float r, g, b;
@@ -149,11 +167,16 @@ final class MetalRemoteCanvasView: NSView {
     var onFileDrop: (([URL]) -> Void)?
     var onTopEdgeHover: ((Bool) -> Void)?
     var onSelectDisplayIndex: ((Int) -> Void)?
+    var onZoomChanged: ((Double) -> Void)?
+    var onEscapeShortcuts: (() -> Void)?
+    var onShortcutTapPermissionNeeded: (() -> Void)?
+    var onExitRelativeMouse: (() -> Void)?
 
     var inputEnabled: Bool = true {
         didSet {
             if oldValue && !inputEnabled {
                 onInputEvent?(.releaseAll)
+                setRelativeMouseLocked(false)
             }
             window?.invalidateCursorRects(for: self)
         }
@@ -171,7 +194,7 @@ final class MetalRemoteCanvasView: NSView {
         didSet {
             if oldValue != remoteCursorShape {
                 window?.invalidateCursorRects(for: self)
-                if localCursorEnabled && inputEnabled, let window, window.isKeyWindow {
+                if localCursorEnabled && inputEnabled && !relativeMouseMode, let window, window.isKeyWindow {
                     let pt = convert(window.mouseLocationOutsideOfEventStream, from: nil)
                     if videoContentRect().contains(pt) {
                         CursorMonitor.nsCursor(for: remoteCursorShape).set()
@@ -189,11 +212,38 @@ final class MetalRemoteCanvasView: NSView {
         }
     }
 
+    var relativeMouseMode: Bool = false {
+        didSet {
+            if oldValue != relativeMouseMode {
+                setRelativeMouseLocked(relativeMouseMode && inputEnabled && (window?.isKeyWindow == true))
+            }
+        }
+    }
+
     var scaleMode: VideoScaleMode = .fit {
         didSet {
             videoSizeLock.lock()
             renderScaleMode = scaleMode
+            if oldValue != scaleMode {
+                renderPanOffset = .zero
+            }
             videoSizeLock.unlock()
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    var zoomScale: Double = 1.0 {
+        didSet {
+            let clamped = max(1.0, min(4.0, zoomScale))
+            if clamped != zoomScale { zoomScale = clamped; return }
+            videoSizeLock.lock()
+            renderZoomScale = clamped
+            if clamped <= 1.001 && renderScaleMode == .fit {
+                renderPanOffset = .zero
+            }
+            videoSizeLock.unlock()
+            clampPanOffset()
+            window?.invalidateCursorRects(for: self)
         }
     }
 
@@ -206,11 +256,22 @@ final class MetalRemoteCanvasView: NSView {
     nonisolated(unsafe) private var samplerState: MTLSamplerState?
     nonisolated(unsafe) private var currentVideoSize: CGSize = .zero
     nonisolated(unsafe) private var renderScaleMode: VideoScaleMode = .fit
+    nonisolated(unsafe) private var renderZoomScale: Double = 1.0
+    nonisolated(unsafe) private var renderPanOffset: CGPoint = .zero
     private let videoSizeLock = NSLock()
     private var trackingArea: NSTrackingArea?
     private var lastMoveSentAt: CFTimeInterval = 0
+    private var pendingMove: (x: Double, y: Double, dragButton: Int?)?
+    private var pendingMoveTask: DispatchWorkItem?
+    private var scrollAccumX: Double = 0
+    private var scrollAccumY: Double = 0
+    private var scrollLastPhase: UInt32 = 0
+    private var scrollLastMomentum: UInt32 = 0
+    private var scrollFlushTask: DispatchWorkItem?
     private var lastTopEdgeState = false
     nonisolated(unsafe) private var keyMonitor: Any?
+    private var globalShortcutTap: GlobalShortcutTap?
+    private var isRelativeCursorLocked = false
     nonisolated(unsafe) private var resignObservers: [NSObjectProtocol] = []
 
     override var acceptsFirstResponder: Bool { true }
@@ -240,6 +301,19 @@ final class MetalRemoteCanvasView: NSView {
         for obs in resignObservers {
             NotificationCenter.default.removeObserver(obs)
         }
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
+    private func setRelativeMouseLocked(_ locked: Bool) {
+        guard locked != isRelativeCursorLocked else { return }
+        isRelativeCursorLocked = locked
+        if locked {
+            CGAssociateMouseAndMouseCursorPosition(0)
+            NSCursor.hide()
+        } else {
+            CGAssociateMouseAndMouseCursorPosition(1)
+            NSCursor.unhide()
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -254,24 +328,40 @@ final class MetalRemoteCanvasView: NSView {
             resignObservers.append(
                 nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
                     Task { @MainActor in
+                        self?.setRelativeMouseLocked(false)
                         self?.releaseAllInput()
+                    }
+                }
+            )
+            resignObservers.append(
+                nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        if self.relativeMouseMode && self.inputEnabled {
+                            self.setRelativeMouseLocked(true)
+                        }
                     }
                 }
             )
             resignObservers.append(
                 nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                     Task { @MainActor in
+                        self?.setRelativeMouseLocked(false)
                         self?.releaseAllInput()
                     }
                 }
             )
         } else {
+            setRelativeMouseLocked(false)
+            globalShortcutTap?.stop()
+            globalShortcutTap = nil
             releaseAllInput()
         }
         updateKeyMonitor()
     }
 
     override func resignFirstResponder() -> Bool {
+        setRelativeMouseLocked(false)
         releaseAllInput()
         return super.resignFirstResponder()
     }
@@ -286,7 +376,33 @@ final class MetalRemoteCanvasView: NSView {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
         }
+        globalShortcutTap?.stop()
+        globalShortcutTap = nil
         guard captureShortcuts, window != nil else { return }
+
+        let tap = GlobalShortcutTap()
+        tap.isActiveCheck = { [weak self] in
+            guard let self, self.inputEnabled, self.captureShortcuts,
+                  let win = self.window, win.isKeyWindow, NSApp.isActive else { return false }
+            return true
+        }
+        tap.onForwardInput = { [weak self] ev in
+            self?.onInputEvent?(ev)
+        }
+        tap.onSelectDisplayIndex = { [weak self] idx in
+            self?.onSelectDisplayIndex?(idx)
+        }
+        tap.onEscapeTriggered = { [weak self] in
+            guard let self else { return }
+            self.setRelativeMouseLocked(false)
+            self.onExitRelativeMouse?()
+            self.onEscapeShortcuts?()
+        }
+        if tap.start() {
+            globalShortcutTap = tap
+        } else {
+            onShortcutTapPermissionNeeded?()
+        }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             guard let self else { return event }
@@ -307,6 +423,19 @@ final class MetalRemoteCanvasView: NSView {
                !flags.contains(.option),
                !flags.contains(.shift) {
                 return event
+            }
+
+            // Safety escape hatch: Ctrl+Option+Esc exits shortcut capture & relative mouse.
+            if event.type == .keyDown,
+               event.keyCode == 53 /* Esc */,
+               flags.contains(.control),
+               flags.contains(.option),
+               !flags.contains(.command) {
+                self.onInputEvent?(.releaseAll)
+                self.setRelativeMouseLocked(false)
+                self.onExitRelativeMouse?()
+                self.onEscapeShortcuts?()
+                return nil
             }
 
             // Ctrl+Option+1..9 switches remote display directly.
@@ -424,11 +553,14 @@ final class MetalRemoteCanvasView: NSView {
         let prevSize = currentVideoSize
         currentVideoSize = CGSize(width: w, height: h)
         let mode = renderScaleMode
+        let zoom = renderZoomScale
+        let panPt = renderPanOffset
         videoSizeLock.unlock()
 
         if prevSize != CGSize(width: w, height: h) {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.clampPanOffset()
                 self.window?.invalidateCursorRects(for: self)
             }
         }
@@ -455,18 +587,29 @@ final class MetalRemoteCanvasView: NSView {
         let drawH = Double(drawable.texture.height)
         let videoAspect = Double(w) / max(1.0, Double(h))
         let viewAspect = drawW / max(1.0, drawH)
-        var scale = SIMD2<Float>(1.0, 1.0)
+        var sx: Double = 1.0
+        var sy: Double = 1.0
         switch mode {
         case .fit:
             if videoAspect > viewAspect {
-                scale.y = Float(viewAspect / videoAspect)
+                sy = viewAspect / videoAspect
             } else {
-                scale.x = Float(videoAspect / viewAspect)
+                sx = videoAspect / viewAspect
             }
+            sx *= zoom
+            sy *= zoom
         case .actual:
-            scale.x = Float(Double(w) / max(1.0, drawW))
-            scale.y = Float(Double(h) / max(1.0, drawH))
+            sx = (Double(w) / max(1.0, drawW)) * zoom
+            sy = (Double(h) / max(1.0, drawH)) * zoom
         }
+        let maxPanNDCX = max(0.0, sx - 1.0)
+        let maxPanNDCY = max(0.0, sy - 1.0)
+        let layerScale = Double(metalLayer.contentsScale > 0 ? metalLayer.contentsScale : 2.0)
+        let viewPtW = max(1.0, drawW / layerScale)
+        let viewPtH = max(1.0, drawH / layerScale)
+        let panNDCX = max(-maxPanNDCX, min(maxPanNDCX, Double(panPt.x) * 2.0 / viewPtW))
+        let panNDCY = max(-maxPanNDCY, min(maxPanNDCY, Double(panPt.y) * 2.0 / viewPtH))
+        var xform = SIMD4<Float>(Float(sx), Float(sy), Float(panNDCX), Float(panNDCY))
 
         if isBiPlanar, let pipeline = yuvPipeline {
             let is10Bit = (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
@@ -488,7 +631,7 @@ final class MetalRemoteCanvasView: NSView {
             }
 
             enc.setRenderPipelineState(pipeline)
-            enc.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            enc.setVertexBytes(&xform, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             enc.setFragmentTexture(yTex, index: 0)
             enc.setFragmentTexture(uvTex, index: 1)
             enc.setFragmentSamplerState(sampler, index: 0)
@@ -498,7 +641,9 @@ final class MetalRemoteCanvasView: NSView {
             if let mat = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) {
                 isBT601 = CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4)
             }
-            var yuvFlags: UInt32 = (isFullRange ? 1 : 0) | (isBT601 ? 2 : 0) | (is10Bit ? 4 : 0)
+            // Enable subtle contrast-adaptive luma sharpening only when scaled (not 1:1 native).
+            let isScaled = (mode == .fit) && (abs(Int(drawW) - w) > 2 || abs(Int(drawH) - h) > 2)
+            var yuvFlags: UInt32 = (isFullRange ? 1 : 0) | (isBT601 ? 2 : 0) | (is10Bit ? 4 : 0) | (isScaled ? 8 : 0)
             enc.setFragmentBytes(&yuvFlags, length: MemoryLayout<UInt32>.stride, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             enc.endEncoding()
@@ -517,7 +662,7 @@ final class MetalRemoteCanvasView: NSView {
                 return false
             }
             enc.setRenderPipelineState(pipeline)
-            enc.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            enc.setVertexBytes(&xform, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             enc.setFragmentTexture(tex, index: 0)
             enc.setFragmentSamplerState(sampler, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -562,34 +707,81 @@ final class MetalRemoteCanvasView: NSView {
         return (Double(nx), Double(ny))
     }
 
-    private func videoContentRect() -> CGRect {
+    private func contentDimensions() -> (width: CGFloat, height: CGFloat) {
         videoSizeLock.lock()
         let size = currentVideoSize
         let mode = renderScaleMode
+        let zoom = renderZoomScale
         videoSizeLock.unlock()
-        guard size.width > 0 && size.height > 0 else { return bounds }
+        guard size.width > 0 && size.height > 0 else { return (bounds.width, bounds.height) }
         switch mode {
         case .fit:
             let videoAspect = size.width / size.height
             let viewAspect = bounds.width / max(1, bounds.height)
             if videoAspect > viewAspect {
                 let h = bounds.width / videoAspect
-                return CGRect(x: 0, y: (bounds.height - h) / 2, width: bounds.width, height: h)
+                return (bounds.width * zoom, h * zoom)
             } else {
                 let w = bounds.height * videoAspect
-                return CGRect(x: (bounds.width - w) / 2, y: 0, width: w, height: bounds.height)
+                return (w * zoom, bounds.height * zoom)
             }
         case .actual:
             let backing = window?.backingScaleFactor ?? 2.0
-            let ptW = size.width / max(1.0, backing)
-            let ptH = size.height / max(1.0, backing)
-            return CGRect(
-                x: (bounds.width - ptW) / 2,
-                y: (bounds.height - ptH) / 2,
-                width: ptW,
-                height: ptH
-            )
+            let ptW = (size.width / max(1.0, backing)) * zoom
+            let ptH = (size.height / max(1.0, backing)) * zoom
+            return (ptW, ptH)
         }
+    }
+
+    private func clampPanOffset() {
+        let (cw, ch) = contentDimensions()
+        let maxX = max(0, (cw - bounds.width) / 2.0)
+        let maxY = max(0, (ch - bounds.height) / 2.0)
+        videoSizeLock.lock()
+        renderPanOffset.x = max(-maxX, min(maxX, renderPanOffset.x))
+        renderPanOffset.y = max(-maxY, min(maxY, renderPanOffset.y))
+        videoSizeLock.unlock()
+    }
+
+    private func isPannable() -> Bool {
+        let (cw, ch) = contentDimensions()
+        return cw > bounds.width + 1.0 || ch > bounds.height + 1.0
+    }
+
+    private func videoContentRect() -> CGRect {
+        let (cw, ch) = contentDimensions()
+        videoSizeLock.lock()
+        let pan = renderPanOffset
+        videoSizeLock.unlock()
+        return CGRect(
+            x: (bounds.width - cw) / 2.0 + pan.x,
+            y: (bounds.height - ch) / 2.0 + pan.y,
+            width: cw,
+            height: ch
+        )
+    }
+
+    private func updatePanForEdgeCursor(at pt: CGPoint) {
+        guard isPannable(), !relativeMouseMode else { return }
+        let (cw, ch) = contentDimensions()
+        let maxX = max(0, (cw - bounds.width) / 2.0)
+        let maxY = max(0, (ch - bounds.height) / 2.0)
+        // Map cursor position smoothly across the view so every corner of a 1:1 / zoomed display is reachable.
+        let nx = max(0, min(1, pt.x / max(1, bounds.width)))
+        let ny = max(0, min(1, pt.y / max(1, bounds.height)))
+        let margin: CGFloat = 0.08
+        let tx = max(0, min(1, (nx - margin) / (1.0 - 2.0 * margin)))
+        let ty = max(0, min(1, (ny - margin) / (1.0 - 2.0 * margin)))
+        videoSizeLock.lock()
+        if maxX > 0 { renderPanOffset.x = maxX - tx * (2.0 * maxX) }
+        if maxY > 0 { renderPanOffset.y = maxY - ty * (2.0 * maxY) }
+        videoSizeLock.unlock()
+    }
+
+    override func magnify(with event: NSEvent) {
+        let next = max(1.0, min(4.0, zoomScale * (1.0 + Double(event.magnification))))
+        zoomScale = next
+        onZoomChanged?(next)
     }
 
     private func updateTopEdgeHover(with event: NSEvent) {
@@ -602,73 +794,193 @@ final class MetalRemoteCanvasView: NSView {
         }
     }
 
+    private func cancelPendingMove() {
+        pendingMoveTask?.cancel()
+        pendingMoveTask = nil
+        pendingMove = nil
+    }
+
+    private func flushPendingScroll() {
+        scrollFlushTask?.cancel()
+        scrollFlushTask = nil
+        let dx = scrollAccumX
+        let dy = scrollAccumY
+        let phase = scrollLastPhase
+        let momentum = scrollLastMomentum
+        scrollAccumX = 0
+        scrollAccumY = 0
+        scrollLastPhase = 0
+        scrollLastMomentum = 0
+        if dx != 0 || dy != 0 || phase != 0 || momentum != 0 {
+            onInputEvent?(.scroll(dx: dx, dy: dy, continuous: true, phase: phase, momentumPhase: momentum))
+        }
+    }
+
+    private func dispatchMoveOrDrag(x: Double, y: Double, dragButton: Int?) {
+        let now = CACurrentMediaTime()
+        let interval = 0.004 // 250 Hz crisp responsiveness
+        let elapsed = now - lastMoveSentAt
+        if elapsed >= interval {
+            cancelPendingMove()
+            lastMoveSentAt = now
+            if let btn = dragButton {
+                onInputEvent?(.mouseDrag(button: btn, x: x, y: y))
+            } else {
+                onInputEvent?(.mouseMove(x: x, y: y))
+            }
+            return
+        }
+        // Never drop the user's final resting coordinate: schedule one trailing flush.
+        pendingMove = (x, y, dragButton)
+        guard pendingMoveTask == nil else { return }
+        let delay = max(0.001, interval - elapsed)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let pending = self.pendingMove else { return }
+            self.pendingMoveTask = nil
+            self.pendingMove = nil
+            self.lastMoveSentAt = CACurrentMediaTime()
+            if let btn = pending.dragButton {
+                self.onInputEvent?(.mouseDrag(button: btn, x: pending.x, y: pending.y))
+            } else {
+                self.onInputEvent?(.mouseMove(x: pending.x, y: pending.y))
+            }
+        }
+        pendingMoveTask = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     override func mouseMoved(with event: NSEvent) {
         updateTopEdgeHover(with: event)
         guard inputEnabled else { return }
-        let now = CACurrentMediaTime()
-        guard now - lastMoveSentAt >= 0.008 else { return }
+        if relativeMouseMode && isRelativeCursorLocked {
+            let dx = Double(event.deltaX)
+            let dy = Double(event.deltaY)
+            if dx != 0 || dy != 0 {
+                onInputEvent?(.mouseMoveDelta(dx: dx, dy: dy))
+            }
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        updatePanForEdgeCursor(at: pt)
         guard let (x, y) = normalizedPoint(for: event) else { return }
-        lastMoveSentAt = now
-        onInputEvent?(.mouseMove(x: x, y: y))
+        dispatchMoveOrDrag(x: x, y: y, dragButton: nil)
     }
 
     private func sendDrag(button: Int, with event: NSEvent) {
         updateTopEdgeHover(with: event)
         guard inputEnabled else { return }
-        let now = CACurrentMediaTime()
-        guard now - lastMoveSentAt >= 0.006 else { return }
+        if relativeMouseMode && isRelativeCursorLocked {
+            let dx = Double(event.deltaX)
+            let dy = Double(event.deltaY)
+            if dx != 0 || dy != 0 {
+                onInputEvent?(.mouseMoveDelta(dx: dx, dy: dy))
+            }
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        updatePanForEdgeCursor(at: pt)
         guard let (x, y) = normalizedPoint(for: event, clamp: true) else { return }
-        lastMoveSentAt = now
-        onInputEvent?(.mouseDrag(button: button, x: x, y: y))
+        dispatchMoveOrDrag(x: x, y: y, dragButton: button)
     }
 
     override func mouseDragged(with event: NSEvent) { sendDrag(button: 0, with: event) }
     override func rightMouseDragged(with event: NSEvent) { sendDrag(button: 1, with: event) }
-    override func otherMouseDragged(with event: NSEvent) { sendDrag(button: 2, with: event) }
+    override func otherMouseDragged(with event: NSEvent) { sendDrag(button: max(2, event.buttonNumber), with: event) }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        guard inputEnabled, let (x, y) = normalizedPoint(for: event) else { return }
+        if relativeMouseMode && inputEnabled && !isRelativeCursorLocked {
+            setRelativeMouseLocked(true)
+        }
+        cancelPendingMove()
+        flushPendingScroll()
+        guard inputEnabled, let (x, y) = normalizedPoint(for: event, clamp: relativeMouseMode) else { return }
         onInputEvent?(.mouseDown(button: 0, x: x, y: y, clickCount: event.clickCount))
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard inputEnabled, let (x, y) = normalizedPoint(for: event) else { return }
+        cancelPendingMove()
+        guard inputEnabled, let (x, y) = normalizedPoint(for: event, clamp: relativeMouseMode) else { return }
         onInputEvent?(.mouseUp(button: 0, x: x, y: y, clickCount: event.clickCount))
     }
 
     override func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        guard inputEnabled, let (x, y) = normalizedPoint(for: event) else { return }
+        cancelPendingMove()
+        flushPendingScroll()
+        guard inputEnabled, let (x, y) = normalizedPoint(for: event, clamp: relativeMouseMode) else { return }
         onInputEvent?(.mouseDown(button: 1, x: x, y: y, clickCount: event.clickCount))
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        guard inputEnabled, let (x, y) = normalizedPoint(for: event) else { return }
+        cancelPendingMove()
+        guard inputEnabled, let (x, y) = normalizedPoint(for: event, clamp: relativeMouseMode) else { return }
         onInputEvent?(.mouseUp(button: 1, x: x, y: y, clickCount: event.clickCount))
     }
 
     override func otherMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        guard inputEnabled, let (x, y) = normalizedPoint(for: event) else { return }
-        onInputEvent?(.mouseDown(button: 2, x: x, y: y, clickCount: event.clickCount))
+        cancelPendingMove()
+        flushPendingScroll()
+        let btn = max(2, event.buttonNumber)
+        guard inputEnabled, let (x, y) = normalizedPoint(for: event, clamp: relativeMouseMode) else { return }
+        onInputEvent?(.mouseDown(button: btn, x: x, y: y, clickCount: event.clickCount))
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        guard inputEnabled, let (x, y) = normalizedPoint(for: event) else { return }
-        onInputEvent?(.mouseUp(button: 2, x: x, y: y, clickCount: event.clickCount))
+        cancelPendingMove()
+        let btn = max(2, event.buttonNumber)
+        guard inputEnabled, let (x, y) = normalizedPoint(for: event, clamp: relativeMouseMode) else { return }
+        onInputEvent?(.mouseUp(button: btn, x: x, y: y, clickCount: event.clickCount))
     }
 
     override func scrollWheel(with event: NSEvent) {
+        // Option + scroll zooms the local viewport smoothly when desired.
+        if event.modifierFlags.contains(.option) && event.modifierFlags.contains(.control) {
+            let next = max(1.0, min(4.0, zoomScale + Double(event.scrollingDeltaY) * 0.01))
+            zoomScale = next
+            onZoomChanged?(next)
+            return
+        }
         guard inputEnabled else { return }
         let continuous = event.hasPreciseScrollingDeltas
-        let dx = event.scrollingDeltaX
-        let dy = event.scrollingDeltaY
-        guard dx != 0 || dy != 0 else { return }
-        onInputEvent?(.scroll(dx: Double(dx), dy: Double(dy), continuous: continuous))
+        let dx = Double(event.scrollingDeltaX)
+        let dy = Double(event.scrollingDeltaY)
+        let phase = UInt32(event.phase.rawValue)
+        let momentum = UInt32(event.momentumPhase.rawValue)
+        guard dx != 0 || dy != 0 || phase != 0 || momentum != 0 else { return }
+        if !continuous {
+            flushPendingScroll()
+            onInputEvent?(.scroll(dx: dx, dy: dy, continuous: false, phase: phase, momentumPhase: momentum))
+            return
+        }
+        // Coalesce high-frequency trackpad scroll deltas over 4ms (250 Hz) with zero lost pixels.
+        scrollAccumX += dx
+        scrollAccumY += dy
+        if phase != 0 { scrollLastPhase = phase }
+        if momentum != 0 { scrollLastMomentum = momentum }
+        if scrollFlushTask == nil {
+            let work = DispatchWorkItem { [weak self] in
+                self?.flushPendingScroll()
+            }
+            scrollFlushTask = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.004, execute: work)
+        }
     }
 
     override func keyDown(with event: NSEvent) {
+        // Ctrl+Option+Esc always exits relative mouse & shortcut capture safely.
+        let mod = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 53 && mod == [.control, .option] {
+            if relativeMouseMode {
+                setRelativeMouseLocked(false)
+                onExitRelativeMouse?()
+            }
+            if captureShortcuts {
+                onEscapeShortcuts?()
+            }
+            return
+        }
         if let idx = Self.displayHotkeyIndex(for: event) {
             onSelectDisplayIndex?(idx)
             return
@@ -731,11 +1043,17 @@ struct MetalVideoView: NSViewRepresentable {
     var localCursorEnabled: Bool
     var remoteCursorShape: RemoteCursorShape
     var captureShortcuts: Bool
+    var relativeMouseMode: Bool = false
     var scaleMode: VideoScaleMode
+    var zoomScale: Double = 1.0
     var onInputEvent: (RemoteInputEvent) -> Void
     var onFileDrop: ([URL]) -> Void
     var onTopEdgeHover: (Bool) -> Void
     var onSelectDisplayIndex: (Int) -> Void
+    var onZoomChanged: ((Double) -> Void)? = nil
+    var onEscapeShortcuts: (() -> Void)? = nil
+    var onShortcutTapPermissionNeeded: (() -> Void)? = nil
+    var onExitRelativeMouse: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> MetalRemoteCanvasView {
         let view = MetalRemoteCanvasView(frame: .zero)
@@ -743,11 +1061,17 @@ struct MetalVideoView: NSViewRepresentable {
         view.localCursorEnabled = localCursorEnabled
         view.remoteCursorShape = remoteCursorShape
         view.captureShortcuts = captureShortcuts
+        view.relativeMouseMode = relativeMouseMode
         view.scaleMode = scaleMode
+        view.zoomScale = zoomScale
         view.onInputEvent = onInputEvent
         view.onFileDrop = onFileDrop
         view.onTopEdgeHover = onTopEdgeHover
         view.onSelectDisplayIndex = onSelectDisplayIndex
+        view.onZoomChanged = onZoomChanged
+        view.onEscapeShortcuts = onEscapeShortcuts
+        view.onShortcutTapPermissionNeeded = onShortcutTapPermissionNeeded
+        view.onExitRelativeMouse = onExitRelativeMouse
         frameRelay.attach(view)
         return view
     }
@@ -757,11 +1081,19 @@ struct MetalVideoView: NSViewRepresentable {
         nsView.localCursorEnabled = localCursorEnabled
         nsView.remoteCursorShape = remoteCursorShape
         nsView.captureShortcuts = captureShortcuts
+        nsView.relativeMouseMode = relativeMouseMode
         nsView.scaleMode = scaleMode
+        if abs(nsView.zoomScale - zoomScale) > 0.005 {
+            nsView.zoomScale = zoomScale
+        }
         nsView.onInputEvent = onInputEvent
         nsView.onFileDrop = onFileDrop
         nsView.onTopEdgeHover = onTopEdgeHover
         nsView.onSelectDisplayIndex = onSelectDisplayIndex
+        nsView.onZoomChanged = onZoomChanged
+        nsView.onEscapeShortcuts = onEscapeShortcuts
+        nsView.onShortcutTapPermissionNeeded = onShortcutTapPermissionNeeded
+        nsView.onExitRelativeMouse = onExitRelativeMouse
     }
 }
 
@@ -771,10 +1103,17 @@ final class FrameRelay: @unchecked Sendable {
     private let renderQueue = DispatchQueue(label: "com.taildesk.metal.render", qos: .userInteractive)
     private let lock = NSLock()
     private var pendingBuffer: CVPixelBuffer?
+    private var lastDeliveredBuffer: CVPixelBuffer?
     private var pendingTiming: FrameStageTimestamps?
     private var pendingCollector: BenchMetricsCollector?
     private var renderScheduled = false
     private var metrics: BenchMetricsCollector?
+    var onPresentedTiming: (@Sendable (FrameStageTimestamps) -> Void)?
+    var onFrameTap: (@Sendable (CVPixelBuffer) -> Void)?
+
+    func latestPixelBuffer() -> CVPixelBuffer? {
+        lock.withLock { lastDeliveredBuffer }
+    }
 
     func measure(with collector: BenchMetricsCollector?) {
         lock.withLock { metrics = collector }
@@ -791,14 +1130,17 @@ final class FrameRelay: @unchecked Sendable {
         // Latest-frame-only slot: drop stale unrendered frame instead of piling up latency.
         metrics?.recordDecoded(hasTiming: timing != nil)
         pendingBuffer = pixelBuffer
+        lastDeliveredBuffer = pixelBuffer
         pendingTiming = timing
         // Keep warm-up frames out of the measured window even if Metal
         // only acquires their drawable after collection starts.
         pendingCollector = metrics
+        let frameTap = onFrameTap
         let shouldSchedule = !renderScheduled
         renderScheduled = true
         lock.unlock()
 
+        frameTap?(pixelBuffer)
         guard shouldSchedule else { return }
         renderQueue.async { [weak self] in
             self?.drainLatest()
@@ -827,6 +1169,7 @@ final class FrameRelay: @unchecked Sendable {
         let pb = pendingBuffer
         let timing = pendingTiming
         let collector = pendingCollector
+        let presentedCB = onPresentedTiming
         pendingCollector = nil
         pendingBuffer = nil
         pendingTiming = nil
@@ -835,6 +1178,7 @@ final class FrameRelay: @unchecked Sendable {
         if let pb, let target, let drawable {
             let submitted = target.display(pixelBuffer: pb, drawable: drawable, timing: timing) { st in
                 collector?.recordPresented(st)
+                presentedCB?(st)
             }
             collector?.recordRender(hasView: true, submitted: submitted)
         } else {

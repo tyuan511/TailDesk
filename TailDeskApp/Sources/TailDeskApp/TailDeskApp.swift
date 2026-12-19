@@ -21,7 +21,12 @@ struct TailDeskApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 720)
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .newItem) {
+                Button(L10n.t("Quick Connect…", "快速连接设备…")) {
+                    appState.showQuickConnect = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
+            }
         }
 
         WindowGroup(L10n.t("Remote Desktop", "远程桌面"), id: "viewer", for: String.self) { $sessionID in
@@ -82,8 +87,40 @@ private struct TailDeskMenuBarContent: View {
 
         Divider()
 
+        let quickDevices = state.discoveredDevices.filter { $0.isOnline || !$0.machine.macAddress.isEmpty }.prefix(6)
+        if !quickDevices.isEmpty {
+            Section(L10n.t("Quick Connect", "快速连接")) {
+                ForEach(Array(quickDevices)) { entry in
+                    Button {
+                        if entry.isOnline {
+                            state.requestConnect(to: entry)
+                            NSApp.activate(ignoringOtherApps: true)
+                            openWindow(id: "main")
+                        } else {
+                            state.wakeDevice(entry.machine)
+                        }
+                    } label: {
+                        let status = entry.isOnline
+                            ? (entry.rttMs.map { String(format: "%.0fms", $0) } ?? L10n.t("Online", "在线"))
+                            : L10n.t("Wake", "唤醒")
+                        Text("\(entry.machine.isFavorite ? "★ " : "")\(entry.name) · \(status)")
+                    }
+                }
+            }
+            Divider()
+        }
+
         Button(state.isHosting ? L10n.t("Stop Host Service", "停止被控服务") : L10n.t("Start Host Service", "开启被控服务")) {
             state.toggleHosting()
+        }
+
+        if state.isHosting && state.sessionState == "connected" {
+            Button(state.hostSessionViewOnly ? L10n.t("Allow Remote Input", "恢复远端键鼠控制") : L10n.t("Switch to View-Only", "切换为仅限观看（只读）")) {
+                state.toggleHostViewOnly()
+            }
+            Button(L10n.t("Disconnect Remote Controller", "断开当前远端控制")) {
+                state.disconnectHostPeer()
+            }
         }
 
         Toggle(L10n.t("Prevent Sleep While Hosting", "被控期间防休眠"), isOn: $state.preventSleepWhileHosting)

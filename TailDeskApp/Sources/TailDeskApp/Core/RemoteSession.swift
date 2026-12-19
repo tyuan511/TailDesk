@@ -10,11 +10,13 @@ import Observation
 @MainActor
 final class RemoteSession: Identifiable {
     let id: String
-    let machine: MachineRecord
+    var machine: MachineRecord
     let frameRelay = FrameRelay()
 
     var sessionState: String = "connecting"
     var sessionMessage: String = L10n.t("Connecting…", "正在建立连接…")
+    var disconnectReason: String? = nil
+    var activeHostAddress: String
     var isConnected: Bool = false
     var isClosed: Bool = false
     var isReconnecting: Bool = false
@@ -23,30 +25,50 @@ final class RemoteSession: Identifiable {
     var remoteDisplays: [DisplayInfo] = []
     var activeRemoteDisplayID: UInt32 = 0
     var inputControlEnabled: Bool = true
+    var hostEnforcedViewOnly: Bool = false
     var localCursorEnabled: Bool = true
     var remoteCursorShape: RemoteCursorShape = .arrow
     var captureShortcuts: Bool = false
+    var relativeMouseMode: Bool = false
     var clipboardSyncEnabled: Bool = true
     var audioEnabled: Bool = true
+    var micPassthroughEnabled: Bool = false
     var remotePrivacyActive: Bool = false
+    var matchClientResolution: Bool = false
     var videoScaleMode: VideoScaleMode = .fit
+    var zoomScale: Double = 1.0
     var showHUD: Bool = true
+    var showStatsOverlay: Bool = false
+    var isRecording: Bool = false
     var transientToast: String?
 
+    // Remote File Browser state
+    var remoteBrowsePath: String = "~"
+    var remoteBrowseEntries: [RemoteFileEntry] = []
+    var remoteBrowseLoading: Bool = false
+    var remoteBrowseError: String? = nil
+
+    // Telemetry state
     var qualityConfig: QualityConfig
     var codecStatus: CodecStatus = CodecStatus()
     var stats: SessionStats = SessionStats()
     var renderFps: Double = 0
     var decodeMs: Double = 0
+    var latestLatency: LatencyBreakdownSample = LatencyBreakdownSample()
+    var rttHistory: [Double] = []
 
     var onLog: ((String) -> Void)?
     var onFileEvent: ((String, String) -> Void)?
     var onPinRequired: ((MachineRecord, String?) -> Void)?
     var onClosed: ((String) -> Void)?
+    var onPersistDevicePrefs: ((MachineRecord) -> Void)?
+    var onOpenDisplayInNewWindow: ((MachineRecord, UInt32) -> Void)?
 
     private let bridge = TailDeskTransport()
     private let decoder = HEVCDecoder()
     private let audioPlayer = AudioPlayerEngine()
+    private let micCapture = MicrophoneCaptureEngine()
+    private let recorder = RemoteSessionRecorder()
     private let clipboardSync = ClipboardSync()
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -58,6 +80,9 @@ final class RemoteSession: Identifiable {
     private let deviceID: String
     private var pendingSourcePaths: [String: String] = [:]
     private var tempZipPaths: Set<String> = []
+    private var candidateHosts: [String] = []
+    private var candidateHostIndex: Int = 0
+    private var lastMatchedSize: CGSize = .zero
 
     init(
         id: String,
@@ -67,22 +92,33 @@ final class RemoteSession: Identifiable {
         initialQuality: QualityConfig,
         localCursorEnabled: Bool,
         clipboardSyncEnabled: Bool,
-        audioEnabled: Bool
+        audioEnabled: Bool,
+        initialDisplayID: UInt32? = nil
     ) {
         self.id = id
         self.machine = machine
+        self.activeHostAddress = machine.host
         self.deviceID = deviceID
         self.downloadDir = downloadDir
-        self.qualityConfig = initialQuality
+        self.qualityConfig = machine.preferredQuality ?? initialQuality
         self.localCursorEnabled = localCursorEnabled
         self.clipboardSyncEnabled = clipboardSyncEnabled
-        self.audioEnabled = audioEnabled
+        self.audioEnabled = machine.preferredAudio ?? audioEnabled
+        self.captureShortcuts = machine.preferredCaptureShortcuts ?? false
+        self.matchClientResolution = machine.matchClientResolution
+        self.desiredRemoteDisplayID = initialDisplayID ?? machine.preferredDisplayID ?? 0
 
-        clipboardSync.enabled = clipboardSyncEnabled
-        audioPlayer.setMuted(!audioEnabled)
+        var hosts = [machine.host]
+        for alt in machine.alternateHosts where !alt.isEmpty && !hosts.contains(alt) {
+            hosts.append(alt)
+        }
+        self.candidateHosts = hosts
+
+        clipboardSync.enabled = self.clipboardSyncEnabled
+        audioPlayer.setMuted(!self.audioEnabled)
         bridge.setDeviceID(deviceID)
         bridge.setDownloadDir(path: downloadDir)
-        bridge.setQuality(initialQuality)
+        bridge.setQuality(self.qualityConfig)
         wireCallbacks()
     }
 
@@ -118,15 +154,21 @@ final class RemoteSession: Identifiable {
                     if self.desiredRemoteDisplayID != 0 {
                         self.selectRemoteDisplay(self.desiredRemoteDisplayID)
                     }
+                    if self.matchClientResolution {
+                        self.syncClientResolutionToHost()
+                    }
                 } else if state == "disconnected" {
                     self.isConnected = false
                     self.clipboardSync.stop()
                     self.stopKeepalive()
                     self.audioPlayer.stop()
+                    self.micCapture.stop()
+                    self.micPassthroughEnabled = false
                     self.remotePrivacyActive = false
                     self.remoteCursorShape = .arrow
                     self.decoder.invalidate()
                     if !self.userInitiatedDisconnect && !self.isClosed {
+                        self.disconnectReason = msg.isEmpty ? L10n.t("Network connection interrupted", "网络连接已中断") : msg
                         self.scheduleReconnect()
                     }
                 }
@@ -168,8 +210,38 @@ final class RemoteSession: Identifiable {
 
         bridge.onStats = { [weak self] s in
             Task { @MainActor in
-                self?.stats = s
+                guard let self else { return }
+                self.stats = s
+                if s.rttMs > 0 {
+                    self.rttHistory.append(s.rttMs)
+                    if self.rttHistory.count > 48 {
+                        self.rttHistory.removeFirst(self.rttHistory.count - 48)
+                    }
+                }
             }
+        }
+
+        frameRelay.onPresentedTiming = { [weak self] st in
+            let enc = st.encodeDoneNs > st.displayNs ? Double(st.encodeDoneNs - st.displayNs) / 1e6 : 0
+            let dec = st.decodeDoneNs > st.rxLastNs ? Double(st.decodeDoneNs - st.rxLastNs) / 1e6 : 0
+            let ren = st.presentedNs > st.decodeDoneNs ? Double(st.presentedNs - st.decodeDoneNs) / 1e6 : 0
+            let e2e = st.presentedNs > st.displayNs ? Double(st.presentedNs - st.displayNs) / 1e6 : 0
+            let sample = LatencyBreakdownSample(
+                captureToEncodeMs: min(80, enc),
+                encodeToTxMs: 0.3,
+                networkMs: 0,
+                decodeMs: min(80, dec),
+                renderMs: min(80, ren),
+                totalE2EMs: min(250, e2e),
+                timestamp: Date().timeIntervalSince1970
+            )
+            Task { @MainActor in
+                self?.latestLatency = sample
+            }
+        }
+
+        micCapture.onEncodedPacket = { [weak self] pkt in
+            self?.bridge.sendAudio(pkt)
         }
 
         decoder.onDecodedFrame = { [weak self] pb, _, decMs, timing in
@@ -189,26 +261,32 @@ final class RemoteSession: Identifiable {
         }
     }
 
-    func connect(isReconnect: Bool = false) async -> Result<Void, TailDeskError> {
+    func connect(isReconnect: Bool = false, forceTakeover: Bool = false) async -> Result<Void, TailDeskError> {
         userInitiatedDisconnect = false
         isClosed = false
         if !isReconnect {
             remoteDisplays = []
-            desiredRemoteDisplayID = 0
             reconnectAttempt = 0
             isReconnecting = false
+            disconnectReason = nil
+            candidateHostIndex = 0
             sessionState = "connecting"
-            sessionMessage = L10n.t("Connecting to \(machine.host):\(machine.port)…", "正在连接 \(machine.host):\(machine.port)…")
+            sessionMessage = L10n.t("Connecting to \(activeHostAddress):\(machine.port)…", "正在连接 \(activeHostAddress):\(machine.port)…")
+        } else if candidateHosts.count > 1 {
+            // Multi-path failover: cycle between LAN and Tailscale alternate addresses on reconnect!
+            candidateHostIndex = (candidateHostIndex + 1) % candidateHosts.count
+            activeHostAddress = candidateHosts[candidateHostIndex]
+            sessionMessage = L10n.t("Failing over to \(activeHostAddress):\(machine.port)…", "正在切换备用路径 \(activeHostAddress):\(machine.port)…")
         }
         renderFps = 0
         decodeMeter.reset()
 
-        let host = machine.host
+        let host = activeHostAddress
         let port = machine.port
         let pin = machine.pin
         let tHttp0 = tailDeskUptimeNs()
         let res = await Task.detached { [bridge] in
-            bridge.connectClient(host: host, port: port, pin: pin)
+            bridge.connectClient(host: host, port: port, pin: pin, forceTakeover: forceTakeover)
         }.value
         if ProcessInfo.processInfo.environment["TAILDESK_STAGE_TIMING"] == "1" {
             let ms = Double(tailDeskUptimeNs() - tHttp0) / 1e6
@@ -219,13 +297,21 @@ final class RemoteSession: Identifiable {
             return .success(())
         }
         switch res {
-        case .success:
+        case .success(let viewOnly):
+            hostEnforcedViewOnly = viewOnly
             bridge.setQuality(qualityConfig)
-            onLog?(isReconnect ? L10n.t("Reconnecting TailLink session to \(machine.name)…", "正在重建与 \(machine.name) 的 TailLink 会话…") : L10n.t("Starting TailLink session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 TailLink 会话"))
+            onLog?(isReconnect ? L10n.t("Reconnecting TailLink session to \(machine.name) via \(host)…", "正在通过 \(host) 重建与 \(machine.name) 的 TailLink 会话…") : L10n.t("Starting TailLink session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 TailLink 会话"))
             return .success(())
         case .failure(let err):
+            // If initial connect fails and we have an alternate host (e.g. LAN unreachable -> try Tailscale), fail over immediately!
+            if !isReconnect && candidateHostIndex + 1 < candidateHosts.count && err.message != "PAIRING_REQUIRED" && !err.message.hasPrefix("SESSION_BUSY:") {
+                candidateHostIndex += 1
+                activeHostAddress = candidateHosts[candidateHostIndex]
+                onLog?(L10n.t("Primary path \(host) failed; trying alternate path \(activeHostAddress)…", "主路径 \(host) 不可达，自动切换备用路径 \(activeHostAddress)…"))
+                return await connect(isReconnect: false, forceTakeover: forceTakeover)
+            }
             if isReconnect && !userInitiatedDisconnect {
-                onLog?(L10n.t("Reconnect failed for \(machine.name): \(err)", "重连 \(machine.name) 失败: \(err)"))
+                onLog?(L10n.t("Reconnect failed for \(machine.name) (\(host)): \(err)", "重连 \(machine.name) (\(host)) 失败: \(err)"))
                 scheduleReconnect()
             }
             return .failure(err)
@@ -244,7 +330,12 @@ final class RemoteSession: Identifiable {
         stopKeepalive()
         clipboardSync.stop()
         audioPlayer.stop()
-        if inputControlEnabled {
+        micCapture.stop()
+        micPassthroughEnabled = false
+        if isRecording {
+            stopRecording()
+        }
+        if inputControlEnabled && !hostEnforcedViewOnly {
             bridge.sendInput(.releaseAll)
         }
         bridge.sendControlJSON("{\"type\":\"bye\"}")
@@ -296,7 +387,7 @@ final class RemoteSession: Identifiable {
     // MARK: - Controls
 
     func sendInput(_ event: RemoteInputEvent) {
-        guard inputControlEnabled, !isClosed else { return }
+        guard inputControlEnabled, !hostEnforcedViewOnly, !isClosed else { return }
         bridge.sendInput(event)
     }
 
@@ -310,6 +401,7 @@ final class RemoteSession: Identifiable {
         if let json = encodeControlJSON(["type": "select_display", "display_id": displayID]) {
             bridge.sendControlJSON(json)
         }
+        persistPerDevicePreferences()
     }
 
     func selectRemoteDisplay(atIndex index: Int) {
@@ -325,6 +417,18 @@ final class RemoteSession: Identifiable {
         if let str = encodeQualityConfigJSON(cfg) {
             bridge.sendControlJSON(str)
         }
+        persistPerDevicePreferences()
+    }
+
+    private func persistPerDevicePreferences() {
+        var updated = machine
+        updated.preferredQuality = qualityConfig
+        updated.preferredAudio = audioEnabled
+        updated.preferredCaptureShortcuts = captureShortcuts
+        updated.preferredDisplayID = activeRemoteDisplayID != 0 ? activeRemoteDisplayID : nil
+        updated.matchClientResolution = matchClientResolution
+        machine = updated
+        onPersistDevicePrefs?(updated)
     }
 
     var currentBitrateChoice: Int {
@@ -443,12 +547,199 @@ final class RemoteSession: Identifiable {
     func toggleAudio() {
         audioEnabled.toggle()
         audioPlayer.setMuted(!audioEnabled)
+        persistPerDevicePreferences()
         showToast(audioEnabled ? L10n.t("Remote stereo audio enabled", "已开启远端立体声") : L10n.t("Remote audio muted", "已静音远端声音"))
+    }
+
+    func toggleMicPassthrough() {
+        if micPassthroughEnabled {
+            micCapture.stop()
+            micPassthroughEnabled = false
+            showToast(L10n.t("Microphone passthrough off", "已关闭麦克风透传"))
+        } else {
+            if micCapture.start() {
+                micPassthroughEnabled = true
+                showToast(L10n.t("Microphone passthrough live", "已开启双向麦克风透传"))
+            } else {
+                showToast(L10n.t("Unable to access microphone", "无法访问本机麦克风，请检查权限"))
+            }
+        }
     }
 
     func toggleCaptureShortcuts() {
         captureShortcuts.toggle()
-        showToast(captureShortcuts ? L10n.t("Shortcut capture enabled", "已开启系统快捷键透传") : L10n.t("Shortcut capture disabled", "已关闭系统快捷键透传"))
+        persistPerDevicePreferences()
+        if captureShortcuts {
+            showToast(L10n.t("Shortcut capture enabled (⌃⌥Esc to exit)", "已开启系统快捷键透传（⌃⌥Esc 随时退出）"))
+        } else {
+            showToast(L10n.t("Shortcut capture disabled", "已关闭系统快捷键透传"))
+        }
+    }
+
+    func toggleMatchClientResolution(for window: NSWindow? = nil) {
+        matchClientResolution.toggle()
+        persistPerDevicePreferences()
+        if matchClientResolution {
+            syncClientResolutionToHost(window: window)
+            showToast(L10n.t("Matching remote virtual display to local screen", "已开启自适应虚拟屏分辨率匹配"))
+        } else {
+            if let json = encodeControlJSON(["type": "match_resolution", "enabled": false]) {
+                bridge.sendControlJSON(json)
+            }
+            showToast(L10n.t("Restored host physical display", "已还原被控端物理显示器"))
+        }
+    }
+
+    func syncClientResolutionToHost(window: NSWindow? = nil) {
+        guard matchClientResolution, isConnected else { return }
+        let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let size = screen?.frame.size ?? CGSize(width: 1512, height: 982)
+        let w = UInt32(max(800, min(3840, Int(size.width.rounded()))) & ~1)
+        let h = UInt32(max(600, min(2400, Int(size.height.rounded()))) & ~1)
+        let hiDPI = (screen?.backingScaleFactor ?? 2.0) >= 1.5
+        let hz = Double(screen?.maximumFramesPerSecond ?? 60)
+        if let json = encodeControlJSON([
+            "type": "match_resolution",
+            "enabled": true,
+            "width": w,
+            "height": h,
+            "hidpi": hiDPI,
+            "refresh_rate": hz,
+        ]) {
+            bridge.sendControlJSON(json)
+        }
+    }
+
+    // MARK: - Screenshot, Recording, Remote Power & Volume
+
+    func takeLocalScreenshot() {
+        guard let pb = frameRelay.latestPixelBuffer() else {
+            showToast(L10n.t("No video frame available yet", "暂无画面可截图"))
+            return
+        }
+        let name = machine.name
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let saved = RemoteScreenshotCapture.saveScreenshot(pixelBuffer: pb, machineName: name)
+            await MainActor.run {
+                if let url = saved {
+                    self?.showToast(L10n.t("Saved screenshot: \(url.lastPathComponent)", "截图已存至桌面并复制：\(url.lastPathComponent)"))
+                } else {
+                    self?.showToast(L10n.t("Failed to save screenshot", "保存截图失败"))
+                }
+            }
+        }
+    }
+
+    func toggleRecording() {
+        if isRecording {
+            stopRecording()
+        } else {
+            let w = Int(codecStatus.width)
+            let h = Int(codecStatus.height)
+            guard w > 0, h > 0 else {
+                showToast(L10n.t("Wait for video stream before recording", "请等待画面加载后再开始录制"))
+                return
+            }
+            if let url = recorder.start(machineName: machine.name, width: w, height: h) {
+                isRecording = true
+                frameRelay.onFrameTap = { [recorder] pb in
+                    recorder.append(pixelBuffer: pb)
+                }
+                showToast(L10n.t("Recording to \(url.lastPathComponent)", "正在录制会话至 \(url.lastPathComponent)"))
+            } else {
+                showToast(L10n.t("Failed to start recording", "启动录制失败"))
+            }
+        }
+    }
+
+    func stopRecording() {
+        guard isRecording else { return }
+        isRecording = false
+        frameRelay.onFrameTap = nil
+        recorder.stop { [weak self] url in
+            Task { @MainActor in
+                if let url {
+                    self?.showToast(L10n.t("Saved recording: \(url.lastPathComponent)", "录屏已保存至影片/TailDesk：\(url.lastPathComponent)"))
+                }
+            }
+        }
+    }
+
+    func sendRemotePowerAction(_ action: String, label: String) {
+        guard !hostEnforcedViewOnly else {
+            showToast(L10n.t("Blocked in View-Only mode", "被控端当前为只读模式"))
+            return
+        }
+        if let json = encodeControlJSON(["type": "power_action", "action": action]) {
+            bridge.sendControlJSON(json)
+            showToast(L10n.t("Sent \(label)", "已发送远端指令：\(label)"))
+        }
+    }
+
+    func adjustRemoteVolume(delta: Float) {
+        if let json = encodeControlJSON(["type": "volume_adjust", "delta": Double(delta)]) {
+            bridge.sendControlJSON(json)
+        }
+    }
+
+    // MARK: - Remote File Browser Client
+
+    func browseRemoteDirectory(_ path: String) {
+        remoteBrowseLoading = true
+        remoteBrowseError = nil
+        if let json = encodeControlJSON(["type": "fs_list", "path": path]) {
+            bridge.sendControlJSON(json)
+        }
+    }
+
+    func browseRemoteParent() {
+        let cur = remoteBrowsePath.isEmpty ? "~" : remoteBrowsePath
+        if cur == "/" || cur == "~" { return }
+        let parent = (cur as NSString).deletingLastPathComponent
+        browseRemoteDirectory(parent.isEmpty ? "/" : parent)
+    }
+
+    func pullRemoteFile(path: String, name: String) {
+        if let json = encodeControlJSON(["type": "fs_pull", "path": path]) {
+            bridge.sendControlJSON(json)
+            showToast(L10n.t("Requesting \(name) from remote Mac…", "正在从远端拉取「\(name)」…"))
+        }
+    }
+
+    func createRemoteFolder(at path: String) {
+        if let json = encodeControlJSON(["type": "fs_mkdir", "path": path]) {
+            bridge.sendControlJSON(json)
+        }
+    }
+
+    func deleteRemoteFile(path: String) {
+        if let json = encodeControlJSON(["type": "fs_delete", "path": path]) {
+            bridge.sendControlJSON(json)
+        }
+    }
+
+    func sendFileWithResume(path: String, offset: UInt64) {
+        pendingSourcePaths[URL(fileURLWithPath: path).lastPathComponent] = path
+        bridge.sendFile(path: path, resumeOffset: offset)
+    }
+
+    func toggleRelativeMouseMode() {
+        relativeMouseMode.toggle()
+        if relativeMouseMode {
+            showToast(L10n.t("Relative mouse locked (⌃⌥Esc to release)", "已开启相对鼠标锁定（⌃⌥Esc 释放光标）"))
+        } else {
+            showToast(L10n.t("Relative mouse released", "已退出相对鼠标模式"))
+        }
+    }
+
+    func reconnectNow() {
+        guard !isClosed else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.connect(isReconnect: true)
+        }
     }
 
     func toggleRemotePrivacyScreen() {
@@ -519,6 +810,19 @@ final class RemoteSession: Identifiable {
         bridge.cancelFile(transferID: transferID)
     }
 
+    func sourcePathForPendingFile(named fileName: String) -> String? {
+        pendingSourcePaths[fileName]
+    }
+
+    func cleanupTempZipIfNeeded(path: String?) {
+        guard let path, tempZipPaths.remove(path) != nil else { return }
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    func updateDownloadDir(_ path: String) {
+        bridge.setDownloadDir(path: path)
+    }
+
     func pickAndSendFiles() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -580,6 +884,36 @@ final class RemoteSession: Identifiable {
         case "privacy_state":
             if let en = obj["enabled"] as? Bool {
                 remotePrivacyActive = en
+            }
+        case "host_policy":
+            if let vo = obj["view_only"] as? Bool {
+                hostEnforcedViewOnly = vo
+                showToast(vo
+                    ? L10n.t("Host switched session to View-Only", "被控端已切换为仅限观看（只读）模式")
+                    : L10n.t("Host enabled input control", "被控端已允许键鼠控制"))
+            }
+        case "volume_state":
+            if let vol = (obj["volume"] as? NSNumber)?.doubleValue {
+                showToast(L10n.t("Remote volume: \(Int((vol * 100).rounded()))%", "远端音量：\(Int((vol * 100).rounded()))%"))
+            }
+        case "fs_list_resp":
+            remoteBrowseLoading = false
+            if let resolved = obj["path"] as? String {
+                remoteBrowsePath = resolved
+            }
+            remoteBrowseError = obj["error"] as? String
+            if let rawEntries = obj["entries"],
+               let data = try? JSONSerialization.data(withJSONObject: rawEntries),
+               let decoded = try? JSONDecoder().decode([RemoteFileEntry].self, from: data) {
+                remoteBrowseEntries = decoded
+            } else if remoteBrowseError != nil {
+                remoteBrowseEntries = []
+            }
+        case "fs_op_resp":
+            if let err = obj["error"] as? String, !err.isEmpty {
+                showToast(err)
+            } else {
+                browseRemoteDirectory(remoteBrowsePath.isEmpty ? "~" : remoteBrowsePath)
             }
         case "clipboard_text", "clipboard_begin", "clipboard_chunk", "clipboard_end":
             clipboardSync.handleControlMessage(type: type, obj: obj)

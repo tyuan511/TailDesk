@@ -92,13 +92,15 @@ final class LANDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegat
         let txtData = sender.txtRecordData()
 
         var ipv4: String?
+        var ipv6: String?
         for data in addrs {
-            if let ip = Self.extractIPv4(from: data) {
+            if ipv4 == nil, let ip = Self.extractIPv4(from: data) {
                 ipv4 = ip
-                break
+            } else if ipv6 == nil, let ip6 = Self.extractIPv6(from: data) {
+                ipv6 = ip6
             }
         }
-        guard let hostIP = ipv4 else { return }
+        guard let hostIP = ipv4 ?? ipv6 else { return }
 
         var deviceID = ""
         var displayName = svcName
@@ -142,6 +144,19 @@ final class LANDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegat
             guard inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
             let ip = String(decoding: buf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
             return ip.hasPrefix("127.") ? nil : ip
+        }
+    }
+
+    nonisolated private static func extractIPv6(from data: Data) -> String? {
+        data.withUnsafeBytes { raw -> String? in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return nil }
+            guard ptr.pointee.sa_family == sa_family_t(AF_INET6) else { return nil }
+            var sin6 = raw.load(as: sockaddr_in6.self)
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else { return nil }
+            let ip = String(decoding: buf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+            if ip == "::1" || ip.lowercased().hasPrefix("fe80:") { return nil }
+            return ip
         }
     }
 }

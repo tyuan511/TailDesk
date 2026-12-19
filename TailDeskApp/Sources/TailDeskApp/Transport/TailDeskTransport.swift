@@ -18,6 +18,8 @@ final class TailDeskTransport: @unchecked Sendable {
     var onAudioFrame: ((Data) -> Void)?
     var onPairingRequest: ((PendingPairingRequest) -> Void)?
     var onTrustedPeersChanged: (() -> Void)?
+    var onHostPeerConnected: ((String, String, Bool) -> Void)?
+    var onSessionApprovalRequest: ((String, String, String, Bool, @escaping @Sendable (String) -> Void) -> Void)?
 
     private let tailLink: TailLinkEngine
 
@@ -77,6 +79,12 @@ final class TailDeskTransport: @unchecked Sendable {
         eng.onTrustedPeersChanged = { [weak self] in
             self?.onTrustedPeersChanged?()
         }
+        eng.onHostPeerConnected = { [weak self] name, devID, viewOnly in
+            self?.onHostPeerConnected?(name, devID, viewOnly)
+        }
+        eng.onSessionApprovalRequest = { [weak self] reqID, name, devID, viaTS, reply in
+            self?.onSessionApprovalRequest?(reqID, name, devID, viaTS, reply)
+        }
     }
 
     func setDeviceID(_ id: String) {
@@ -103,8 +111,12 @@ final class TailDeskTransport: @unchecked Sendable {
         tailLink.stopHost()
     }
 
-    func connectClient(host: String, port: UInt16, pin: String) -> Result<Void, TailDeskError> {
-        tailLink.connectClient(host: host, port: port, pin: pin, encrypt: true).map { _ in () }
+    func setHostGovernance(accessPolicy: HostAccessPolicy, confirmTakeover: Bool) {
+        tailLink.setHostGovernance(accessPolicyRaw: accessPolicy.rawValue, confirmTakeover: confirmTakeover)
+    }
+
+    func connectClient(host: String, port: UInt16, pin: String, forceTakeover: Bool = false) -> Result<Bool, TailDeskError> {
+        tailLink.connectClient(host: host, port: port, pin: pin, encrypt: true, forceTakeover: forceTakeover).map { $0.viewOnly }
     }
 
     func disconnect() {
@@ -178,8 +190,8 @@ final class TailDeskTransport: @unchecked Sendable {
         tailLink.sendAudio(pcmData)
     }
 
-    func sendFile(path: String) {
-        tailLink.sendFile(path: path)
+    func sendFile(path: String, resumeOffset: UInt64 = 0) {
+        tailLink.sendFile(path: path, resumeOffset: resumeOffset)
     }
 
     func cancelFile(transferID: UInt64) {

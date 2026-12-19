@@ -12,6 +12,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
     var clientUDPPort: UInt16
     var encrypt: Bool = true
     var features: UInt32 = 0
+    var forceTakeover: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case protoVersion = "proto_version"
@@ -24,6 +25,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
         case clientUDPPort = "client_udp_port"
         case encrypt
         case features
+        case forceTakeover = "force_takeover"
     }
 
     init(
@@ -36,7 +38,8 @@ struct TailLinkConnectRequest: Codable, Sendable {
         clientSig: String = "",
         clientUDPPort: UInt16,
         encrypt: Bool = true,
-        features: UInt32 = 0
+        features: UInt32 = 0,
+        forceTakeover: Bool = false
     ) {
         self.protoVersion = protoVersion
         self.clientID = clientID
@@ -48,6 +51,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
         self.clientUDPPort = clientUDPPort
         self.encrypt = encrypt
         self.features = features
+        self.forceTakeover = forceTakeover
     }
 
     init(from decoder: Decoder) throws {
@@ -62,6 +66,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
         clientUDPPort = try c.decode(UInt16.self, forKey: .clientUDPPort)
         encrypt = try c.decodeIfPresent(Bool.self, forKey: .encrypt) ?? true
         features = try c.decodeIfPresent(UInt32.self, forKey: .features) ?? 0
+        forceTakeover = try c.decodeIfPresent(Bool.self, forKey: .forceTakeover) ?? false
     }
 }
 
@@ -81,6 +86,9 @@ struct TailLinkConnectResponse: Codable, Sendable {
     var encrypt: Bool
     var viaTailscale: Bool = false
     var features: UInt32 = 0
+    var sessionBusy: Bool = false
+    var activePeerName: String = ""
+    var viewOnly: Bool = false
     var error: String?
 
     enum CodingKeys: String, CodingKey {
@@ -98,6 +106,9 @@ struct TailLinkConnectResponse: Codable, Sendable {
         case displays, encrypt
         case viaTailscale = "via_tailscale"
         case features
+        case sessionBusy = "session_busy"
+        case activePeerName = "active_peer_name"
+        case viewOnly = "view_only"
         case error
     }
 
@@ -117,6 +128,9 @@ struct TailLinkConnectResponse: Codable, Sendable {
         encrypt: Bool,
         viaTailscale: Bool = false,
         features: UInt32 = 0,
+        sessionBusy: Bool = false,
+        activePeerName: String = "",
+        viewOnly: Bool = false,
         error: String?
     ) {
         self.ok = ok
@@ -134,6 +148,9 @@ struct TailLinkConnectResponse: Codable, Sendable {
         self.encrypt = encrypt
         self.viaTailscale = viaTailscale
         self.features = features
+        self.sessionBusy = sessionBusy
+        self.activePeerName = activePeerName
+        self.viewOnly = viewOnly
         self.error = error
     }
 
@@ -154,6 +171,9 @@ struct TailLinkConnectResponse: Codable, Sendable {
         encrypt = try c.decodeIfPresent(Bool.self, forKey: .encrypt) ?? true
         viaTailscale = try c.decodeIfPresent(Bool.self, forKey: .viaTailscale) ?? false
         features = try c.decodeIfPresent(UInt32.self, forKey: .features) ?? 0
+        sessionBusy = try c.decodeIfPresent(Bool.self, forKey: .sessionBusy) ?? false
+        activePeerName = try c.decodeIfPresent(String.self, forKey: .activePeerName) ?? ""
+        viewOnly = try c.decodeIfPresent(Bool.self, forKey: .viewOnly) ?? false
         error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }
@@ -258,43 +278,89 @@ final class TailLinkSignalingServer: @unchecked Sendable {
         self.onPairInit = onPairInit
         self.onPairComplete = onPairComplete
 
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard fd >= 0 else {
-            throw TailDeskError(message: L10n.t("Failed to create signaling socket", "无法创建信令 Socket"))
-        }
-        var reuse: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var noSigPipe: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var fd = Darwin.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+        var useIPv6 = false
+        if fd >= 0 {
+            var reuse: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var noSigPipe: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var v6Only: Int32 = 0
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size))
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = INADDR_ANY
-
-        let bindRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = port.bigEndian
+            addr6.sin6_addr = in6addr_any
+            let bind6 = withUnsafePointer(to: &addr6) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            if bind6 == 0 {
+                useIPv6 = true
+            } else {
+                Darwin.close(fd)
+                fd = -1
             }
         }
-        guard bindRes == 0 else {
-            let err = String(cString: strerror(errno))
-            Darwin.close(fd)
-            throw TailDeskError(message: L10n.t("Failed to bind port \(port): \(err)", "监听端口 \(port) 失败: \(err)"))
+
+        if !useIPv6 {
+            fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else {
+                throw TailDeskError(message: L10n.t("Failed to create signaling socket", "无法创建信令 Socket"))
+            }
+            var reuse: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var noSigPipe: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr.s_addr = INADDR_ANY
+
+            let bindRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRes == 0 else {
+                let err = String(cString: strerror(errno))
+                Darwin.close(fd)
+                throw TailDeskError(message: L10n.t("Failed to bind port \(port): \(err)", "监听端口 \(port) 失败: \(err)"))
+            }
         }
+
         guard Darwin.listen(fd, 16) == 0 else {
             Darwin.close(fd)
             throw TailDeskError(message: L10n.t("Failed to listen on port \(port)", "监听端口 \(port) 失败"))
         }
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len)
+
+        var boundPort: UInt16 = port
+        if useIPv6 {
+            var a6 = sockaddr_in6()
+            var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            _ = withUnsafeMutablePointer(to: &a6) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(fd, $0, &len)
+                }
             }
+            boundPort = UInt16(bigEndian: a6.sin6_port)
+        } else {
+            var a4 = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &a4) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(fd, $0, &len)
+                }
+            }
+            boundPort = UInt16(bigEndian: a4.sin_port)
         }
         self.listenFD = fd
-        self.port = UInt16(bigEndian: addr.sin_port)
+        self.port = boundPort
 
         let t = Thread { [weak self] in
             self?.acceptLoop()
@@ -330,10 +396,31 @@ final class TailLinkSignalingServer: @unchecked Sendable {
         return stopped
     }
 
-    private static func ipString(from addr: inout sockaddr_in) -> String {
-        var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        inet_ntop(AF_INET, &addr.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
-        return String(decoding: ipBuf.prefix(while: { $0 != 0 }).map(UInt8.init), as: UTF8.self)
+    private static func ipString(from storage: inout sockaddr_storage) -> String {
+        if storage.ss_family == sa_family_t(AF_INET) {
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            withUnsafePointer(to: &storage) {
+                $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    var a = sin.pointee.sin_addr
+                    inet_ntop(AF_INET, &a, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                }
+            }
+            return String(decoding: ipBuf.prefix(while: { $0 != 0 }).map(UInt8.init), as: UTF8.self)
+        } else if storage.ss_family == sa_family_t(AF_INET6) {
+            var ipBuf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            withUnsafePointer(to: &storage) {
+                $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                    var a = sin6.pointee.sin6_addr
+                    inet_ntop(AF_INET6, &a, &ipBuf, socklen_t(INET6_ADDRSTRLEN))
+                }
+            }
+            let s = String(decoding: ipBuf.prefix(while: { $0 != 0 }).map(UInt8.init), as: UTF8.self)
+            if s.lowercased().hasPrefix("::ffff:") {
+                return String(s.dropFirst(7))
+            }
+            return s
+        }
+        return ""
     }
 
     private func acceptLoop() {
@@ -342,8 +429,8 @@ final class TailLinkSignalingServer: @unchecked Sendable {
             let pr = Darwin.poll(&pfd, 1, 200)
             if pr <= 0 { continue }
 
-            var peerAddr = sockaddr_in()
-            var peerLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var peerAddr = sockaddr_storage()
+            var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let clientFD = withUnsafeMutablePointer(to: &peerAddr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     Darwin.accept(listenFD, $0, &peerLen)
@@ -351,8 +438,8 @@ final class TailLinkSignalingServer: @unchecked Sendable {
             }
             if clientFD < 0 { continue }
 
-            var localAddr = sockaddr_in()
-            var localLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var localAddr = sockaddr_storage()
+            var localLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
             _ = withUnsafeMutablePointer(to: &localAddr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     Darwin.getsockname(clientFD, $0, &localLen)
@@ -532,7 +619,8 @@ enum TailLinkSignalingClient {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        let header = "POST \(path) HTTP/1.1\r\nHost: \(trimmedHost):\(port)\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+        let hostHeader = trimmedHost.contains(":") ? "[\(trimmedHost)]:\(port)" : "\(trimmedHost):\(port)"
+        let header = "POST \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
         var reqBytes = Data(header.utf8)
         reqBytes.append(bodyData)
 
@@ -636,13 +724,16 @@ enum TailLinkSignalingClient {
     }
 
     static func connect(host: String, port: UInt16, request: TailLinkConnectRequest) -> Result<TailLinkConnectResponse, TailDeskError> {
-        switch postJSON(host: host, port: port, path: "/taillink/connect", request: request) as Result<(TailLinkConnectResponse, Int), TailDeskError> {
+        switch postJSON(host: host, port: port, path: "/taillink/connect", request: request, timeout: 28.0) as Result<(TailLinkConnectResponse, Int), TailDeskError> {
         case .success(let (decoded, _)):
             if decoded.ok {
                 return .success(decoded)
             }
             if decoded.pairingRequired {
                 return .failure(TailDeskError(message: "PAIRING_REQUIRED"))
+            }
+            if decoded.sessionBusy {
+                return .failure(TailDeskError(message: "SESSION_BUSY:\(decoded.activePeerName)"))
             }
             return .failure(TailDeskError(message: decoded.error ?? L10n.t("Connection rejected", "连接被拒绝")))
         case .failure(let err):

@@ -30,7 +30,13 @@ final class AppState {
     var remoteDisplays: [DisplayInfo] = []
     var activeRemoteDisplayID: UInt32 = 0
     var inputControlEnabled: Bool = true
+    var localCursorEnabled: Bool = true
+    var remoteCursorShape: RemoteCursorShape = .arrow
+    var captureShortcuts: Bool = false
+    var clipboardSyncEnabled: Bool = true
+    var videoScaleMode: VideoScaleMode = .fit
     var showHUD: Bool = true
+    var transientToast: String?
 
     // Quality & encoding
     var qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
@@ -59,13 +65,17 @@ final class AppState {
     private let encoder = HEVCEncoder()
     private let decoder = HEVCDecoder()
     private let injector = InputInjector()
+    private let cursorMonitor = CursorMonitor()
+    private let clipboardSync = ClipboardSync()
     private let inputDecoder = JSONDecoder()
     private var captureTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
     private var decodeFrameCount = 0
     private var fpsWindowStart = CFAbsoluteTimeGetCurrent()
     private var encodeMsWindow: Double = 0
     private var decodeMsWindow: Double = 0
     private var isHostRoleActive = false
+    private var hostHideCursor = true
 
     init() {
         let caps = encoder.probedCapabilities
@@ -84,19 +94,49 @@ final class AppState {
     }
 
     private func wireCallbacks() {
+        cursorMonitor.onShapeChange = { [weak self] shape in
+            guard let self, self.isHostRoleActive, self.sessionState == "connected" else { return }
+            if let json = self.encodeControlJSON(["type": "cursor_shape", "shape": shape.rawValue]) {
+                self.bridge.sendControlJSON(json)
+            }
+        }
+
+        clipboardSync.onSendControlJSON = { [weak self] json in
+            self?.bridge.sendControlJSON(json)
+        }
+
+        clipboardSync.onSyncNotice = { [weak self] msg in
+            self?.appendLog(msg)
+            self?.showToast(msg)
+        }
+
         bridge.onState = { [weak self] state, msg in
             Task { @MainActor in
                 guard let self else { return }
                 self.sessionState = state
                 self.sessionMessage = msg
                 self.appendLog("[\(state)] \(msg)")
-                if state == "connected" && self.isHostRoleActive {
-                    self.startHostCaptureIfNeeded()
-                } else if state == "disconnected" {
+                if state == "connected" {
+                    if self.clipboardSyncEnabled {
+                        self.clipboardSync.start()
+                    }
                     if self.isHostRoleActive {
+                        self.startHostCaptureIfNeeded()
+                        if self.hostHideCursor {
+                            self.cursorMonitor.start()
+                        }
+                    } else if self.isViewingRemote {
+                        self.sendCursorModeToHost()
+                    }
+                } else if state == "disconnected" {
+                    self.clipboardSync.stop()
+                    self.cursorMonitor.stop()
+                    if self.isHostRoleActive {
+                        self.injector.releaseAll()
                         self.captureTask?.cancel()
                         await self.capture.stop()
                     } else if self.isViewingRemote {
+                        self.remoteCursorShape = .arrow
                         self.decoder.invalidate()
                     }
                 }
@@ -321,6 +361,9 @@ final class AppState {
 
     func stopHosting() {
         captureTask?.cancel()
+        cursorMonitor.stop()
+        clipboardSync.stop()
+        injector.releaseAll()
         Task { await capture.stop() }
         encoder.invalidate()
         bridge.stopHost()
@@ -332,15 +375,17 @@ final class AppState {
         captureTask?.cancel()
         let displayID = hostActiveDisplayID
         let cfg = qualityConfig
+        let hideCursor = hostHideCursor
         captureTask = Task {
             do {
                 await refreshLocalDisplays()
                 let use10 = cfg.prefer10bit && codecStatus.supports10Bit
-                let dims = try await capture.start(displayID: displayID, config: cfg, use10Bit: use10)
+                let dims = try await capture.start(displayID: displayID, config: cfg, use10Bit: use10, showsCursor: !hideCursor)
                 injector.activeDisplayID = displayID
                 encoder.configure(width: dims.width, height: dims.height, config: cfg)
                 encoder.requestKeyframe()
-                appendLog("开始采集显示器 \(displayID) (\(dims.width)×\(dims.height), \(use10 ? "10-bit P010" : "8-bit NV12"))")
+                let modeLabel = cfg.hidpi ? "HiDPI" : "1x"
+                appendLog("开始采集显示器 \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"))")
                 sendDisplaysToClient()
             } catch {
                 errorBanner = "屏幕采集启动失败，请确认已授予屏幕录制权限: \(error.localizedDescription)"
@@ -405,7 +450,12 @@ final class AppState {
     }
 
     func disconnectSession() {
+        if isViewingRemote && inputControlEnabled {
+            bridge.sendInput(.releaseAll)
+        }
         isViewingRemote = false
+        clipboardSync.stop()
+        remoteCursorShape = .arrow
         decoder.invalidate()
         bridge.disconnect()
         remoteDisplays = []
@@ -431,10 +481,8 @@ final class AppState {
         if isHostRoleActive && sessionState == "connected" {
             Task {
                 let use10 = cfg.prefer10bit && codecStatus.supports10Bit
-                await capture.updateConfig(config: cfg, use10Bit: use10)
-                let scale = max(0.5, min(1.0, cfg.scale))
-                if let d = hostDisplays.first(where: { $0.id == hostActiveDisplayID }) {
-                    encoder.configure(width: Int32(Double(d.width) * scale), height: Int32(Double(d.height) * scale), config: cfg)
+                if let dims = await capture.updateConfig(config: cfg, use10Bit: use10, showsCursor: !hostHideCursor) {
+                    encoder.configure(width: dims.width, height: dims.height, config: cfg)
                 }
             }
         } else if isViewingRemote {
@@ -449,9 +497,82 @@ final class AppState {
         }
     }
 
+    func toggleHiDPI() {
+        var cfg = qualityConfig
+        cfg.hidpi.toggle()
+        applyQualityConfig(cfg)
+        showToast(cfg.hidpi ? "已切换为 HiDPI 原生像素" : "已切换为 1x 逻辑像素")
+    }
+
+    func toggleInputControl() {
+        if inputControlEnabled {
+            bridge.sendInput(.releaseAll)
+        }
+        inputControlEnabled.toggle()
+    }
+
+    func toggleLocalCursor() {
+        localCursorEnabled.toggle()
+        if !localCursorEnabled {
+            remoteCursorShape = .arrow
+        }
+        if isViewingRemote && sessionState == "connected" {
+            sendCursorModeToHost()
+        }
+        showToast(localCursorEnabled ? "已开启本地零延迟光标" : "已切换为远端画面光标")
+    }
+
+    func toggleClipboardSync() {
+        clipboardSyncEnabled.toggle()
+        clipboardSync.enabled = clipboardSyncEnabled
+        if clipboardSyncEnabled && sessionState == "connected" {
+            clipboardSync.start()
+        } else if !clipboardSyncEnabled {
+            clipboardSync.stop()
+        }
+        showToast(clipboardSyncEnabled ? "双向剪贴板已开启" : "双向剪贴板已暂停")
+    }
+
+    func toggleCaptureShortcuts() {
+        captureShortcuts.toggle()
+        showToast(captureShortcuts ? "已开启系统快捷键透传" : "已关闭系统快捷键透传")
+    }
+
+    func sendShortcut(keyCode: UInt16, flags: NSEvent.ModifierFlags, label: String? = nil) {
+        guard isViewingRemote, inputControlEnabled else { return }
+        let cgFlags = InputModifierSanitizer.cgFlags(from: flags)
+        bridge.sendInput(.keyDown(keyCode: keyCode, flags: cgFlags))
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(45))
+            self?.bridge.sendInput(.keyUp(keyCode: keyCode, flags: cgFlags))
+            try? await Task.sleep(for: .milliseconds(15))
+            self?.bridge.sendInput(.flagsChanged(keyCode: 0, flags: 0))
+        }
+        if let label {
+            showToast("已发送 \(label)")
+        }
+    }
+
     func sendInput(_ event: RemoteInputEvent) {
         guard isViewingRemote, inputControlEnabled else { return }
         bridge.sendInput(event)
+    }
+
+    private func sendCursorModeToHost() {
+        if let json = encodeControlJSON(["type": "cursor_mode", "hide_remote": localCursorEnabled]) {
+            bridge.sendControlJSON(json)
+        }
+    }
+
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        transientToast = message
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            if !Task.isCancelled {
+                self?.transientToast = nil
+            }
+        }
     }
 
     func sendFiles(_ urls: [URL]) {
@@ -513,6 +634,28 @@ final class AppState {
             if let bd = obj["bit_depth"] as? NSNumber { codecStatus.bitDepth = bd.uint32Value }
             if let w = obj["width"] as? NSNumber { codecStatus.width = w.uint32Value }
             if let h = obj["height"] as? NSNumber { codecStatus.height = h.uint32Value }
+        case "cursor_shape":
+            if !isHostRoleActive,
+               let raw = obj["shape"] as? String,
+               let shape = RemoteCursorShape(rawValue: raw) {
+                remoteCursorShape = shape
+            }
+        case "cursor_mode":
+            if isHostRoleActive, let hide = obj["hide_remote"] as? Bool {
+                hostHideCursor = hide
+                let cfg = qualityConfig
+                let use10 = cfg.prefer10bit && codecStatus.supports10Bit
+                Task {
+                    await capture.setShowsCursor(!hide, config: cfg, use10Bit: use10)
+                }
+                if hide && sessionState == "connected" {
+                    cursorMonitor.start()
+                } else {
+                    cursorMonitor.stop()
+                }
+            }
+        case "clipboard_text", "clipboard_begin", "clipboard_chunk", "clipboard_end":
+            clipboardSync.handleControlMessage(type: type, obj: obj)
         default:
             break
         }

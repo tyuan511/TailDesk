@@ -13,20 +13,71 @@ private struct SendableTextureHold: @unchecked Sendable {
 
 final class MetalRemoteCanvasView: NSView {
     var onInputEvent: ((RemoteInputEvent) -> Void)?
-    var inputEnabled: Bool = true
     var onFileDrop: (([URL]) -> Void)?
+    var onTopEdgeHover: ((Bool) -> Void)?
 
-    private let metalLayer = CAMetalLayer()
+    var inputEnabled: Bool = true {
+        didSet {
+            if oldValue && !inputEnabled {
+                onInputEvent?(.releaseAll)
+            }
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    var localCursorEnabled: Bool = true {
+        didSet {
+            if oldValue != localCursorEnabled {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+
+    var remoteCursorShape: RemoteCursorShape = .arrow {
+        didSet {
+            if oldValue != remoteCursorShape {
+                window?.invalidateCursorRects(for: self)
+                if localCursorEnabled && inputEnabled, let window, window.isKeyWindow {
+                    let pt = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                    if videoContentRect().contains(pt) {
+                        CursorMonitor.nsCursor(for: remoteCursorShape).set()
+                    }
+                }
+            }
+        }
+    }
+
+    var captureShortcuts: Bool = false {
+        didSet {
+            if oldValue != captureShortcuts {
+                updateKeyMonitor()
+            }
+        }
+    }
+
+    var scaleMode: VideoScaleMode = .fit {
+        didSet {
+            videoSizeLock.lock()
+            renderScaleMode = scaleMode
+            videoSizeLock.unlock()
+        }
+    }
+
+    nonisolated(unsafe) private let metalLayer = CAMetalLayer()
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
-    private var textureCache: CVMetalTextureCache?
-    private var yuvPipeline: MTLRenderPipelineState?
-    private var bgraPipeline: MTLRenderPipelineState?
-    private var samplerState: MTLSamplerState?
-    private var currentVideoSize: CGSize = .zero
+    nonisolated(unsafe) private var textureCache: CVMetalTextureCache?
+    nonisolated(unsafe) private var yuvPipeline: MTLRenderPipelineState?
+    nonisolated(unsafe) private var bgraPipeline: MTLRenderPipelineState?
+    nonisolated(unsafe) private var samplerState: MTLSamplerState?
+    nonisolated(unsafe) private var currentVideoSize: CGSize = .zero
+    nonisolated(unsafe) private var renderScaleMode: VideoScaleMode = .fit
     private let videoSizeLock = NSLock()
     private var trackingArea: NSTrackingArea?
     private var lastMoveSentAt: CFTimeInterval = 0
+    private var lastTopEdgeState = false
+    nonisolated(unsafe) private var keyMonitor: Any?
+    nonisolated(unsafe) private var resignObservers: [NSObjectProtocol] = []
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -42,6 +93,98 @@ final class MetalRemoteCanvasView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) not supported")
+    }
+
+    deinit {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        for obs in resignObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        for obs in resignObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        resignObservers.removeAll()
+
+        if let window {
+            let nc = NotificationCenter.default
+            resignObservers.append(
+                nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.releaseAllInput()
+                    }
+                }
+            )
+            resignObservers.append(
+                nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.releaseAllInput()
+                    }
+                }
+            )
+        } else {
+            releaseAllInput()
+        }
+        updateKeyMonitor()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        releaseAllInput()
+        return super.resignFirstResponder()
+    }
+
+    private func releaseAllInput() {
+        guard inputEnabled else { return }
+        onInputEvent?(.releaseAll)
+    }
+
+    private func updateKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        guard captureShortcuts, window != nil else { return }
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            guard let self else { return event }
+            guard self.inputEnabled,
+                  self.captureShortcuts,
+                  let win = self.window,
+                  win.isKeyWindow,
+                  event.window == win else {
+                return event
+            }
+
+            let flags = event.modifierFlags
+            // Always keep Ctrl+Cmd+F available to exit/enter macOS fullscreen safely.
+            if event.type == .keyDown,
+               event.keyCode == 3 /* F */,
+               flags.contains(.command),
+               flags.contains(.control),
+               !flags.contains(.option),
+               !flags.contains(.shift) {
+                return event
+            }
+
+            // Intercept Command/Control system combinations that AppKit menus would otherwise swallow.
+            let hasSysModifier = flags.contains(.command) || flags.contains(.control)
+            let isCmdKeyCombo = hasSysModifier && (event.type == .keyDown || event.type == .keyUp)
+            if isCmdKeyCombo {
+                let cgFlags = InputModifierSanitizer.cgFlags(from: flags)
+                if event.type == .keyDown {
+                    self.onInputEvent?(.keyDown(keyCode: event.keyCode, flags: cgFlags))
+                } else {
+                    self.onInputEvent?(.keyUp(keyCode: event.keyCode, flags: cgFlags))
+                }
+                return nil
+            }
+            return event
+        }
     }
 
     private func configureMetal() {
@@ -143,10 +286,38 @@ final class MetalRemoteCanvasView: NSView {
         if let ta = trackingArea {
             removeTrackingArea(ta)
         }
-        let opts: NSTrackingArea.Options = [.activeInKeyWindow, .mouseMoved, .inVisibleRect]
+        let opts: NSTrackingArea.Options = [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .inVisibleRect]
         let ta = NSTrackingArea(rect: bounds, options: opts, owner: self, userInfo: nil)
         addTrackingArea(ta)
         trackingArea = ta
+    }
+
+    override func resetCursorRects() {
+        discardCursorRects()
+        guard inputEnabled, localCursorEnabled else { return }
+        let rect = videoContentRect()
+        guard rect.width > 0 && rect.height > 0 else { return }
+        addCursorRect(rect, cursor: CursorMonitor.nsCursor(for: remoteCursorShape))
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        guard inputEnabled, localCursorEnabled else {
+            super.cursorUpdate(with: event)
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        if videoContentRect().contains(pt) {
+            CursorMonitor.nsCursor(for: remoteCursorShape).set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if lastTopEdgeState {
+            lastTopEdgeState = false
+            onTopEdgeHover?(false)
+        }
     }
 
     /// Thread-safe GPU render entry point called from dedicated render queue (never stalls main UI thread).
@@ -158,8 +329,17 @@ final class MetalRemoteCanvasView: NSView {
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
         videoSizeLock.lock()
+        let prevSize = currentVideoSize
         currentVideoSize = CGSize(width: w, height: h)
+        let mode = renderScaleMode
         videoSizeLock.unlock()
+
+        if prevSize != CGSize(width: w, height: h) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.window?.invalidateCursorRects(for: self)
+            }
+        }
 
         let pixFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let planeCount = CVPixelBufferGetPlaneCount(pixelBuffer)
@@ -181,10 +361,16 @@ final class MetalRemoteCanvasView: NSView {
         let videoAspect = Double(w) / max(1.0, Double(h))
         let viewAspect = drawW / max(1.0, drawH)
         var scale = SIMD2<Float>(1.0, 1.0)
-        if videoAspect > viewAspect {
-            scale.y = Float(viewAspect / videoAspect)
-        } else {
-            scale.x = Float(videoAspect / viewAspect)
+        switch mode {
+        case .fit:
+            if videoAspect > viewAspect {
+                scale.y = Float(viewAspect / videoAspect)
+            } else {
+                scale.x = Float(videoAspect / viewAspect)
+            }
+        case .actual:
+            scale.x = Float(Double(w) / max(1.0, drawW))
+            scale.y = Float(Double(h) / max(1.0, drawH))
         }
 
         if isBiPlanar, let pipeline = yuvPipeline {
@@ -248,33 +434,63 @@ final class MetalRemoteCanvasView: NSView {
         cmdBuf.commit()
     }
 
-    private func normalizedPoint(for event: NSEvent) -> (Double, Double)? {
+    private func normalizedPoint(for event: NSEvent, clamp: Bool = false) -> (Double, Double)? {
         let pt = convert(event.locationInWindow, from: nil)
         let rect = videoContentRect()
         guard rect.width > 0 && rect.height > 0 else { return nil }
-        let nx = (pt.x - rect.origin.x) / rect.width
-        let ny = 1.0 - (pt.y - rect.origin.y) / rect.height
-        guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return nil }
+        var nx = (pt.x - rect.origin.x) / rect.width
+        var ny = 1.0 - (pt.y - rect.origin.y) / rect.height
+        if clamp {
+            nx = max(0, min(1, nx))
+            ny = max(0, min(1, ny))
+        } else {
+            guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return nil }
+        }
         return (Double(nx), Double(ny))
     }
 
     private func videoContentRect() -> CGRect {
         videoSizeLock.lock()
         let size = currentVideoSize
+        let mode = renderScaleMode
         videoSizeLock.unlock()
         guard size.width > 0 && size.height > 0 else { return bounds }
-        let videoAspect = size.width / size.height
-        let viewAspect = bounds.width / max(1, bounds.height)
-        if videoAspect > viewAspect {
-            let h = bounds.width / videoAspect
-            return CGRect(x: 0, y: (bounds.height - h) / 2, width: bounds.width, height: h)
-        } else {
-            let w = bounds.height * videoAspect
-            return CGRect(x: (bounds.width - w) / 2, y: 0, width: w, height: bounds.height)
+        switch mode {
+        case .fit:
+            let videoAspect = size.width / size.height
+            let viewAspect = bounds.width / max(1, bounds.height)
+            if videoAspect > viewAspect {
+                let h = bounds.width / videoAspect
+                return CGRect(x: 0, y: (bounds.height - h) / 2, width: bounds.width, height: h)
+            } else {
+                let w = bounds.height * videoAspect
+                return CGRect(x: (bounds.width - w) / 2, y: 0, width: w, height: bounds.height)
+            }
+        case .actual:
+            let backing = window?.backingScaleFactor ?? 2.0
+            let ptW = size.width / max(1.0, backing)
+            let ptH = size.height / max(1.0, backing)
+            return CGRect(
+                x: (bounds.width - ptW) / 2,
+                y: (bounds.height - ptH) / 2,
+                width: ptW,
+                height: ptH
+            )
+        }
+    }
+
+    private func updateTopEdgeHover(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let distFromTop = bounds.height - pt.y
+        let inZone = lastTopEdgeState ? (distFromTop <= 72) : (distFromTop <= 28)
+        if inZone != lastTopEdgeState {
+            lastTopEdgeState = inZone
+            onTopEdgeHover?(inZone)
         }
     }
 
     override func mouseMoved(with event: NSEvent) {
+        updateTopEdgeHover(with: event)
         guard inputEnabled else { return }
         let now = CACurrentMediaTime()
         guard now - lastMoveSentAt >= 0.008 else { return }
@@ -283,8 +499,19 @@ final class MetalRemoteCanvasView: NSView {
         onInputEvent?(.mouseMove(x: x, y: y))
     }
 
-    override func mouseDragged(with event: NSEvent) { mouseMoved(with: event) }
-    override func rightMouseDragged(with event: NSEvent) { mouseMoved(with: event) }
+    private func sendDrag(button: Int, with event: NSEvent) {
+        updateTopEdgeHover(with: event)
+        guard inputEnabled else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastMoveSentAt >= 0.006 else { return }
+        guard let (x, y) = normalizedPoint(for: event, clamp: true) else { return }
+        lastMoveSentAt = now
+        onInputEvent?(.mouseDrag(button: button, x: x, y: y))
+    }
+
+    override func mouseDragged(with event: NSEvent) { sendDrag(button: 0, with: event) }
+    override func rightMouseDragged(with event: NSEvent) { sendDrag(button: 1, with: event) }
+    override func otherMouseDragged(with event: NSEvent) { sendDrag(button: 2, with: event) }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
@@ -309,6 +536,7 @@ final class MetalRemoteCanvasView: NSView {
     }
 
     override func otherMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
         guard inputEnabled, let (x, y) = normalizedPoint(for: event) else { return }
         onInputEvent?(.mouseDown(button: 2, x: x, y: y, clickCount: event.clickCount))
     }
@@ -320,24 +548,29 @@ final class MetalRemoteCanvasView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         guard inputEnabled else { return }
-        let dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.scrollingDeltaX * 10
-        let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
-        onInputEvent?(.scroll(dx: Double(dx), dy: Double(dy)))
+        let continuous = event.hasPreciseScrollingDeltas
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        guard dx != 0 || dy != 0 else { return }
+        onInputEvent?(.scroll(dx: Double(dx), dy: Double(dy), continuous: continuous))
     }
 
     override func keyDown(with event: NSEvent) {
         guard inputEnabled else { return }
-        onInputEvent?(.keyDown(keyCode: event.keyCode, flags: UInt64(event.modifierFlags.rawValue)))
+        let flags = InputModifierSanitizer.cgFlags(from: event.modifierFlags)
+        onInputEvent?(.keyDown(keyCode: event.keyCode, flags: flags))
     }
 
     override func keyUp(with event: NSEvent) {
         guard inputEnabled else { return }
-        onInputEvent?(.keyUp(keyCode: event.keyCode, flags: UInt64(event.modifierFlags.rawValue)))
+        let flags = InputModifierSanitizer.cgFlags(from: event.modifierFlags)
+        onInputEvent?(.keyUp(keyCode: event.keyCode, flags: flags))
     }
 
     override func flagsChanged(with event: NSEvent) {
         guard inputEnabled else { return }
-        onInputEvent?(.flagsChanged(flags: UInt64(event.modifierFlags.rawValue)))
+        let flags = InputModifierSanitizer.cgFlags(from: event.modifierFlags)
+        onInputEvent?(.flagsChanged(keyCode: event.keyCode, flags: flags))
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -355,22 +588,37 @@ final class MetalRemoteCanvasView: NSView {
 struct MetalVideoView: NSViewRepresentable {
     var frameRelay: FrameRelay
     var inputEnabled: Bool
+    var localCursorEnabled: Bool
+    var remoteCursorShape: RemoteCursorShape
+    var captureShortcuts: Bool
+    var scaleMode: VideoScaleMode
     var onInputEvent: (RemoteInputEvent) -> Void
     var onFileDrop: ([URL]) -> Void
+    var onTopEdgeHover: (Bool) -> Void
 
     func makeNSView(context: Context) -> MetalRemoteCanvasView {
         let view = MetalRemoteCanvasView(frame: .zero)
         view.inputEnabled = inputEnabled
+        view.localCursorEnabled = localCursorEnabled
+        view.remoteCursorShape = remoteCursorShape
+        view.captureShortcuts = captureShortcuts
+        view.scaleMode = scaleMode
         view.onInputEvent = onInputEvent
         view.onFileDrop = onFileDrop
+        view.onTopEdgeHover = onTopEdgeHover
         frameRelay.attach(view)
         return view
     }
 
     func updateNSView(_ nsView: MetalRemoteCanvasView, context: Context) {
         nsView.inputEnabled = inputEnabled
+        nsView.localCursorEnabled = localCursorEnabled
+        nsView.remoteCursorShape = remoteCursorShape
+        nsView.captureShortcuts = captureShortcuts
+        nsView.scaleMode = scaleMode
         nsView.onInputEvent = onInputEvent
         nsView.onFileDrop = onFileDrop
+        nsView.onTopEdgeHover = onTopEdgeHover
     }
 }
 

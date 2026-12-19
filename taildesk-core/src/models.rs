@@ -64,6 +64,9 @@ pub struct QualityConfig {
     pub prefer_10bit: bool,
     /// Static screen low-QP sharpening boost.
     pub static_sharp: bool,
+    /// Capture physical Retina pixels (backingScaleFactor) instead of 1x logical points.
+    #[serde(default)]
+    pub hidpi: bool,
 }
 
 impl Default for QualityConfig {
@@ -77,6 +80,7 @@ impl Default for QualityConfig {
             prefer_444: false,
             prefer_10bit: false,
             static_sharp: true,
+            hidpi: false,
         }
     }
 }
@@ -93,6 +97,7 @@ impl QualityConfig {
                 prefer_444: false,
                 prefer_10bit: false,
                 static_sharp: true,
+                hidpi: false,
             },
             QualityPreset::Sharp => Self {
                 preset,
@@ -103,6 +108,7 @@ impl QualityConfig {
                 prefer_444: true,
                 prefer_10bit: true,
                 static_sharp: true,
+                hidpi: true,
             },
             QualityPreset::Balanced => Self {
                 preset,
@@ -113,6 +119,7 @@ impl QualityConfig {
                 prefer_444: false,
                 prefer_10bit: false,
                 static_sharp: true,
+                hidpi: false,
             },
             QualityPreset::LowLatency => Self {
                 preset,
@@ -123,6 +130,7 @@ impl QualityConfig {
                 prefer_444: false,
                 prefer_10bit: false,
                 static_sharp: false,
+                hidpi: false,
             },
         }
     }

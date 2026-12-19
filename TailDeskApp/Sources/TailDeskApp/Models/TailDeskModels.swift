@@ -91,13 +91,13 @@ enum QualityPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     func defaultConfig() -> QualityConfig {
         switch self {
         case .auto:
-            QualityConfig(preset: .auto, maxBitrateMbps: 32, minBitrateMbps: 3, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true)
+            QualityConfig(preset: .auto, maxBitrateMbps: 32, minBitrateMbps: 3, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: false)
         case .sharp:
-            QualityConfig(preset: .sharp, maxBitrateMbps: 38, minBitrateMbps: 8, targetFps: 60, scale: 1.0, prefer444: true, prefer10bit: true, staticSharp: true)
+            QualityConfig(preset: .sharp, maxBitrateMbps: 38, minBitrateMbps: 8, targetFps: 60, scale: 1.0, prefer444: true, prefer10bit: true, staticSharp: true, hidpi: true)
         case .balanced:
-            QualityConfig(preset: .balanced, maxBitrateMbps: 22, minBitrateMbps: 4, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true)
+            QualityConfig(preset: .balanced, maxBitrateMbps: 22, minBitrateMbps: 4, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: false)
         case .lowLatency:
-            QualityConfig(preset: .lowLatency, maxBitrateMbps: 14, minBitrateMbps: 2.5, targetFps: 60, scale: 0.75, prefer444: false, prefer10bit: false, staticSharp: false)
+            QualityConfig(preset: .lowLatency, maxBitrateMbps: 14, minBitrateMbps: 2.5, targetFps: 60, scale: 0.75, prefer444: false, prefer10bit: false, staticSharp: false, hidpi: false)
         }
     }
 }
@@ -111,6 +111,7 @@ struct QualityConfig: Codable, Equatable, Sendable {
     var prefer444: Bool
     var prefer10bit: Bool
     var staticSharp: Bool
+    var hidpi: Bool
 
     enum CodingKeys: String, CodingKey {
         case preset
@@ -121,7 +122,81 @@ struct QualityConfig: Codable, Equatable, Sendable {
         case prefer444 = "prefer_444"
         case prefer10bit = "prefer_10bit"
         case staticSharp = "static_sharp"
+        case hidpi
     }
+
+    init(
+        preset: QualityPreset,
+        maxBitrateMbps: Double,
+        minBitrateMbps: Double,
+        targetFps: UInt32,
+        scale: Double,
+        prefer444: Bool,
+        prefer10bit: Bool,
+        staticSharp: Bool,
+        hidpi: Bool = false
+    ) {
+        self.preset = preset
+        self.maxBitrateMbps = maxBitrateMbps
+        self.minBitrateMbps = minBitrateMbps
+        self.targetFps = targetFps
+        self.scale = scale
+        self.prefer444 = prefer444
+        self.prefer10bit = prefer10bit
+        self.staticSharp = staticSharp
+        self.hidpi = hidpi
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        preset = try c.decode(QualityPreset.self, forKey: .preset)
+        maxBitrateMbps = try c.decode(Double.self, forKey: .maxBitrateMbps)
+        minBitrateMbps = try c.decode(Double.self, forKey: .minBitrateMbps)
+        targetFps = try c.decode(UInt32.self, forKey: .targetFps)
+        scale = try c.decode(Double.self, forKey: .scale)
+        prefer444 = try c.decode(Bool.self, forKey: .prefer444)
+        prefer10bit = try c.decode(Bool.self, forKey: .prefer10bit)
+        staticSharp = try c.decode(Bool.self, forKey: .staticSharp)
+        hidpi = try c.decodeIfPresent(Bool.self, forKey: .hidpi) ?? false
+    }
+}
+
+enum VideoScaleMode: String, CaseIterable, Identifiable, Sendable {
+    case fit
+    case actual
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fit: "自适应窗口"
+        case .actual: "1:1 原生像素"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .fit: "aspectratio"
+        case .actual: "1.square"
+        }
+    }
+}
+
+enum RemoteCursorShape: String, Codable, Sendable {
+    case arrow
+    case iBeam
+    case pointingHand
+    case crosshair
+    case openHand
+    case closedHand
+    case resizeLR
+    case resizeUD
+    case notAllowed
+    case contextualMenu
+    case dragCopy
+    case dragLink
+    case disappearingItem
+    case iBeamVertical
 }
 
 struct BitrateUpdate: Codable, Sendable {
@@ -262,15 +337,17 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 
 enum RemoteInputEvent: Codable, Sendable {
     case mouseMove(x: Double, y: Double)
+    case mouseDrag(button: Int, x: Double, y: Double)
     case mouseDown(button: Int, x: Double, y: Double, clickCount: Int)
     case mouseUp(button: Int, x: Double, y: Double, clickCount: Int)
-    case scroll(dx: Double, dy: Double)
+    case scroll(dx: Double, dy: Double, continuous: Bool)
     case keyDown(keyCode: UInt16, flags: UInt64)
     case keyUp(keyCode: UInt16, flags: UInt64)
-    case flagsChanged(flags: UInt64)
+    case flagsChanged(keyCode: UInt16, flags: UInt64)
+    case releaseAll
 
     enum CodingKeys: String, CodingKey {
-        case type, x, y, button, clickCount, dx, dy, keyCode, flags
+        case type, x, y, button, clickCount, dx, dy, continuous, keyCode, flags
     }
 
     init(from decoder: Decoder) throws {
@@ -279,18 +356,22 @@ enum RemoteInputEvent: Codable, Sendable {
         switch t {
         case "mouse_move":
             self = .mouseMove(x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y))
+        case "mouse_drag":
+            self = .mouseDrag(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y))
         case "mouse_down":
             self = .mouseDown(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y), clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount) ?? 1)
         case "mouse_up":
             self = .mouseUp(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y), clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount) ?? 1)
         case "scroll":
-            self = .scroll(dx: try c.decode(Double.self, forKey: .dx), dy: try c.decode(Double.self, forKey: .dy))
+            self = .scroll(dx: try c.decode(Double.self, forKey: .dx), dy: try c.decode(Double.self, forKey: .dy), continuous: try c.decodeIfPresent(Bool.self, forKey: .continuous) ?? true)
         case "key_down":
             self = .keyDown(keyCode: try c.decode(UInt16.self, forKey: .keyCode), flags: try c.decodeIfPresent(UInt64.self, forKey: .flags) ?? 0)
         case "key_up":
             self = .keyUp(keyCode: try c.decode(UInt16.self, forKey: .keyCode), flags: try c.decodeIfPresent(UInt64.self, forKey: .flags) ?? 0)
         case "flags_changed":
-            self = .flagsChanged(flags: try c.decode(UInt64.self, forKey: .flags))
+            self = .flagsChanged(keyCode: try c.decodeIfPresent(UInt16.self, forKey: .keyCode) ?? 0, flags: try c.decode(UInt64.self, forKey: .flags))
+        case "release_all":
+            self = .releaseAll
         default:
             throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "Unknown input event \(t)")
         }
@@ -301,6 +382,11 @@ enum RemoteInputEvent: Codable, Sendable {
         switch self {
         case let .mouseMove(x, y):
             try c.encode("mouse_move", forKey: .type)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+        case let .mouseDrag(button, x, y):
+            try c.encode("mouse_drag", forKey: .type)
+            try c.encode(button, forKey: .button)
             try c.encode(x, forKey: .x)
             try c.encode(y, forKey: .y)
         case let .mouseDown(button, x, y, clickCount):
@@ -315,10 +401,11 @@ enum RemoteInputEvent: Codable, Sendable {
             try c.encode(x, forKey: .x)
             try c.encode(y, forKey: .y)
             try c.encode(clickCount, forKey: .clickCount)
-        case let .scroll(dx, dy):
+        case let .scroll(dx, dy, continuous):
             try c.encode("scroll", forKey: .type)
             try c.encode(dx, forKey: .dx)
             try c.encode(dy, forKey: .dy)
+            try c.encode(continuous, forKey: .continuous)
         case let .keyDown(keyCode, flags):
             try c.encode("key_down", forKey: .type)
             try c.encode(keyCode, forKey: .keyCode)
@@ -327,9 +414,12 @@ enum RemoteInputEvent: Codable, Sendable {
             try c.encode("key_up", forKey: .type)
             try c.encode(keyCode, forKey: .keyCode)
             try c.encode(flags, forKey: .flags)
-        case let .flagsChanged(flags):
+        case let .flagsChanged(keyCode, flags):
             try c.encode("flags_changed", forKey: .type)
+            try c.encode(keyCode, forKey: .keyCode)
             try c.encode(flags, forKey: .flags)
+        case .releaseAll:
+            try c.encode("release_all", forKey: .type)
         }
     }
 }

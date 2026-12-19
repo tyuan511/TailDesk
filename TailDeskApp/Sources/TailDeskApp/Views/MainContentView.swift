@@ -450,7 +450,8 @@ struct MainContentView: View {
                         step: 0.05
                     )
 
-                    HStack(spacing: 24) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), alignment: .leading)], spacing: 12) {
+                        Toggle("HiDPI 原生像素", isOn: $state.qualityConfig.hidpi)
                         Toggle("优先 HEVC 4:4:4", isOn: $state.qualityConfig.prefer444)
                         Toggle("优先 10-bit (Main10)", isOn: $state.qualityConfig.prefer10bit)
                         Toggle("静止画面锐化低 QP", isOn: $state.qualityConfig.staticSharp)

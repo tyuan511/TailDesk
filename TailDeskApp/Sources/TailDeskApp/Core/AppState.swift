@@ -14,8 +14,16 @@ final class AppState {
 
     // Host mode
     var isHosting: Bool = false
-    var hostPort: UInt16 = 7788
-    var hostPin: String = ""
+    var hostPort: UInt16 = 7788 { didSet { savePreferences() } }
+    var hostPin: String = "" { didSet { savePreferences() } }
+    var autoStartHost: Bool = false { didSet { savePreferences() } }
+    var preventSleepWhileHosting: Bool = true {
+        didSet {
+            savePreferences()
+            updatePowerAssertions()
+        }
+    }
+    var launchAtLogin: Bool = LaunchAtLoginManager.isEnabled
     var hostDisplays: [DisplayInfo] = []
     var hostActiveDisplayID: UInt32 = CGMainDisplayID()
     var hasScreenPermission: Bool = ScreenCaptureEngine.hasScreenCapturePermission()
@@ -25,18 +33,25 @@ final class AppState {
     var sessionState: String = "idle"
     var sessionMessage: String = "就绪"
     var isViewingRemote: Bool = false
+    var isReconnecting: Bool = false
+    var reconnectAttempt: Int = 0
     var activeRemoteName: String = ""
     var activeRemoteHost: String = ""
     var remoteDisplays: [DisplayInfo] = []
     var activeRemoteDisplayID: UInt32 = 0
     var inputControlEnabled: Bool = true
-    var localCursorEnabled: Bool = true
+    var localCursorEnabled: Bool = true { didSet { savePreferences() } }
     var remoteCursorShape: RemoteCursorShape = .arrow
     var captureShortcuts: Bool = false
-    var clipboardSyncEnabled: Bool = true
+    var clipboardSyncEnabled: Bool = true { didSet { savePreferences() } }
     var videoScaleMode: VideoScaleMode = .fit
     var showHUD: Bool = true
     var transientToast: String?
+
+    // Machine editing & PIN prompt
+    var editingMachine: MachineRecord?
+    var pendingPinMachine: MachineRecord?
+    var pinErrorHint: String?
 
     // Quality & encoding
     var qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
@@ -67,15 +82,22 @@ final class AppState {
     private let injector = InputInjector()
     private let cursorMonitor = CursorMonitor()
     private let clipboardSync = ClipboardSync()
+    private let powerAssertions = PowerAssertionManager()
     private let inputDecoder = JSONDecoder()
     private var captureTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var keepaliveTask: Task<Void, Never>?
     private var decodeFrameCount = 0
     private var fpsWindowStart = CFAbsoluteTimeGetCurrent()
     private var encodeMsWindow: Double = 0
     private var decodeMsWindow: Double = 0
     private var isHostRoleActive = false
     private var hostHideCursor = true
+    private var activeMachine: MachineRecord?
+    private var userInitiatedDisconnect = false
+    private var isRestoringPreferences = false
+    private var desiredRemoteDisplayID: UInt32 = 0
 
     init() {
         let caps = encoder.probedCapabilities
@@ -83,13 +105,59 @@ final class AppState {
         codecStatus.supports10Bit = caps.supports10Bit
         codecStatus.hardwareAccelerated = caps.supportsHEVC
 
+        let prefs = PreferencesStore.load()
+        isRestoringPreferences = true
+        hostPort = prefs.hostPort
+        hostPin = prefs.hostPin
+        autoStartHost = prefs.autoStartHost
+        preventSleepWhileHosting = prefs.preventSleepWhileHosting
+        localCursorEnabled = prefs.localCursorEnabled
+        clipboardSyncEnabled = prefs.clipboardSyncEnabled
+        qualityConfig = prefs.qualityConfig
+        clipboardSync.enabled = clipboardSyncEnabled
+        isRestoringPreferences = false
+
         machines = TailDeskBridge.loadMachines()
         bridge.setDownloadDir(path: downloadDir)
         bridge.setQuality(qualityConfig)
         wireCallbacks()
         Task {
             await refreshLocalDisplays()
+            if self.autoStartHost && !self.isHosting {
+                self.startHosting()
+            }
             await refreshTailscaleAndProbes()
+        }
+    }
+
+    private func savePreferences() {
+        guard !isRestoringPreferences else { return }
+        PreferencesStore.save(AppPreferences(
+            hostPort: hostPort,
+            hostPin: hostPin,
+            autoStartHost: autoStartHost,
+            preventSleepWhileHosting: preventSleepWhileHosting,
+            localCursorEnabled: localCursorEnabled,
+            clipboardSyncEnabled: clipboardSyncEnabled,
+            wifiPacing: qualityConfig.wifiPacing,
+            qualityConfig: qualityConfig
+        ))
+    }
+
+    private func updatePowerAssertions() {
+        let preventSys = preventSleepWhileHosting && isHosting
+        let preventDisp = preventSleepWhileHosting && isHosting && sessionState == "connected"
+        powerAssertions.update(preventSystem: preventSys, preventDisplay: preventDisp)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        switch LaunchAtLoginManager.setEnabled(enabled) {
+        case .success:
+            launchAtLogin = enabled
+            appendLog(enabled ? "已开启开机自启" : "已关闭开机自启")
+        case .failure(let err):
+            launchAtLogin = LaunchAtLoginManager.isEnabled
+            errorBanner = "设置开机自启失败: \(err.localizedDescription)"
         }
     }
 
@@ -117,6 +185,10 @@ final class AppState {
                 self.sessionMessage = msg
                 self.appendLog("[\(state)] \(msg)")
                 if state == "connected" {
+                    self.reconnectTask?.cancel()
+                    self.isReconnecting = false
+                    self.reconnectAttempt = 0
+                    self.updatePowerAssertions()
                     if self.clipboardSyncEnabled {
                         self.clipboardSync.start()
                     }
@@ -127,10 +199,20 @@ final class AppState {
                         }
                     } else if self.isViewingRemote {
                         self.sendCursorModeToHost()
+                        self.startKeepalive()
+                        let cfg = self.qualityConfig
+                        if let payload = self.encodeQualityConfigJSON(cfg) {
+                            self.bridge.sendControlJSON(payload)
+                        }
+                        if self.desiredRemoteDisplayID != 0 {
+                            self.selectRemoteDisplay(self.desiredRemoteDisplayID)
+                        }
                     }
                 } else if state == "disconnected" {
                     self.clipboardSync.stop()
                     self.cursorMonitor.stop()
+                    self.stopKeepalive()
+                    self.updatePowerAssertions()
                     if self.isHostRoleActive {
                         self.injector.releaseAll()
                         self.captureTask?.cancel()
@@ -138,6 +220,9 @@ final class AppState {
                     } else if self.isViewingRemote {
                         self.remoteCursorShape = .arrow
                         self.decoder.invalidate()
+                        if !self.userInitiatedDisconnect {
+                            self.scheduleReconnect()
+                        }
                     }
                 }
             }
@@ -326,6 +411,14 @@ final class AppState {
         addMachine(name: peer.hostName, host: peer.ip, port: 7788, pin: "", notes: peer.os)
     }
 
+    func updateMachine(_ updated: MachineRecord) {
+        if let idx = machines.firstIndex(where: { $0.id == updated.id }) {
+            machines[idx] = updated
+            TailDeskBridge.saveMachines(machines)
+            Task { await probeAllMachines() }
+        }
+    }
+
     func removeMachine(_ rec: MachineRecord) {
         machines.removeAll { $0.id == rec.id }
         probeResults.removeValue(forKey: rec.id)
@@ -351,10 +444,12 @@ final class AppState {
             hostPort = actualPort
             isHosting = true
             errorBanner = nil
+            updatePowerAssertions()
             appendLog("被控服务已启动，监听 :\(actualPort)")
         case .failure(let err):
             isHosting = false
             isHostRoleActive = false
+            updatePowerAssertions()
             errorBanner = "启动被控服务失败: \(err)"
         }
     }
@@ -369,6 +464,7 @@ final class AppState {
         bridge.stopHost()
         isHosting = false
         isHostRoleActive = false
+        updatePowerAssertions()
     }
 
     private func startHostCaptureIfNeeded() {
@@ -415,17 +511,45 @@ final class AppState {
 
     // MARK: - Client Mode
 
-    func connect(to machine: MachineRecord) {
+    func requestConnect(to machine: MachineRecord) {
+        if probeResults[machine.id]?.health?.pinRequired == true && machine.pin.isEmpty {
+            pinErrorHint = nil
+            pendingPinMachine = machine
+            return
+        }
+        connect(to: machine)
+    }
+
+    func submitPin(_ pin: String, saveToMachine: Bool) {
+        guard var machine = pendingPinMachine else { return }
+        pendingPinMachine = nil
+        pinErrorHint = nil
+        machine.pin = pin
+        if saveToMachine {
+            updateMachine(machine)
+        }
+        connect(to: machine)
+    }
+
+    func connect(to machine: MachineRecord, isReconnect: Bool = false) {
+        reconnectTask?.cancel()
+        userInitiatedDisconnect = false
+        activeMachine = machine
         errorBanner = nil
         isHostRoleActive = false
         activeRemoteName = machine.name
         activeRemoteHost = machine.host
-        remoteDisplays = []
+        if !isReconnect {
+            remoteDisplays = []
+            desiredRemoteDisplayID = 0
+            reconnectAttempt = 0
+            isReconnecting = false
+        }
         renderFps = 0
         decodeFrameCount = 0
         fpsWindowStart = CFAbsoluteTimeGetCurrent()
 
-        if let idx = machines.firstIndex(where: { $0.id == machine.id }) {
+        if !isReconnect, let idx = machines.firstIndex(where: { $0.id == machine.id }) {
             machines[idx].lastConnectedAt = UInt64(Date().timeIntervalSince1970)
             TailDeskBridge.saveMachines(machines)
         }
@@ -437,23 +561,45 @@ final class AppState {
             let res = await Task.detached { [bridge] in
                 bridge.connectClient(host: host, port: port, pin: pin)
             }.value
+            guard !self.userInitiatedDisconnect else { return }
             switch res {
             case .success:
                 isViewingRemote = true
                 bridge.setQuality(qualityConfig)
-                appendLog("已向 \(machine.name) (\(host):\(port)) 发起 WebRTC 会话")
+                appendLog(isReconnect ? "正在重建与 \(machine.name) 的 WebRTC 会话…" : "已向 \(machine.name) (\(host):\(port)) 发起 WebRTC 会话")
             case .failure(let err):
-                isViewingRemote = false
-                errorBanner = "连接 \(machine.name) 失败: \(err)"
+                let lower = err.message.lowercased()
+                let isPinError = lower.contains("pin") || lower.contains("401") || lower.contains("unauthorized") || lower.contains("口令") || lower.contains("密码")
+                if isPinError && !isReconnect {
+                    isViewingRemote = false
+                    pinErrorHint = "PIN 验证失败，请重新输入"
+                    pendingPinMachine = machine
+                    return
+                }
+                if isReconnect && isViewingRemote {
+                    appendLog("重连 \(machine.name) 失败: \(err)")
+                    scheduleReconnect()
+                } else {
+                    isViewingRemote = false
+                    errorBanner = "连接 \(machine.name) 失败: \(err)"
+                }
             }
         }
     }
 
     func disconnectSession() {
+        userInitiatedDisconnect = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isReconnecting = false
+        reconnectAttempt = 0
+        stopKeepalive()
         if isViewingRemote && inputControlEnabled {
             bridge.sendInput(.releaseAll)
         }
         isViewingRemote = false
+        activeMachine = nil
+        desiredRemoteDisplayID = 0
         clipboardSync.stop()
         remoteCursorShape = .arrow
         decoder.invalidate()
@@ -463,8 +609,44 @@ final class AppState {
         sessionMessage = "已断开"
     }
 
+    private func scheduleReconnect() {
+        guard isViewingRemote, !userInitiatedDisconnect, let machine = activeMachine else { return }
+        reconnectTask?.cancel()
+        reconnectAttempt += 1
+        isReconnecting = true
+        let delay = min(15.0, pow(2.0, Double(min(reconnectAttempt - 1, 4))))
+        sessionMessage = String(format: "网络中断，%.0fs 后自动重连（第 %d 次）…", delay, reconnectAttempt)
+        appendLog(sessionMessage)
+
+        reconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled, self.isViewingRemote, !self.userInitiatedDisconnect else { return }
+            self.connect(to: machine, isReconnect: true)
+        }
+    }
+
+    private func startKeepalive() {
+        stopKeepalive()
+        keepaliveTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard let self, !Task.isCancelled, self.isViewingRemote, self.sessionState == "connected" else { continue }
+                let ts = UInt64(Date().timeIntervalSince1970 * 1000)
+                if let json = self.encodeControlJSON(["type": "ping", "ts_ms": ts]) {
+                    self.bridge.sendControlJSON(json)
+                }
+            }
+        }
+    }
+
+    private func stopKeepalive() {
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
+    }
+
     func selectRemoteDisplay(_ displayID: UInt32) {
         activeRemoteDisplayID = displayID
+        desiredRemoteDisplayID = displayID
         if let json = encodeControlJSON(["type": "select_display", "display_id": displayID]) {
             bridge.sendControlJSON(json)
         }
@@ -477,6 +659,7 @@ final class AppState {
 
     func applyQualityConfig(_ cfg: QualityConfig) {
         qualityConfig = cfg
+        savePreferences()
         bridge.setQuality(cfg)
         if isHostRoleActive && sessionState == "connected" {
             Task {
@@ -485,16 +668,18 @@ final class AppState {
                     encoder.configure(width: dims.width, height: dims.height, config: cfg)
                 }
             }
-        } else if isViewingRemote {
-            struct Payload: Encodable {
-                let type = "quality_config"
-                let config: QualityConfig
-            }
-            if let data = try? JSONEncoder().encode(Payload(config: cfg)),
-               let str = String(data: data, encoding: .utf8) {
-                bridge.sendControlJSON(str)
-            }
+        } else if isViewingRemote, let str = encodeQualityConfigJSON(cfg) {
+            bridge.sendControlJSON(str)
         }
+    }
+
+    private func encodeQualityConfigJSON(_ cfg: QualityConfig) -> String? {
+        struct Payload: Encodable {
+            let type = "quality_config"
+            let config: QualityConfig
+        }
+        guard let data = try? JSONEncoder().encode(Payload(config: cfg)) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     func toggleHiDPI() {

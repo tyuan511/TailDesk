@@ -49,9 +49,40 @@ struct MainContentView: View {
             }
         }
         .sheet(isPresented: $showAddSheet) {
-            AddMachineSheet { name, host, port, pin, notes in
+            MachineFormSheet(title: "添加远程机器") { name, host, port, pin, notes in
                 state.addMachine(name: name, host: host, port: port, pin: pin, notes: notes)
             }
+        }
+        .sheet(item: $state.editingMachine) { machine in
+            MachineFormSheet(
+                title: "编辑远程机器",
+                initialName: machine.name,
+                initialHost: machine.host,
+                initialPort: machine.port,
+                initialPin: machine.pin,
+                initialNotes: machine.notes
+            ) { name, host, port, pin, notes in
+                var updated = machine
+                updated.name = name.isEmpty ? host : name
+                updated.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+                updated.port = port
+                updated.pin = pin
+                updated.notes = notes
+                state.updateMachine(updated)
+            }
+        }
+        .sheet(item: $state.pendingPinMachine) { machine in
+            PinPromptSheet(
+                machineName: machine.name,
+                errorHint: state.pinErrorHint,
+                onCancel: {
+                    state.pendingPinMachine = nil
+                    state.pinErrorHint = nil
+                },
+                onSubmit: { pin, save in
+                    state.submitPin(pin, saveToMachine: save)
+                }
+            )
         }
         .overlay(alignment: .bottom) {
             if let err = state.errorBanner, !state.isViewingRemote {
@@ -132,7 +163,29 @@ struct MainContentView: View {
 
             if state.machines.isEmpty {
                 GlassCard {
-                    HStack(spacing: 16) {
+                    GlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("无人值守与常驻")
+                        .font(.headline)
+                    HStack(spacing: 24) {
+                        Toggle("启动后自动开启被控", isOn: $state.autoStartHost)
+                        Toggle("被控期间防休眠", isOn: $state.preventSleepWhileHosting)
+                        Toggle(
+                            "开机自启动",
+                            isOn: Binding(
+                                get: { state.launchAtLogin },
+                                set: { state.setLaunchAtLogin($0) }
+                            )
+                        )
+                    }
+                    .toggleStyle(.switch)
+                    Text("关闭主窗口后 TailDesk 仍会常驻右上角菜单栏，保持被控服务可用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 16) {
                         Image(systemName: "desktopcomputer.and.macbook")
                             .font(.largeTitle)
                             .foregroundStyle(.secondary)
@@ -154,7 +207,8 @@ struct MainContentView: View {
                         MachineCard(
                             machine: m,
                             probe: state.probeResults[m.id],
-                            onConnect: { state.connect(to: m) },
+                            onConnect: { state.requestConnect(to: m) },
+                            onEdit: { state.editingMachine = m },
                             onDelete: { state.removeMachine(m) }
                         )
                     }
@@ -287,6 +341,28 @@ struct MainContentView: View {
                             }
                         }
                     }
+                }
+            }
+
+            GlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("无人值守与常驻")
+                        .font(.headline)
+                    HStack(spacing: 24) {
+                        Toggle("启动后自动开启被控", isOn: $state.autoStartHost)
+                        Toggle("被控期间防休眠", isOn: $state.preventSleepWhileHosting)
+                        Toggle(
+                            "开机自启动",
+                            isOn: Binding(
+                                get: { state.launchAtLogin },
+                                set: { state.setLaunchAtLogin($0) }
+                            )
+                        )
+                    }
+                    .toggleStyle(.switch)
+                    Text("关闭主窗口后 TailDesk 仍会常驻右上角菜单栏，保持被控服务可用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -452,6 +528,7 @@ struct MainContentView: View {
 
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), alignment: .leading)], spacing: 12) {
                         Toggle("HiDPI 原生像素", isOn: $state.qualityConfig.hidpi)
+                        Toggle("Wi-Fi 突发平滑", isOn: $state.qualityConfig.wifiPacing)
                         Toggle("优先 HEVC 4:4:4", isOn: $state.qualityConfig.prefer444)
                         Toggle("优先 10-bit (Main10)", isOn: $state.qualityConfig.prefer10bit)
                         Toggle("静止画面锐化低 QP", isOn: $state.qualityConfig.staticSharp)
@@ -671,6 +748,7 @@ private struct MachineCard: View {
     var machine: MachineRecord
     var probe: ProbeResult?
     var onConnect: () -> Void
+    var onEdit: () -> Void
     var onDelete: () -> Void
 
     var body: some View {
@@ -683,6 +761,11 @@ private struct MachineCard: View {
                             Text(machine.name)
                                 .font(.headline)
                                 .lineLimit(1)
+                            if probe?.health?.pinRequired == true {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Text("\(machine.host):\(String(machine.port))")
                             .font(.caption.monospaced())
@@ -719,36 +802,62 @@ private struct MachineCard: View {
                     }
                     .buttonStyle(.glassProminent)
 
+                    Button(action: onEdit) {
+                        Image(systemName: "pencil")
+                    }
+                    .buttonStyle(.glass)
+                    .help("编辑机器")
+
                     Button(role: .destructive, action: onDelete) {
                         Image(systemName: "trash")
                     }
                     .buttonStyle(.glass)
+                    .help("删除机器")
                 }
             }
         }
     }
 }
 
-private struct AddMachineSheet: View {
+private struct MachineFormSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var name = ""
-    @State private var host = ""
-    @State private var port: UInt16 = 7788
-    @State private var pin = ""
-    @State private var notes = ""
+    let title: String
+    @State private var name: String
+    @State private var host: String
+    @State private var port: UInt16
+    @State private var pin: String
+    @State private var notes: String
 
-    var onAdd: (String, String, UInt16, String, String) -> Void
+    var onSave: (String, String, UInt16, String, String) -> Void
+
+    init(
+        title: String,
+        initialName: String = "",
+        initialHost: String = "",
+        initialPort: UInt16 = 7788,
+        initialPin: String = "",
+        initialNotes: String = "",
+        onSave: @escaping (String, String, UInt16, String, String) -> Void
+    ) {
+        self.title = title
+        self._name = State(initialValue: initialName)
+        self._host = State(initialValue: initialHost)
+        self._port = State(initialValue: initialPort)
+        self._pin = State(initialValue: initialPin)
+        self._notes = State(initialValue: initialNotes)
+        self.onSave = onSave
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("添加远程机器")
+            Text(title)
                 .font(.title2.weight(.bold))
             Form {
-                TextField("名称", text: $name, prompt: Text("例如 company-mbp"))
-                TextField("IP / 主机名", text: $host, prompt: Text("100.86.165.54"))
+                TextField("名称", text: $name, prompt: Text("例如 office-mac"))
+                TextField("IP / 主机名", text: $host, prompt: Text("100.64.0.10"))
                 TextField("端口", value: $port, format: .number)
                 SecureField("PIN（可选）", text: $pin)
-                TextField("备注", text: $notes, prompt: Text("例如 M2 Pro"))
+                TextField("备注", text: $notes, prompt: Text("例如 办公电脑"))
             }
             .formStyle(.grouped)
 
@@ -757,7 +866,7 @@ private struct AddMachineSheet: View {
                 Button("取消") { dismiss() }
                     .buttonStyle(.glass)
                 Button("保存") {
-                    onAdd(name, host, port, pin, notes)
+                    onSave(name, host, port, pin, notes)
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)
@@ -766,5 +875,47 @@ private struct AddMachineSheet: View {
         }
         .padding(20)
         .frame(width: 420)
+    }
+}
+
+private struct PinPromptSheet: View {
+    let machineName: String
+    let errorHint: String?
+    var onCancel: () -> Void
+    var onSubmit: (String, Bool) -> Void
+
+    @State private var pin = ""
+    @State private var saveToMachine = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("输入连接 PIN")
+                .font(.title2.weight(.bold))
+            Text("「\(machineName)」已开启连接校验。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            if let errorHint {
+                Text(errorHint)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            SecureField("PIN 口令", text: $pin)
+                .textFieldStyle(.roundedBorder)
+            Toggle("记住该机器的 PIN", isOn: $saveToMachine)
+                .toggleStyle(.checkbox)
+
+            HStack {
+                Spacer()
+                Button("取消", action: onCancel)
+                    .buttonStyle(.glass)
+                Button("连接") {
+                    onSubmit(pin, saveToMachine)
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(pin.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
     }
 }

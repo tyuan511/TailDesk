@@ -213,16 +213,16 @@ mod tests {
     fn parse_tailscale_json_works() {
         let sample = r#"{
             "Self": {
-                "HostName": "home-macmini",
-                "DNSName": "home-macmini.tail.ts.net.",
-                "TailscaleIPs": ["100.92.159.97", "fd7a::1"],
+                "HostName": "local-mac",
+                "DNSName": "local-mac.tail.ts.net.",
+                "TailscaleIPs": ["100.64.0.10", "fd7a::1"],
                 "OS": "macOS"
             },
             "Peer": {
                 "n1": {
-                    "HostName": "company-mbp",
-                    "DNSName": "company-mbp.tail.ts.net.",
-                    "TailscaleIPs": ["100.86.165.54"],
+                    "HostName": "remote-mac",
+                    "DNSName": "remote-mac.tail.ts.net.",
+                    "TailscaleIPs": ["100.64.0.20"],
                     "OS": "macOS",
                     "Online": true
                 },
@@ -237,8 +237,8 @@ mod tests {
         let peers = parse_tailscale_status_json(sample);
         assert_eq!(peers.len(), 3);
         assert!(peers[0].is_self);
-        assert_eq!(peers[0].ip, "100.92.159.97");
-        assert_eq!(peers[1].host_name, "company-mbp");
+        assert_eq!(peers[0].ip, "100.64.0.10");
+        assert_eq!(peers[1].host_name, "remote-mac");
         assert!(peers[1].online);
         assert!(!peers[2].online);
     }
@@ -249,11 +249,11 @@ mod tests {
         let path = dir.join("machines.json");
         let list = vec![MachineRecord {
             id: "1".into(),
-            name: "company-mbp".into(),
-            host: "100.86.165.54".into(),
+            name: "remote-mac".into(),
+            host: "100.64.0.20".into(),
             port: 7788,
             pin: "123456".into(),
-            notes: "M2".into(),
+            notes: "macOS".into(),
             last_connected_at: Some(1700000000),
         }];
         save_machines(&path, &list).unwrap();

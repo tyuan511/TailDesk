@@ -67,6 +67,13 @@ pub struct QualityConfig {
     /// Capture physical Retina pixels (backingScaleFactor) instead of 1x logical points.
     #[serde(default)]
     pub hidpi: bool,
+    /// Lightweight UDP token-bucket pacing on large video bursts (smooths ~100ms Wi-Fi spikes).
+    #[serde(default = "default_true")]
+    pub wifi_pacing: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for QualityConfig {
@@ -81,6 +88,7 @@ impl Default for QualityConfig {
             prefer_10bit: false,
             static_sharp: true,
             hidpi: false,
+            wifi_pacing: true,
         }
     }
 }
@@ -98,6 +106,7 @@ impl QualityConfig {
                 prefer_10bit: false,
                 static_sharp: true,
                 hidpi: false,
+                wifi_pacing: true,
             },
             QualityPreset::Sharp => Self {
                 preset,
@@ -109,6 +118,7 @@ impl QualityConfig {
                 prefer_10bit: true,
                 static_sharp: true,
                 hidpi: true,
+                wifi_pacing: true,
             },
             QualityPreset::Balanced => Self {
                 preset,
@@ -120,6 +130,7 @@ impl QualityConfig {
                 prefer_10bit: false,
                 static_sharp: true,
                 hidpi: false,
+                wifi_pacing: true,
             },
             QualityPreset::LowLatency => Self {
                 preset,
@@ -131,6 +142,7 @@ impl QualityConfig {
                 prefer_10bit: false,
                 static_sharp: false,
                 hidpi: false,
+                wifi_pacing: false,
             },
         }
     }

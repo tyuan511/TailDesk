@@ -37,6 +37,8 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("ServiceManagement"),
             ]
         )
     ]

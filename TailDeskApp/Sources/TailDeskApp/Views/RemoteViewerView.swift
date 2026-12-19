@@ -29,17 +29,17 @@ struct RemoteViewerView: View {
             )
             .ignoresSafeArea()
 
-            // Waiting overlay before first frame arrives
-            if state.codecStatus.width == 0 {
+            // Waiting / reconnecting overlay
+            if state.isReconnecting || state.codecStatus.width == 0 {
                 VStack(spacing: 12) {
                     ProgressView()
                         .controlSize(.large)
-                    Text("正在建立 WebRTC HEVC 画面…")
+                    Text(state.isReconnecting ? "正在重新连接 \(state.activeRemoteName)…" : "正在建立 WebRTC HEVC 画面…")
                         .font(.headline)
                     Text(state.sessionMessage)
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    Button("取消连接") {
+                    Button(state.isReconnecting ? "取消重连" : "取消连接") {
                         state.disconnectSession()
                     }
                     .buttonStyle(.glass)
@@ -116,6 +116,18 @@ struct RemoteViewerView: View {
                                                         systemImage: state.videoScaleMode == mode ? "checkmark" : mode.systemImage
                                                     )
                                                 }
+                                            }
+                                            Divider()
+                                            Button {
+                                                var cfg = state.qualityConfig
+                                                cfg.wifiPacing.toggle()
+                                                state.applyQualityConfig(cfg)
+                                                state.showToast(cfg.wifiPacing ? "已开启 Wi-Fi 突发平滑" : "已关闭 Wi-Fi 突发平滑（极速直发）")
+                                            } label: {
+                                                Label(
+                                                    "Wi-Fi 突发平滑 (Pacing)",
+                                                    systemImage: state.qualityConfig.wifiPacing ? "checkmark" : "waveform.path"
+                                                )
                                             }
                                         }
                                     } label: {

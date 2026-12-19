@@ -91,13 +91,13 @@ enum QualityPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     func defaultConfig() -> QualityConfig {
         switch self {
         case .auto:
-            QualityConfig(preset: .auto, maxBitrateMbps: 32, minBitrateMbps: 3, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: false)
+            QualityConfig(preset: .auto, maxBitrateMbps: 32, minBitrateMbps: 3, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: false, wifiPacing: true)
         case .sharp:
-            QualityConfig(preset: .sharp, maxBitrateMbps: 38, minBitrateMbps: 8, targetFps: 60, scale: 1.0, prefer444: true, prefer10bit: true, staticSharp: true, hidpi: true)
+            QualityConfig(preset: .sharp, maxBitrateMbps: 38, minBitrateMbps: 8, targetFps: 60, scale: 1.0, prefer444: true, prefer10bit: true, staticSharp: true, hidpi: true, wifiPacing: true)
         case .balanced:
-            QualityConfig(preset: .balanced, maxBitrateMbps: 22, minBitrateMbps: 4, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: false)
+            QualityConfig(preset: .balanced, maxBitrateMbps: 22, minBitrateMbps: 4, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: false, wifiPacing: true)
         case .lowLatency:
-            QualityConfig(preset: .lowLatency, maxBitrateMbps: 14, minBitrateMbps: 2.5, targetFps: 60, scale: 0.75, prefer444: false, prefer10bit: false, staticSharp: false, hidpi: false)
+            QualityConfig(preset: .lowLatency, maxBitrateMbps: 14, minBitrateMbps: 2.5, targetFps: 60, scale: 0.75, prefer444: false, prefer10bit: false, staticSharp: false, hidpi: false, wifiPacing: false)
         }
     }
 }
@@ -112,6 +112,7 @@ struct QualityConfig: Codable, Equatable, Sendable {
     var prefer10bit: Bool
     var staticSharp: Bool
     var hidpi: Bool
+    var wifiPacing: Bool
 
     enum CodingKeys: String, CodingKey {
         case preset
@@ -123,6 +124,7 @@ struct QualityConfig: Codable, Equatable, Sendable {
         case prefer10bit = "prefer_10bit"
         case staticSharp = "static_sharp"
         case hidpi
+        case wifiPacing = "wifi_pacing"
     }
 
     init(
@@ -134,7 +136,8 @@ struct QualityConfig: Codable, Equatable, Sendable {
         prefer444: Bool,
         prefer10bit: Bool,
         staticSharp: Bool,
-        hidpi: Bool = false
+        hidpi: Bool = false,
+        wifiPacing: Bool = true
     ) {
         self.preset = preset
         self.maxBitrateMbps = maxBitrateMbps
@@ -145,6 +148,7 @@ struct QualityConfig: Codable, Equatable, Sendable {
         self.prefer10bit = prefer10bit
         self.staticSharp = staticSharp
         self.hidpi = hidpi
+        self.wifiPacing = wifiPacing
     }
 
     init(from decoder: Decoder) throws {
@@ -158,6 +162,7 @@ struct QualityConfig: Codable, Equatable, Sendable {
         prefer10bit = try c.decode(Bool.self, forKey: .prefer10bit)
         staticSharp = try c.decode(Bool.self, forKey: .staticSharp)
         hidpi = try c.decodeIfPresent(Bool.self, forKey: .hidpi) ?? false
+        wifiPacing = try c.decodeIfPresent(Bool.self, forKey: .wifiPacing) ?? true
     }
 }
 

@@ -611,6 +611,7 @@ fn spawn_host_worker(
                 prev_bytes_rx: 0,
                 prev_stats_at: Instant::now(),
                 video_start_at: None,
+                tx_pacer: TxPacer::new(),
             };
             state.run();
         })
@@ -693,6 +694,7 @@ fn spawn_client_worker(
                 prev_bytes_rx: 0,
                 prev_stats_at: Instant::now(),
                 video_start_at: None,
+                tx_pacer: TxPacer::new(),
             };
             state.run();
         })
@@ -705,6 +707,87 @@ fn spawn_client_worker(
         wake,
         handle: Some(handle),
     })
+}
+
+struct TxPacer {
+    queue: VecDeque<(Vec<u8>, SocketAddr)>,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TxPacer {
+    const BURST_BYTES: f64 = 24_000.0;
+    const BYPASS_SIZE: usize = 256;
+    const MAX_QUEUE: usize = 512;
+
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            tokens: Self::BURST_BYTES,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn refill(&mut self, rate_bytes_per_sec: f64, now: Instant) {
+        let dt = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if dt > 0.0 {
+            self.tokens = (self.tokens + dt * rate_bytes_per_sec).min(Self::BURST_BYTES);
+            self.last_refill = now;
+        }
+    }
+
+    fn send_or_enqueue(
+        &mut self,
+        socket: &UdpSocket,
+        enabled: bool,
+        rate_bytes_per_sec: f64,
+        data: Vec<u8>,
+        dest: SocketAddr,
+    ) {
+        if !enabled || data.len() <= Self::BYPASS_SIZE {
+            let _ = socket.send_to(&data, dest);
+            return;
+        }
+        let now = Instant::now();
+        self.refill(rate_bytes_per_sec, now);
+        if self.queue.is_empty() && self.tokens >= data.len() as f64 {
+            self.tokens -= data.len() as f64;
+            let _ = socket.send_to(&data, dest);
+            return;
+        }
+        if self.queue.len() >= Self::MAX_QUEUE {
+            if let Some((old, old_dest)) = self.queue.pop_front() {
+                let _ = socket.send_to(&old, old_dest);
+            }
+        }
+        self.queue.push_back((data, dest));
+    }
+
+    fn drain(&mut self, socket: &UdpSocket, enabled: bool, rate_bytes_per_sec: f64) -> Option<Duration> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        if !enabled {
+            while let Some((pkt, dest)) = self.queue.pop_front() {
+                let _ = socket.send_to(&pkt, dest);
+            }
+            return None;
+        }
+        let now = Instant::now();
+        self.refill(rate_bytes_per_sec, now);
+        while let Some((pkt, _)) = self.queue.front() {
+            let need = pkt.len() as f64;
+            if self.tokens >= need {
+                self.tokens -= need;
+                let (pkt, dest) = self.queue.pop_front().unwrap();
+                let _ = socket.send_to(&pkt, dest);
+            } else {
+                let wait_s = (need - self.tokens) / rate_bytes_per_sec.max(100_000.0);
+                return Some(Duration::from_secs_f64(wait_s.clamp(0.0005, 0.005)));
+            }
+        }
+        None
+    }
 }
 
 struct SessionLoopState {
@@ -731,6 +814,7 @@ struct SessionLoopState {
     prev_bytes_rx: u64,
     prev_stats_at: Instant,
     video_start_at: Option<Instant>,
+    tx_pacer: TxPacer,
 }
 
 impl SessionLoopState {
@@ -842,10 +926,18 @@ impl SessionLoopState {
             }
 
             // 6. Poll str0m outputs (Transmit, Event, Timeout).
+            let pacing_enabled = self.role == "host" && self.adaptive.config().wifi_pacing;
+            let pacing_rate_bps = (self.adaptive.current_mbps() * 1.45).clamp(16.0, 65.0) * 1_000_000.0 / 8.0;
             loop {
                 match self.rtc.poll_output() {
                     Ok(Output::Transmit(t)) => {
-                        let _ = self.socket.send_to(&t.contents, t.destination);
+                        self.tx_pacer.send_or_enqueue(
+                            &self.socket,
+                            pacing_enabled,
+                            pacing_rate_bps,
+                            t.contents.to_vec(),
+                            t.destination,
+                        );
                     }
                     Ok(Output::Event(evt)) => {
                         self.handle_event(evt);
@@ -858,6 +950,14 @@ impl SessionLoopState {
                         self.stop.store(true, Ordering::Relaxed);
                         break;
                     }
+                }
+            }
+
+            let pacing_wait = self.tx_pacer.drain(&self.socket, pacing_enabled, pacing_rate_bps);
+            if let Some(wait) = pacing_wait {
+                let pace_deadline = Instant::now() + wait;
+                if pace_deadline < next_timeout {
+                    next_timeout = pace_deadline;
                 }
             }
 

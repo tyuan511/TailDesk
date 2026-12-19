@@ -11,6 +11,12 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("CryptoKit"),
             ]
-        )
+        ),
+        .executableTarget(
+            name: "TailLinkV2Bench",
+            linkerSettings: [
+                .linkedFramework("CryptoKit"),
+            ]
+        ),
     ]
 )

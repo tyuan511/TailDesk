@@ -12,6 +12,10 @@ benchmarks/SwiftProtoBench/.swiftpm/
 # Packaged app bundle
 TailDesk.app/
 
+# Compiled benchmark binaries
+benchmarks/tl-netem
+benchmarks/realworld_v2/bench_v2
+
 # macOS
 .DS_Store
 *.swp

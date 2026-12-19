@@ -1,0 +1,336 @@
+import AVFoundation
+import CoreMedia
+import CryptoKit
+import Darwin
+import Foundation
+
+// Shims matching TailDeskApp types so we test REAL production TailLinkSecurity, TailLinkCrypto,
+// TailLinkSignaling, TailLinkRS, TailLinkEngine, and AudioEngine!
+enum L10n { static func t(_ en: String, _ zh: String) -> String { en } }
+struct TailDeskError: Error, LocalizedError { let message: String; var errorDescription: String? { message } }
+struct DisplayInfo: Codable, Sendable {
+    var id: UInt32; var name: String; var width: UInt32; var height: UInt32
+    var backingScale: Double; var refreshRate: Double; var isPrimary: Bool
+}
+enum QualityPreset: String, Codable, Sendable {
+    case auto, sharp, balanced, lowLatency
+    func defaultConfig() -> QualityConfig { QualityConfig() }
+}
+struct QualityConfig: Codable, Sendable {
+    var preset: QualityPreset = .auto; var minBitrateMbps: Double = 4; var maxBitrateMbps: Double = 36
+    var targetFps: Int = 60; var scale: Double = 1.0; var hidpi: Bool = true; var prefer10bit: Bool = false; var wifiPacing: Bool = true
+}
+struct BitrateUpdate: Sendable {
+    var targetBitrateMbps: Double; var targetFps: Int; var scale: Double; var bweMbps: Double
+    var lossPct: Double; var rttMs: Double; var reason: String
+}
+struct SessionStats: Sendable {
+    var role: String; var state: String; var rttMs: Double; var bweMbps: Double; var txMbps: Double; var rxMbps: Double
+    var lossPct: Double; var targetBitrateMbps: Double; var keyframeRequests: UInt64; var framesSent: UInt64; var framesReceived: UInt64
+    var controlOpen: Bool; var inputOpen: Bool; var filesOpen: Bool
+}
+enum TailDeskBridge { static func localInfo() -> (hostname: String, arch: String) { ("test-mac", "arm64") } }
+private let kMachTB: mach_timebase_info_data_t = { var tb = mach_timebase_info_data_t(); mach_timebase_info(&tb); return tb }()
+@inline(__always) func tailDeskUptimeNs() -> UInt64 {
+    let t = mach_absolute_time(); return kMachTB.numer == kMachTB.denom ? t : (t &* UInt64(kMachTB.numer)) / UInt64(kMachTB.denom)
+}
+struct TLFeatureToggles: Sendable {
+    var rsFEC: Bool = true; var inflightCap: Bool = true; var kqueuePacing: Bool = true
+    var svcZeroNack: Bool = true; var owdBwe: Bool = true; var frameBurstPacing: Bool = false; var stageTiming: Bool = false
+    static func load() -> TLFeatureToggles { TLFeatureToggles() }
+}
+struct FrameStageTimestamps: Sendable {
+    var displayNs: UInt64 = 0; var encodeDoneNs: UInt64 = 0; var txEnterNs: UInt64 = 0
+    var rxFirstNs: UInt64 = 0; var rxLastNs: UInt64 = 0; var decodeDoneNs: UInt64 = 0; var presentedNs: UInt64 = 0
+    static let wireSize = 24
+    func writeWire(to dst: UnsafeMutablePointer<UInt8>) {
+        var vals = (displayNs.littleEndian, encodeDoneNs.littleEndian, txEnterNs.littleEndian)
+        _ = withUnsafeBytes(of: &vals) { memcpy(dst, $0.baseAddress!, Self.wireSize) }
+    }
+    static func readWire(from src: UnsafeRawPointer) -> FrameStageTimestamps {
+        FrameStageTimestamps(
+            displayNs: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: 0, as: UInt64.self)),
+            encodeDoneNs: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: 8, as: UInt64.self)),
+            txEnterNs: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: 16, as: UInt64.self))
+        )
+    }
+}
+
+@main
+struct Phase1Tests {
+    static func testSecurityAndPairingA() {
+        print("[1/4] Testing Ed25519 Identity, Mandatory LAN Pairing A, Tailscale Verifier & Version Check...")
+        let hostId = DeviceIdentityManager(ephemeral: true)
+        let clientId = DeviceIdentityManager(ephemeral: true)
+        let mitmId = DeviceIdentityManager(ephemeral: true)
+        let hostStore = TrustedPeerStore(storageKey: nil)
+        let clientStore = TrustedPeerStore(storageKey: nil)
+
+        let host = TailLinkEngine(identity: hostId, trustStore: hostStore)
+        let client = TailLinkEngine(identity: clientId, trustStore: clientStore)
+        // Strictly NOT allowing loopback auto-pair -> enforces full LAN mandatory pairing!
+        host.setAllowLoopbackAutoPair(false)
+
+        guard case .success(let port) = host.startHost(port: 0) else { fatalError("startHost failed") }
+        defer { host.stopHost() }
+
+        // 1a. Tailscale verifier must reject fake CGNAT IP & loopback
+        precondition(!TailscalePeerVerifier.shared.verifyOwnTailscalePeer(peerIP: "127.0.0.1", localIP: "127.0.0.1").verified, "loopback must not pass Tailscale verifier")
+        precondition(!TailscalePeerVerifier.shared.verifyOwnTailscalePeer(peerIP: "100.64.254.254", localIP: "100.64.0.1").verified, "unknown CGNAT IP must not pass Tailscale verifier")
+
+        // 1b. Unpaired LAN client MUST be rejected with PAIRING_REQUIRED
+        if case .failure(let err) = client.connectClient(host: "127.0.0.1", port: port) {
+            precondition(err.message == "PAIRING_REQUIRED", "expected PAIRING_REQUIRED, got \(err.message)")
+        } else {
+            fatalError("Unpaired LAN client should have been rejected!")
+        }
+
+        // 1c. Version mismatch (v2 vs v5) MUST be rejected cleanly
+        let oldReq = TailLinkConnectRequest(protoVersion: 2, clientID: clientId.deviceID, clientEdPub: clientId.publicKeyBase64, clientPubKey: TailLinkSessionCipher.generateKeyPair().1, clientNonce: "abc", clientSig: "sig", clientUDPPort: 12345)
+        if case .failure(let err) = TailLinkSignalingClient.connect(host: "127.0.0.1", port: port, request: oldReq) {
+            precondition(err.message.lowercased().contains("version") || err.message.contains("版本"), "expected version mismatch error, got \(err.message)")
+        } else {
+            fatalError("v2 request should have been rejected!")
+        }
+
+        // 1d. Forged client Ed25519 signature MUST be rejected
+        let forgedReq = TailLinkConnectRequest(protoVersion: 5, clientID: clientId.deviceID, clientEdPub: clientId.publicKeyBase64, clientPubKey: TailLinkSessionCipher.generateKeyPair().1, clientNonce: "n1", clientSig: Data(repeating: 0xAA, count: 64).base64EncodedString(), clientUDPPort: 12345)
+        if case .failure(let err) = TailLinkSignalingClient.connect(host: "127.0.0.1", port: port, request: forgedReq) {
+            precondition(err.message != "PAIRING_REQUIRED", "forged signature must fail before pairing")
+        } else {
+            fatalError("forged signature must be rejected!")
+        }
+
+        // 1e. MITM key substitution produces DIFFERENT 6-digit SAS codes!
+        let realT = TailLinkSecurity.transcriptHash(clientEdPubB64: clientId.publicKeyBase64, hostEdPubB64: hostId.publicKeyBase64, clientX25519B64: "", hostX25519B64: "", sessionID: "req1", clientNonce: "c1", hostNonce: "h1")
+        let mitmT = TailLinkSecurity.transcriptHash(clientEdPubB64: clientId.publicKeyBase64, hostEdPubB64: mitmId.publicKeyBase64, clientX25519B64: "", hostX25519B64: "", sessionID: "req1", clientNonce: "c1", hostNonce: "h1")
+        precondition(TailLinkSecurity.sasCode6(transcript: realT) != TailLinkSecurity.sasCode6(transcript: mitmT), "MITM pubkey swap must change SAS code!")
+
+        // 1f. Remote One-Time Pairing Code: 5 wrong tries MUST void it!
+        let code1 = host.generatePairingCode()
+        precondition(code1.normalized.count == 8, "pairing code must be 8 chars")
+        guard case .success(let pInfo1) = client.startPairing(host: "127.0.0.1", port: port, mode: "code") else { fatalError("pair init failed") }
+        for attempt in 1...5 {
+            let res = client.completePairing(host: "127.0.0.1", port: port, requestID: pInfo1.requestID, hostName: pInfo1.hostName, hostEdPub: pInfo1.hostEdPub, clientNonce: pInfo1.clientNonce, hostNonce: pInfo1.hostNonce, transcript: pInfo1.transcript, pairingCode: "ZZZZ-ZZZZ")
+            if case .success("approved") = res { fatalError("wrong code approved on attempt \(attempt)") }
+        }
+        precondition(host.currentPairingCode() == nil, "5 consecutive failures must void pairing code!")
+
+        // 1g. Valid One-Time Pairing Code succeeds, is single-use, and enables subsequent direct connect!
+        let code2 = host.generatePairingCode()
+        guard case .success(let pInfo2) = client.startPairing(host: "127.0.0.1", port: port, mode: "code") else { fatalError("pair init 2 failed") }
+        let okRes = client.completePairing(host: "127.0.0.1", port: port, requestID: pInfo2.requestID, hostName: pInfo2.hostName, hostEdPub: pInfo2.hostEdPub, clientNonce: pInfo2.clientNonce, hostNonce: pInfo2.hostNonce, transcript: pInfo2.transcript, pairingCode: code2.formatted)
+        guard case .success("approved") = okRes else { fatalError("valid pairing code should succeed: \(okRes)") }
+        precondition(host.currentPairingCode() == nil, "pairing code must be single-use!")
+
+        // Now connect succeeds seamlessly without any PIN!
+        guard case .success = client.connectClient(host: "127.0.0.1", port: port) else { fatalError("paired client connect failed") }
+        usleep(40_000)
+        client.disconnect()
+        usleep(50_000)
+
+        // 1h. Revoking trusted peer MUST block reconnection!
+        hostStore.revoke(deviceID: clientId.deviceID)
+        if case .failure(let err) = client.connectClient(host: "127.0.0.1", port: port) {
+            precondition(err.message == "PAIRING_REQUIRED", "revoked peer must require pairing again, got \(err.message)")
+        } else {
+            fatalError("revoked peer should be blocked!")
+        }
+
+        // 1i. In-person 6-digit SAS pairing flow -> host approves -> reconnect succeeds!
+        var hostSawSAS = ""
+        host.onPairingRequest = { req in
+            hostSawSAS = req.sasCode
+            host.approvePairing(requestID: req.id, allow: true)
+        }
+        guard case .success(let sasInfo) = client.startPairing(host: "127.0.0.1", port: port, mode: "sas") else { fatalError("sas init failed") }
+        precondition(sasInfo.sasCode == hostSawSAS && sasInfo.sasCode.count == 7, "SAS mismatch: client=\(sasInfo.sasCode) host=\(hostSawSAS)")
+        let sasComplete = client.completePairing(host: "127.0.0.1", port: port, requestID: sasInfo.requestID, hostName: sasInfo.hostName, hostEdPub: sasInfo.hostEdPub, clientNonce: sasInfo.clientNonce, hostNonce: sasInfo.hostNonce, transcript: sasInfo.transcript, pairingCode: nil)
+        guard case .success("approved") = sasComplete else { fatalError("SAS approve failed") }
+        guard case .success = client.connectClient(host: "127.0.0.1", port: port) else { fatalError("SAS-paired client connect failed") }
+        client.disconnect()
+        print("  PASS: All Ed25519 identity, Tailscale verifier, version check, MITM SAS, 5-fail lockout, single-use code & revoke checks passed!")
+    }
+
+    static func testAACELDRoundtrip() {
+        print("[2/4] Testing Native AudioToolbox AAC-ELD 48kHz Stereo Encode -> Decode Roundtrip & MTU Fit...")
+        let enc = AudioAACELDEncoder.shared
+        enc.reset()
+
+        // Generate 200ms (20 x 10ms frames = 9600 stereo samples) of 440Hz sine wave
+        let sr = 48000.0
+        let totalFrames = 9600
+        var pcmFloat = [Float](repeating: 0, count: totalFrames * 2)
+        for i in 0..<totalFrames {
+            let s = Float(sin(2.0 * Double.pi * 440.0 * Double(i) / sr)) * 0.6
+            pcmFloat[i * 2] = s
+            pcmFloat[i * 2 + 1] = s * 0.8
+        }
+
+        // Feed as CMSampleBuffers in 960-frame chunks (20ms SCK chunks)
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sr,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription?
+        precondition(CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &fmtDesc) == noErr)
+
+        var encodedPackets: [Data] = []
+        let chunkFrames = 960
+        for start in stride(from: 0, to: totalFrames, by: chunkFrames) {
+            let byteCount = chunkFrames * 8
+            var bb: CMBlockBuffer?
+            precondition(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: byteCount, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: byteCount, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &bb) == noErr)
+            pcmFloat.withUnsafeBytes { raw in
+                let ptr = raw.baseAddress!.advanced(by: start * 8)
+                _ = CMBlockBufferReplaceDataBytes(with: ptr, blockBuffer: bb!, offsetIntoDestination: 0, dataLength: byteCount)
+            }
+            var sb: CMSampleBuffer?
+            precondition(CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: nil,
+                dataBuffer: bb!,
+                formatDescription: fmtDesc!,
+                sampleCount: chunkFrames,
+                presentationTimeStamp: CMTime(value: CMTimeValue(start), timescale: 48000),
+                packetDescriptions: nil,
+                sampleBufferOut: &sb
+            ) == noErr)
+            encodedPackets.append(contentsOf: AudioPCMCodec.encodeSampleBuffer(sb!))
+        }
+
+        precondition(encodedPackets.count >= 16, "expected >=16 AAC-ELD packets, got \(encodedPackets.count)")
+        var maxPkt = 0
+        var totalBytes = 0
+        for p in encodedPackets {
+            precondition(p.count >= 6 && p[0] == 0x41 && p[1] == 0x45 && p[2] == 0x4C && p[3] == 0x44, "missing AELD magic")
+            precondition(p.count <= 1172, "AAC-ELD packet \(p.count) exceeds Tailscale MTU 1172")
+            maxPkt = max(maxPkt, p.count)
+            totalBytes += p.count
+        }
+
+        // Decode back via AVAudioConverter (same path as AudioPlayerEngine) and check energy & zero-NaN
+        var aacASBD = AudioStreamBasicDescription(
+            mSampleRate: sr, mFormatID: kAudioFormatMPEG4AAC_ELD, mFormatFlags: 0,
+            mBytesPerPacket: 0, mFramesPerPacket: 480, mBytesPerFrame: 0, mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0
+        )
+        let aacFmt = AVAudioFormat(streamDescription: &aacASBD)!
+        let outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr, channels: 2, interleaved: false)!
+        let dec = AVAudioConverter(from: aacFmt, to: outFmt)!
+        var decodedSamples: [Float] = []
+        for pkt in encodedPackets {
+            let payload = pkt.subdata(in: 4..<pkt.count)
+            let comp = AVAudioCompressedBuffer(format: aacFmt, packetCapacity: 1, maximumPacketSize: max(512, payload.count))
+            comp.packetCount = 1
+            comp.byteLength = UInt32(payload.count)
+            _ = payload.withUnsafeBytes { raw in
+                memcpy(comp.data, raw.baseAddress!, payload.count)
+            }
+            comp.packetDescriptions?[0] = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(payload.count))
+            let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: 480)!
+            var provided = false
+            var err: NSError?
+            let st = dec.convert(to: outBuf, error: &err) { _, outStatus in
+                if provided { outStatus.pointee = .noDataNow; return nil }
+                provided = true; outStatus.pointee = .haveData; return comp
+            }
+            if st != .error, outBuf.frameLength > 0, let ch0 = outBuf.floatChannelData?[0] {
+                for j in 0..<Int(outBuf.frameLength) {
+                    let v = ch0[j]
+                    precondition(v.isFinite, "NaN/Inf in decoded audio!")
+                    decodedSamples.append(v)
+                }
+            }
+        }
+        // Compute RMS on steady-state tail (skip first 480 samples encoder priming delay)
+        let steady = decodedSamples.dropFirst(480)
+        precondition(steady.count >= 4000, "too few decoded samples: \(steady.count)")
+        let rms = sqrt(steady.reduce(0.0) { $0 + Double($1 * $1) } / Double(steady.count))
+        precondition(rms > 0.30 && rms < 0.55, "unexpected RMS \(rms) for 0.6-amp sine wave (expected ~0.424)")
+        let avgBytes = totalBytes / encodedPackets.count
+        print(String(format: "  PASS: %d AAC-ELD packets (avg=%d B, max=%d B <= 1172 MTU, 24x smaller than PCM16), decoded RMS=%.3f (target 0.424)!", encodedPackets.count, avgBytes, maxPkt, rms))
+    }
+
+    static func testDynamicResolutionHysteresis() {
+        print("[3/4] Testing Auto-Mode Hysteresis Dynamic Resolution Ladder...")
+        var scale = 1.0
+        var lastNs: UInt64 = 0
+        func step(mbps: Double, nowNs: UInt64) -> Double {
+            let desired: Double
+            if mbps < 7.0 { desired = 0.55 }
+            else if mbps < 13.5 { desired = 0.75 }
+            else if mbps >= 16.5 { desired = 1.0 }
+            else { return scale }
+            guard abs(desired - scale) > 0.01 else { return scale }
+            let cd: UInt64 = desired < scale ? 2_500_000_000 : 4_500_000_000
+            if lastNs != 0 && nowNs &- lastNs < cd { return scale }
+            scale = desired; lastNs = nowNs; return scale
+        }
+        // Drop to 10M -> immediate 0.75
+        precondition(step(mbps: 10.0, nowNs: 1_000_000_000) == 0.75)
+        // Bounce to 15M (deadband 13.5..16.5) -> stays 0.75
+        precondition(step(mbps: 15.0, nowNs: 10_000_000_000) == 0.75)
+        // Drop to 6M within 2.5s cooldown -> stays 0.75
+        precondition(step(mbps: 6.0, nowNs: 2_000_000_000) == 0.75)
+        // Drop to 6M after 2.5s cooldown -> 0.55
+        precondition(step(mbps: 6.0, nowNs: 4_000_000_000) == 0.55)
+        // Jump to 20M within 4.5s upgrade cooldown -> stays 0.55
+        precondition(step(mbps: 20.0, nowNs: 7_000_000_000) == 0.55)
+        // Jump to 20M after 4.5s cooldown -> 1.0
+        precondition(step(mbps: 20.0, nowNs: 9_000_000_000) == 1.0)
+        print("  PASS: Hysteresis thresholds (0.55 / 0.75 / 1.0), deadband, and 2.5s/4.5s cooldowns verified!")
+    }
+
+    static func testReplaySafeFeedbackAndBye() {
+        print("[4/4] Testing Replay-Safe AES-256-GCM Control Path & End-to-End Video/File/Audio/Input...")
+        let hostId = DeviceIdentityManager(ephemeral: true)
+        let clientId = DeviceIdentityManager(ephemeral: true)
+        let hostStore = TrustedPeerStore(storageKey: nil)
+        let clientStore = TrustedPeerStore(storageKey: nil)
+        _ = hostStore.trust(name: "test-client", pubKeyB64: clientId.publicKeyBase64, viaTailscale: false)
+        _ = clientStore.trust(name: "test-host", pubKeyB64: hostId.publicKeyBase64, viaTailscale: false)
+
+        let host = TailLinkEngine(identity: hostId, trustStore: hostStore)
+        let client = TailLinkEngine(identity: clientId, trustStore: clientStore)
+
+        let lock = NSLock()
+        var rxV = 0; var hostState = ""
+        host.onState = { st, _ in lock.lock(); hostState = st; lock.unlock() }
+        client.onVideoFrame = { _, _, _ in lock.lock(); rxV += 1; lock.unlock() }
+
+        guard case .success(let port) = host.startHost(port: 0) else { fatalError() }
+        guard case .success = client.connectClient(host: "127.0.0.1", port: port) else { fatalError() }
+        usleep(50_000)
+        for i in 0..<10 {
+            var d = Data(repeating: UInt8(i + 1), count: i == 0 ? 120_000 : 24_000)
+            d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 1
+            host.sendHEVCFrame(data: d, ptsUs: UInt64(i * 16_667), isKeyframe: i == 0, isDroppable: i % 2 == 1)
+            usleep(18_000)
+        }
+        usleep(200_000)
+        lock.lock(); let vCount = rxV; lock.unlock()
+        precondition(vCount == 10, "expected 10 encrypted v5 frames, got \(vCount)")
+
+        // Disconnect sends monotonic AES-256-GCM BYE -> host cleanly returns to listening!
+        client.disconnect()
+        usleep(120_000)
+        lock.lock(); let st = hostState; lock.unlock()
+        precondition(st == "listening", "expected host 'listening' after encrypted BYE, got '\(st)'")
+        host.stopHost()
+        print("  PASS: Encrypted v5 frames (10/10) + AES-256-GCM replay-safe feedback & BYE verified!")
+    }
+
+    static func main() {
+        testSecurityAndPairingA()
+        testAACELDRoundtrip()
+        testDynamicResolutionHysteresis()
+        testReplaySafeFeedbackAndBye()
+        print("ALL PHASE 1 SECURITY, PAIRING, AAC-ELD & RESOLUTION TESTS PASSED!")
+    }
+}

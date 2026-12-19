@@ -1,0 +1,335 @@
+import Foundation
+
+struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var host: String
+    var port: UInt16
+    var pin: String
+    var notes: String
+    var lastConnectedAt: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, host, port, pin, notes
+        case lastConnectedAt = "last_connected_at"
+    }
+}
+
+struct TailscalePeer: Codable, Identifiable, Hashable, Sendable {
+    var id: String { ip }
+    var hostName: String
+    var dnsName: String
+    var ip: String
+    var os: String
+    var online: Bool
+    var isSelf: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case hostName = "host_name"
+        case dnsName = "dns_name"
+        case ip, os, online
+        case isSelf = "is_self"
+    }
+}
+
+struct DisplayInfo: Codable, Identifiable, Hashable, Sendable {
+    var id: UInt32
+    var name: String
+    var width: UInt32
+    var height: UInt32
+    var backingScale: Double
+    var refreshRate: Double
+    var isPrimary: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, width, height
+        case backingScale = "backing_scale"
+        case refreshRate = "refresh_rate"
+        case isPrimary = "is_primary"
+    }
+
+    var resolutionLabel: String {
+        "\(width)×\(height)"
+    }
+}
+
+enum QualityPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto = "auto"
+    case sharp = "sharp"
+    case balanced = "balanced"
+    case lowLatency = "low_latency"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: "自动自适应"
+        case .sharp: "极致锐利"
+        case .balanced: "均衡流畅"
+        case .lowLatency: "超低延迟"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .auto: "WebRTC TWCC 实时调码率与分辨率"
+        case .sharp: "高码率优先，探测 4:4:4 / 10-bit"
+        case .balanced: "画质与延迟均衡，适合日常办公"
+        case .lowLatency: "极限压低队列与延迟，优先跟手"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .auto: "wand.and.stars"
+        case .sharp: "sparkles"
+        case .balanced: "slider.horizontal.3"
+        case .lowLatency: "bolt.fill"
+        }
+    }
+
+    func defaultConfig() -> QualityConfig {
+        switch self {
+        case .auto:
+            QualityConfig(preset: .auto, maxBitrateMbps: 32, minBitrateMbps: 3, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true)
+        case .sharp:
+            QualityConfig(preset: .sharp, maxBitrateMbps: 38, minBitrateMbps: 8, targetFps: 60, scale: 1.0, prefer444: true, prefer10bit: true, staticSharp: true)
+        case .balanced:
+            QualityConfig(preset: .balanced, maxBitrateMbps: 22, minBitrateMbps: 4, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true)
+        case .lowLatency:
+            QualityConfig(preset: .lowLatency, maxBitrateMbps: 14, minBitrateMbps: 2.5, targetFps: 60, scale: 0.75, prefer444: false, prefer10bit: false, staticSharp: false)
+        }
+    }
+}
+
+struct QualityConfig: Codable, Equatable, Sendable {
+    var preset: QualityPreset
+    var maxBitrateMbps: Double
+    var minBitrateMbps: Double
+    var targetFps: UInt32
+    var scale: Double
+    var prefer444: Bool
+    var prefer10bit: Bool
+    var staticSharp: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case preset
+        case maxBitrateMbps = "max_bitrate_mbps"
+        case minBitrateMbps = "min_bitrate_mbps"
+        case targetFps = "target_fps"
+        case scale
+        case prefer444 = "prefer_444"
+        case prefer10bit = "prefer_10bit"
+        case staticSharp = "static_sharp"
+    }
+}
+
+struct BitrateUpdate: Codable, Sendable {
+    var targetBitrateMbps: Double
+    var targetFps: UInt32
+    var scale: Double
+    var bweMbps: Double
+    var lossPct: Double
+    var rttMs: Double
+    var reason: String
+
+    enum CodingKeys: String, CodingKey {
+        case targetBitrateMbps = "target_bitrate_mbps"
+        case targetFps = "target_fps"
+        case scale
+        case bweMbps = "bwe_mbps"
+        case lossPct = "loss_pct"
+        case rttMs = "rtt_ms"
+        case reason
+    }
+}
+
+struct SessionStats: Codable, Sendable {
+    var role: String = "idle"
+    var state: String = "idle"
+    var rttMs: Double = 0
+    var bweMbps: Double = 0
+    var txMbps: Double = 0
+    var rxMbps: Double = 0
+    var lossPct: Double = 0
+    var targetBitrateMbps: Double = 0
+    var keyframeRequests: UInt64 = 0
+    var framesSent: UInt64 = 0
+    var framesReceived: UInt64 = 0
+    var controlOpen: Bool = false
+    var inputOpen: Bool = false
+    var filesOpen: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case role, state
+        case rttMs = "rtt_ms"
+        case bweMbps = "bwe_mbps"
+        case txMbps = "tx_mbps"
+        case rxMbps = "rx_mbps"
+        case lossPct = "loss_pct"
+        case targetBitrateMbps = "target_bitrate_mbps"
+        case keyframeRequests = "keyframe_requests"
+        case framesSent = "frames_sent"
+        case framesReceived = "frames_received"
+        case controlOpen = "control_open"
+        case inputOpen = "input_open"
+        case filesOpen = "files_open"
+    }
+}
+
+struct FileTransferItem: Identifiable, Sendable {
+    let id: UInt64
+    var direction: String
+    var fileName: String
+    var transferredBytes: UInt64
+    var totalBytes: UInt64
+    var speedMbps: Double
+    var completed: Bool
+    var verified: Bool
+    var savedPath: String?
+    var error: String?
+
+    var progress: Double {
+        guard totalBytes > 0 else { return completed ? 1.0 : 0.0 }
+        return min(1.0, Double(transferredBytes) / Double(totalBytes))
+    }
+}
+
+struct CodecStatus: Sendable {
+    var codec: String = "HEVC (H.265)"
+    var chroma: String = "4:2:0"
+    var bitDepth: UInt32 = 8
+    var width: UInt32 = 0
+    var height: UInt32 = 0
+    var supports444: Bool = false
+    var supports10Bit: Bool = false
+    var hardwareAccelerated: Bool = true
+}
+
+struct LocalHostInfo: Codable, Sendable {
+    var hostname: String
+    var ips: [String]
+    var version: String
+    var arch: String
+}
+
+struct ProbeResult: Codable, Sendable {
+    var ok: Bool
+    var rttMs: Double?
+    var error: String?
+    var health: ProbeHealth?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case rttMs = "rtt_ms"
+        case error, health
+    }
+}
+
+struct ProbeHealth: Codable, Sendable {
+    var ok: Bool
+    var name: String
+    var version: String
+    var arch: String
+    var displays: [DisplayInfo]
+    var pinRequired: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ok, name, version, arch, displays
+        case pinRequired = "pin_required"
+    }
+}
+
+enum SidebarSection: String, CaseIterable, Identifiable {
+    case machines = "远程机器"
+    case host = "被控服务"
+    case quality = "画质与编码"
+    case files = "文件传输"
+    case diagnostics = "性能诊断"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .machines: "desktopcomputer.and.macbook"
+        case .host: "antenna.radiowaves.left.and.right"
+        case .quality: "slider.horizontal.below.rectangle"
+        case .files: "arrow.up.arrow.down.circle"
+        case .diagnostics: "waveform.path.ecg"
+        }
+    }
+}
+
+enum RemoteInputEvent: Codable, Sendable {
+    case mouseMove(x: Double, y: Double)
+    case mouseDown(button: Int, x: Double, y: Double, clickCount: Int)
+    case mouseUp(button: Int, x: Double, y: Double, clickCount: Int)
+    case scroll(dx: Double, dy: Double)
+    case keyDown(keyCode: UInt16, flags: UInt64)
+    case keyUp(keyCode: UInt16, flags: UInt64)
+    case flagsChanged(flags: UInt64)
+
+    enum CodingKeys: String, CodingKey {
+        case type, x, y, button, clickCount, dx, dy, keyCode, flags
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let t = try c.decode(String.self, forKey: .type)
+        switch t {
+        case "mouse_move":
+            self = .mouseMove(x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y))
+        case "mouse_down":
+            self = .mouseDown(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y), clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount) ?? 1)
+        case "mouse_up":
+            self = .mouseUp(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y), clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount) ?? 1)
+        case "scroll":
+            self = .scroll(dx: try c.decode(Double.self, forKey: .dx), dy: try c.decode(Double.self, forKey: .dy))
+        case "key_down":
+            self = .keyDown(keyCode: try c.decode(UInt16.self, forKey: .keyCode), flags: try c.decodeIfPresent(UInt64.self, forKey: .flags) ?? 0)
+        case "key_up":
+            self = .keyUp(keyCode: try c.decode(UInt16.self, forKey: .keyCode), flags: try c.decodeIfPresent(UInt64.self, forKey: .flags) ?? 0)
+        case "flags_changed":
+            self = .flagsChanged(flags: try c.decode(UInt64.self, forKey: .flags))
+        default:
+            throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "Unknown input event \(t)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .mouseMove(x, y):
+            try c.encode("mouse_move", forKey: .type)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+        case let .mouseDown(button, x, y, clickCount):
+            try c.encode("mouse_down", forKey: .type)
+            try c.encode(button, forKey: .button)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encode(clickCount, forKey: .clickCount)
+        case let .mouseUp(button, x, y, clickCount):
+            try c.encode("mouse_up", forKey: .type)
+            try c.encode(button, forKey: .button)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encode(clickCount, forKey: .clickCount)
+        case let .scroll(dx, dy):
+            try c.encode("scroll", forKey: .type)
+            try c.encode(dx, forKey: .dx)
+            try c.encode(dy, forKey: .dy)
+        case let .keyDown(keyCode, flags):
+            try c.encode("key_down", forKey: .type)
+            try c.encode(keyCode, forKey: .keyCode)
+            try c.encode(flags, forKey: .flags)
+        case let .keyUp(keyCode, flags):
+            try c.encode("key_up", forKey: .type)
+            try c.encode(keyCode, forKey: .keyCode)
+            try c.encode(flags, forKey: .flags)
+        case let .flagsChanged(flags):
+            try c.encode("flags_changed", forKey: .type)
+            try c.encode(flags, forKey: .flags)
+        }
+    }
+}

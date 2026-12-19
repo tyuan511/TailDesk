@@ -1,0 +1,18 @@
+[package]
+name = "taildesk-core"
+version = "0.1.0"
+edition = "2024"
+description = "TailDesk Rust WebRTC + signaling + machine registry + file transfer core"
+
+[lib]
+name = "taildesk_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+str0m = { version = "0.26.0", default-features = false, features = ["apple-crypto"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+libc = "0.2"

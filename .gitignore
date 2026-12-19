@@ -1,0 +1,16 @@
+# Rust build outputs
+taildesk-core/target/
+
+# SwiftPM / Xcode build outputs
+TailDeskApp/.build/
+TailDeskApp/.swiftpm/
+*.xcuserdata/
+*.xcuserstate
+
+# Packaged app bundle
+TailDesk.app/
+
+# macOS
+.DS_Store
+*.swp
+*.tmp

@@ -357,7 +357,59 @@ struct Phase1Tests {
         print("  PASS: 10 ordered frames, input fence, clipboard reassembly and clean disconnect")
     }
 
+    static func testKeyBurstPacing() {
+        let t: UInt64 = 1_000_000_000
+        let sent: UInt64 = 7_000_000
+        precondition(TLKeyBurst(rttNs: 0, now: t, sentBytes: sent) == nil)
+        precondition(TLKeyBurst(rttNs: 15_000_001, now: t, sentBytes: sent) == nil)
+        var narrow = TLKeyBurst(rttNs: 8_000_000, now: t, sentBytes: sent)!
+        narrow.mark(id: 1, now: t + 5_000_000, sentBytes: sent + 40_000)
+        var clearing = narrow
+        precondition(clearing.accept(id: 1, now: t + 8_000_000, sentBytes: sent + 80_000))
+        precondition(clearing.canAccelerate(now: t + 8_000_000, sentBytes: sent + 80_000))
+        clearing.mark(id: 2, now: t + 10_000_000, sentBytes: sent + 100_000)
+        precondition(clearing.accept(id: 2, now: t + 15_000_000, sentBytes: sent + 140_000))
+        precondition(clearing.queueGrew, "compare with the best marker, not the initial burst")
+        var stable = narrow
+        precondition(stable.accept(id: 1, now: t + 13_000_000, sentBytes: sent + 80_000))
+        precondition(!stable.canAccelerate(now: t + 13_000_000, sentBytes: sent + 80_000) && !stable.queueGrew)
+        precondition(narrow.accept(id: 1, now: t + 17_000_000, sentBytes: sent + 80_000))
+        precondition(narrow.queueGrew)
+        var probe = TLKeyBurst(rttNs: 2_000_000, now: t, sentBytes: sent)!
+        let marker = sent + 32 * 1024
+        precondition(!probe.canAccelerate(now: t, sentBytes: sent))
+        precondition(!probe.needsMarker(sentBytes: marker - 1))
+        precondition(probe.needsMarker(sentBytes: marker))
+        probe.mark(id: 10, now: t + 4_000_000, sentBytes: marker)
+        precondition(!probe.needsMarker(sentBytes: marker + 100_000))
+        precondition(!probe.accept(id: 9, now: t + 5_000_000, sentBytes: marker))
+        precondition(!probe.canAccelerate(now: t + 5_000_000, sentBytes: marker))
+
+        var late = probe
+        precondition(late.accept(id: 10, now: t + 8_000_000, sentBytes: marker))
+        precondition(!late.active(at: t + 8_000_000) && late.queueGrew, "RTT growth must cancel the ramp")
+        var expired = probe
+        precondition(expired.accept(id: 10, now: t + 21_000_000, sentBytes: marker))
+        precondition(!expired.queueGrew && !expired.active(at: t + 21_000_000))
+        precondition(!probe.active(at: t + 20_000_000), "lost check expires without another ping")
+
+        let ack = t + 6_000_000
+        let position = marker + 12_000
+        precondition(probe.accept(id: 10, now: ack, sentBytes: position))
+        precondition(!probe.accept(id: 10, now: ack, sentBytes: position))
+        precondition(probe.canAccelerate(now: ack, sentBytes: position))
+        precondition(!probe.canAccelerate(now: ack, sentBytes: position + 96 * 1024))
+        precondition(!probe.canAccelerate(now: ack + 12_000_000, sentBytes: position))
+        let next = marker + 48 * 1024
+        precondition(probe.needsMarker(sentBytes: next))
+        probe.mark(id: 11, now: ack + 3_000_000, sentBytes: next)
+        precondition(probe.accept(id: 11, now: ack + 5_000_000, sentBytes: next))
+        precondition(probe.canAccelerate(now: ack + 13_000_000, sentBytes: next))
+        print("  PASS: IDR pacing checks, expiry, RTT growth, budget and renewal")
+    }
+
     static func main() {
+        testKeyBurstPacing()
         testSecurityAndPairingA()
         testAACELDRoundtrip()
         testDynamicResolutionHysteresis()

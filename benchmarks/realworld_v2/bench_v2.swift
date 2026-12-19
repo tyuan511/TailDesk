@@ -191,7 +191,8 @@ final class LinkEmulatorV2: @unchecked Sendable {
     private let profile: LinkProfile
     private let seed: UInt64
 
-    var dropQPkts: UInt64 = 0
+    private var dropQPkts: UInt64 = 0
+    var queueDrops: UInt64 { lock.withLock { dropQPkts } }
     var dropLossPkts: UInt64 = 0
 
     private static func makeUDPSock() -> (Int32, UInt16) {
@@ -451,7 +452,8 @@ func runSingle(
     trace: [TraceFrame],
     profile: LinkProfile,
     seed: UInt64,
-    withFileBytes: Int = 0
+    withFileBytes: Int = 0,
+    fixedFPS: Int? = nil
 ) -> RunResult {
     let host = TailLinkEngine(identity: DeviceIdentityManager(ephemeral: true), trustStore: TrustedPeerStore(storageKey: nil))
     let client = TailLinkEngine(identity: DeviceIdentityManager(ephemeral: true), trustStore: TrustedPeerStore(storageKey: nil))
@@ -460,7 +462,8 @@ func runSingle(
     q.wifiPacing = true
     q.minBitrateMbps = 4.0
     q.maxBitrateMbps = 36.0
-    q.targetFps = 60
+    let fps = fixedFPS ?? 60
+    q.targetFps = fps
     host.setQuality(q)
     client.setQuality(q)
 
@@ -477,6 +480,9 @@ func runSingle(
     var lastRxNs: UInt64 = 0
     var activeStartNs: UInt64 = 0
     var firstKeyMs: Double?
+    var firstKeyBytes = 0
+    var caughtUpMs: Double?
+    var slowStartFrames = 0
     var warmP99: [Double] = []
     var freezes: Int = 0
     var curTargetMbps: Double = 24.0
@@ -516,13 +522,17 @@ func runSingle(
     client.onVideoFrame = { data, isKey, pts in
         let t = nowNs()
         lock.lock()
-        if activeStartNs > 0 && pts >= activeStartNs {
-            if isKey && firstKeyMs == nil {
-                firstKeyMs = Double(t - activeStartNs) / 1e6
-            }
-            if pts - activeStartNs >= 1_000_000_000 {
-                warmP99.append(Double(t &- pts) / 1e6)
-            }
+        // Ignore late arrivals from warmup, including its IDR.
+        guard activeStartNs > 0, pts >= activeStartNs else { lock.unlock(); return }
+        if isKey && firstKeyMs == nil {
+            firstKeyMs = Double(t - activeStartNs) / 1e6
+        }
+        if firstKeyMs != nil && caughtUpMs == nil && !isKey && t - pts < 25_000_000 {
+            caughtUpMs = Double(t - activeStartNs) / 1e6
+        }
+        if pts - activeStartNs < 1_000_000_000 && t - pts > 100_000_000 { slowStartFrames += 1 }
+        if pts - activeStartNs >= 1_000_000_000 {
+            warmP99.append(Double(t - pts) / 1e6)
         }
         vLats.append(Double(t &- pts) / 1_000_000.0)
         if lastRxNs > 0 {
@@ -545,7 +555,7 @@ func runSingle(
         var d = Data(repeating: 0x5A, count: i == 0 ? 150_000 : 25_000)
         d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 1
         host.sendHEVCFrame(data: d, ptsUs: nowNs(), isKeyframe: i == 0, isDroppable: i % 2 == 1)
-        usleep(16_000)
+        usleep(fixedFPS.map { useconds_t(1_000_000 / $0) } ?? 16_000)
     }
     usleep(80_000)
     lock.lock()
@@ -582,9 +592,9 @@ func runSingle(
         host.sendFile(path: fp.path)
     }
 
-    // Compute median trace bitrate so ABR scales recorded real frame sizes faithfully
+    // Keep the same ABR bitrate budget when replaying at a higher cadence.
     let traceAvgBytes = max(4000.0, Double(trace.reduce(0) { $0 + $1.bytes }) / Double(max(1, trace.count)))
-    let traceBaseMbps = (traceAvgBytes * 8.0 * 60.0) / 1_000_000.0
+    let traceBaseMbps = (traceAvgBytes * 8.0 * Double(fps)) / 1_000_000.0
     let idrRefBytes = max(140_000, trace.filter(\.isKF).map(\.bytes).max() ?? 180_000)
 
     let tStart = nowNs()
@@ -603,18 +613,22 @@ func runSingle(
         lock.unlock()
 
         let scale = max(0.25, min(2.0, abrMbps / max(4.0, traceBaseMbps)))
-        let isKF = needRecIDR || (sentFrames == 0) || (sentFrames % 300 == 0)
+        let isKF = needRecIDR || (sentFrames == 0) || (sentFrames % UInt64(5 * fps) == 0)
         let isDrop = !isKF && tf.isDroppable
         let sz = isKF ? min(320_000, max(80_000, Int(Double(idrRefBytes) * min(1.3, scale)))) : max(2500, min(95_000, Int(Double(tf.bytes) * scale)))
 
+        if sentFrames == 0 { firstKeyBytes = sz }
         var data = Data(repeating: 0x5A, count: sz)
         data[0] = 0; data[1] = 0; data[2] = 0; data[3] = 1
         host.sendHEVCFrame(data: data, ptsUs: nowNs(), isKeyframe: isKF, isDroppable: isDrop)
         sentFrames += 1
 
-        let targetNs = UInt64(tf.dtMs * 1_000_000.0)
-        let el = nowNs() &- fs
-        if el < targetNs { usleep(useconds_t((targetNs - el) / 1000)) }
+        // Fixed-rate tests use absolute deadlines so timer jitter doesn't
+        // accumulate. Omit --fps to replay the original frame intervals.
+        let deadline = fixedFPS.map { tStart + sentFrames * 1_000_000_000 / UInt64($0) }
+            ?? (fs + UInt64(tf.dtMs * 1_000_000.0))
+        let now = nowNs()
+        if deadline > now { usleep(useconds_t((deadline - now) / 1000)) }
     }
 
     stopLock.lock(); stopGen = true; stopLock.unlock()
@@ -630,14 +644,26 @@ func runSingle(
     if stressClipboard {
         let key = firstKeyMs.map { String(format: "%.1f", $0) } ?? "missing"
         let postStartup = percentile(warmP99.sorted(), 0.99)
+        let caught = caughtUpMs.map { String(format: "%.1f", $0) } ?? "missing"
+        // Latency percentiles omit undelivered frames. Count both lost and
+        // late frames so discarding a slow frame cannot improve this metric.
+        let missed50 = max(0, Int(sentFrames) - vl.prefix { $0 <= 50 }.count)
+        print("missed 50ms deadline=\(missed50)/\(sentFrames)")
+        print("first IDR bytes=\(firstKeyBytes); first delta under 25ms at=\(caught) ms; startup frames over 100ms=\(slowStartFrames)")
         print("first complete IDR=\(key) ms; video p99 after first second=\(postStartup) ms")
         print("clipboard \(receivedChunks)/40, input n=\(il.count), p99=\(percentile(il, 0.99)) ms, max=\(il.last ?? 0) ms")
     }
     lock.unlock()
 
-    let qd = emu.dropQPkts
+    let qd = emu.queueDrops
+    if stressClipboard { print("queue drops=\(qd)") }
     client.disconnect(); host.stopHost(); emu.shutdown()
 
+    if let fixedFPS {
+        let seconds = Double(durationMs) / 1000
+        print(String(format: "Target %d FPS | generated %llu (%.2f FPS), delivered %llu (%.2f FPS, including drain)",
+                     fixedFPS, sentFrames, Double(sentFrames) / seconds, rf, Double(rf) / seconds))
+    }
     let dropPct = sentFrames > 0 ? max(0.0, Double(Int64(sentFrames) - Int64(rf)) / Double(sentFrames) * 100.0) : 0
     let mbps = (Double(rb) * 8.0) / (Double(durationMs) / 1000.0 * 1_000_000.0)
     return RunResult(
@@ -658,11 +684,19 @@ struct BenchV2Main {
     static func main() {
         let args = CommandLine.arguments
         var runs = 5
+        var fixedFPS: Int?
         var filter: String? = nil
         var tracePath = "benchmarks/realworld_v2/traces/code.csv"
         var i = 1
         while i < args.count {
             switch args[i] {
+            case "--fps":
+                guard i + 1 < args.count, let n = Int(args[i + 1]), (30...120).contains(n) else {
+                    print("Expected --fps 30...120")
+                    exit(2)
+                }
+                fixedFPS = n
+                i += 1
             case "--runs": if i + 1 < args.count, let n = Int(args[i + 1]) { runs = max(1, n); i += 1 }
             case "--scenario": if i + 1 < args.count { filter = args[i + 1]; i += 1 }
             case "--trace": if i + 1 < args.count { tracePath = args[i + 1]; i += 1 }
@@ -681,6 +715,10 @@ struct BenchV2Main {
                      tracePath, trace.count, dropFrac, runs))
 
         let scenarios: [(String, UInt64, Int, LinkProfile)] = [
+            ("0_clean", 5000, 0, LinkProfile(
+                rateSchedule: [(0, 100.0)], oneWayMs: 1, queueBytes: 512 * 1024,
+                lossPct: 0, burstEveryPkts: 0, burstLen: 0, stall: nil, competingFlow: nil
+            )),
             ("1_bufferbloat", 7000, 0, LinkProfile(
                 rateSchedule: [(0, 40.0), (2500, 12.0), (5000, 35.0)],
                 oneWayMs: 2, queueBytes: 1_500_000, lossPct: 0.0, burstEveryPkts: 0, burstLen: 0, stall: nil, competingFlow: nil
@@ -707,6 +745,16 @@ struct BenchV2Main {
                 oneWayMs: 2, queueBytes: 220 * 1024, lossPct: 0.8, burstEveryPkts: 250, burstLen: 3,
                 stall: (periodMs: 100, durMs: 28), competingFlow: nil
             )),
+            // Same bottleneck and random loss as 7_pause, without the forced
+            // initial blackout. 9_shallow isolates a low-RTT, narrow path.
+            ("9_shallow", 5000, 0, LinkProfile(
+                rateSchedule: [(0, 35.0)], oneWayMs: 1, queueBytes: 160 * 1024,
+                lossPct: 0, burstEveryPkts: 0, burstLen: 0, stall: nil, competingFlow: nil
+            )),
+            ("8_normal35", 5000, 0, LinkProfile(
+                rateSchedule: [(0, 35.0)], oneWayMs: 3, queueBytes: 256 * 1024,
+                lossPct: 0.3, burstEveryPkts: 0, burstLen: 0, stall: nil, competingFlow: nil
+            )),
             ("7_pause", 5000, 0, LinkProfile(
                 rateSchedule: [(0, 35.0)], oneWayMs: 3, queueBytes: 256 * 1024,
                 lossPct: 0.3, burstEveryPkts: 0, burstLen: 0,
@@ -718,7 +766,7 @@ struct BenchV2Main {
             if let f = filter, !name.contains(f) { continue }
             var results: [RunResult] = []
             for r in 0..<runs {
-                results.append(runSingle(durationMs: dur, trace: trace, profile: prof, seed: UInt64(r + 1) &* 0x9E3779B97F4A7C15, withFileBytes: fbytes))
+                results.append(runSingle(durationMs: dur, trace: trace, profile: prof, seed: UInt64(r + 1) &* 0x9E3779B97F4A7C15, withFileBytes: fbytes, fixedFPS: fixedFPS))
             }
             let drop = medIQR(results.map(\.dropPct))
             let p50 = medIQR(results.map(\.p50Ms))

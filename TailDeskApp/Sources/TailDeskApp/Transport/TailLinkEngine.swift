@@ -344,6 +344,63 @@ private enum PacedItem {
     }
 }
 
+/// Short, renewable pacing credit for a large IDR on a low-RTT path.
+/// The first pong only arms the check. A second marker *behind data* must
+/// come back without queue growth before we raise the serialization rate.
+/// Markers use existing ping IDs and never enter the regular RTT/ABR filter.
+struct TLKeyBurst {
+    private var baselineNs: UInt64
+    private var nextCheckBytes: UInt64
+    private var pending: (id: UInt32, sent: UInt64)?
+    private var creditEnd: UInt64 = 0
+    private var expires: UInt64
+    private(set) var queueGrew = false
+
+    init?(rttNs: UInt64, now: UInt64, sentBytes: UInt64) {
+        // The first pong follows the initial packet burst. On a narrow LAN
+        // its RTT may already include queueing. Only the following marker
+        // can grant credit, and only if that marker returns within 6 ms.
+        guard rttNs > 0, rttNs <= 15_000_000 else { return nil }
+        baselineNs = rttNs
+        nextCheckBytes = sentBytes + 32 * 1024
+        expires = now + (rttNs <= 6_000_000 ? 20_000_000 : 36_000_000)
+    }
+
+    func active(at now: UInt64) -> Bool { now < expires }
+
+    func needsMarker(sentBytes: UInt64) -> Bool {
+        pending == nil && sentBytes >= nextCheckBytes
+    }
+
+    mutating func mark(id: UInt32, now: UInt64, sentBytes: UInt64) {
+        pending = (id, now)
+        nextCheckBytes = sentBytes + 48 * 1024
+    }
+
+    mutating func accept(id: UInt32, now: UInt64, sentBytes: UInt64) -> Bool {
+        guard let pending, pending.id == id else { return false }
+        self.pending = nil
+        guard now < expires && now >= pending.sent else {
+            expires = 0
+            return true
+        }
+        let sampleNs = now - pending.sent
+        queueGrew = sampleNs > baselineNs + 1_500_000
+        if !queueGrew && sampleNs <= 6_000_000 {
+            baselineNs = min(baselineNs, sampleNs)
+            creditEnd = sentBytes + 96 * 1024
+            expires = now + 12_000_000
+        } else {
+            expires = 0
+        }
+        return true
+    }
+
+    func canAccelerate(now: UInt64, sentBytes: UInt64) -> Bool {
+        now < expires && sentBytes < creditEnd
+    }
+}
+
 /// Pure-Swift TailLink transport engine:
 /// - L1 single-buffer connected Darwin UDP (zero per-packet locks, pre-allocated 6-slot RX slab pool, batched clocks)
 /// - Non-blocking zero-copy token-bucket pacer (`txPacer`) with strict priority: Lane0/Audio -> Video/NACK -> FEC -> Lane1 scavenger
@@ -517,9 +574,11 @@ final class TailLinkEngine: @unchecked Sendable {
     private var txNeedsIDR = false
     private var encoderNeedsIDR = false
     private var queuedKeyBytes = 0
-    // One extra RTT sample for a large keyframe. Keep enough credit for a
+    // Start with one RTT sample for a large keyframe. Keep enough credit for a
     // normal bandwidth-delay product but don't fill a sleeping Wi-Fi AP.
     private var keyProbe: (startNs: UInt64, byteLimit: UInt64)?
+    private var keyBurst: TLKeyBurst?
+    private var keyBackoffUntilNs: UInt64 = 0
 
     // Lock-free telemetry / ABR state (ioThread only, synced periodically)
     private var targetBitrateMbps: Double = 24.0
@@ -1225,6 +1284,8 @@ final class TailLinkEngine: @unchecked Sendable {
         txNeedsIDR = false
         queuedKeyBytes = 0
         keyProbe = nil
+        keyBurst = nil
+        keyBackoffUntilNs = 0
         targetBitrateMbps = max(q.minBitrateMbps, min(q.maxBitrateMbps, q.preset == .sharp ? 36.0 : (q.preset == .balanced ? 20.0 : 24.0)))
         lastEmittedBitrateMbps = targetBitrateMbps
         activeFecK = 0
@@ -1757,6 +1818,11 @@ final class TailLinkEngine: @unchecked Sendable {
                 }
                 sendTaggedControl(fd: fd, type: .ping, id: pingSeq, ck0: ck0, ck1: ck1)
             }
+            if queuedKeyBytes >= 16 * 1024, keyBurst?.needsMarker(sentBytes: txTotalBytesSession) == true {
+                pingSeq &+= 1
+                keyBurst?.mark(id: pingSeq, now: now, sentBytes: txTotalBytesSession)
+                sendTaggedControl(fd: fd, type: .ping, id: pingSeq, ck0: ck0, ck1: ck1)
+            }
             if now &- lastPeerActivityNs >= 6_000_000_000 {
                 peerDisconnected = true
                 break
@@ -2000,12 +2066,23 @@ final class TailLinkEngine: @unchecked Sendable {
         // instead of stretching it across a full 16.7ms frame interval; instantly revert to smooth pacing on any queue/loss!
         var effectivePaceMbps = max(6.0, pacingRateMbps)
         var cleanBurst = false
-        if toggles.frameBurstPacing && !hasBulkQueued && pacerVideoBytes > 0 &&
+        if toggles.frameBurstPacing && now >= keyBackoffUntilNs && !hasBulkQueued && pacerVideoBytes > 0 &&
             rttQ < 9.0 && observedRemoteLossPct < 0.15 && now >= drainUntilNs && owdTrendMs < 5.0 {
             let wantFrameBurstMbps = (Double(pacerVideoBytes) * 8.0) / (0.003 * 1_000_000.0)
             let capMbps = max(effectivePaceMbps * 1.50, min(68.0, max(40.0, smoothedDeliveryMbps * 1.50)))
             effectivePaceMbps = max(effectivePaceMbps, min(capMbps, wantFrameBurstMbps))
             cleanBurst = true
+        }
+        if let burst = keyBurst {
+            if !cleanBurst || !burst.active(at: now) || queuedKeyBytes == 0 ||
+                pacerRetxHead < pacerRetxQ.count || lastFeedbackLossPct > 0 {
+                keyBurst = nil
+            } else if rttQ <= 6 && burst.canAccelerate(now: now, sentBytes: txTotalBytesSession) {
+                // Bound the peak, not the average bitrate or the codec budget.
+                // The existing token bucket still limits each write burst.
+                let keyDrainMbps = Double(queuedKeyBytes) * 8 / 3000 // remaining bytes over 3 ms
+                effectivePaceMbps = max(effectivePaceMbps, min(110, effectivePaceMbps * 2, keyDrainMbps))
+            }
         }
         let rateBps = effectivePaceMbps * 1_000_000.0 / 8.0
         let maxBurst = cleanBurst
@@ -2371,6 +2448,8 @@ final class TailLinkEngine: @unchecked Sendable {
         let owdCheck = toggles.owdBwe ? owdTrendMs : 0.0
         for (frameData, ptsUs, isKF, isDroppable, ltrToken, rawTiming) in frames {
             if isKF {
+                keyBurst = nil
+                keyProbe = nil
                 txNeedsIDR = false
                 clearStaleNonKeyframePacedItems()
             } else if txNeedsIDR {
@@ -2620,10 +2699,22 @@ final class TailLinkEngine: @unchecked Sendable {
             return false
         case .pong:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
+            let pongNow = tlNowNs()
+            if keyBurst?.accept(id: id, now: pongNow, sentBytes: txTotalBytesSession) == true {
+                if keyBurst?.queueGrew == true {
+                    // A short base RTT does not imply spare bandwidth. Let the
+                    // normal pacer drain this IDR and the following delta frames.
+                    keyBackoffUntilNs = pongNow + 80_000_000
+                }
+                return false
+            }
             if let sentNs = pendingPings.removeValue(forKey: id) {
-                // Fresh timestamp for microsecond-accurate RTT even inside batched recv loop.
-                if let probe = keyProbe, sentNs >= probe.startNs { keyProbe = nil }
-                let pongNow = tlNowNs()
+                if let probe = keyProbe, sentNs >= probe.startNs {
+                    keyProbe = nil
+                    if sentNs == probe.startNs && queuedKeyBytes >= 64 * 1024 && toggles.frameBurstPacing {
+                        keyBurst = TLKeyBurst(rttNs: pongNow - sentNs, now: pongNow, sentBytes: txTotalBytesSession)
+                    }
+                }
                 let rtt = Double(pongNow &- sentNs) / 1_000_000.0
                 if rtt >= 0 && rtt < 5000 {
                     lastRttMs = rtt

@@ -59,7 +59,7 @@ struct SessionStats: Sendable {
     var inputOpen: Bool
     var filesOpen: Bool
 }
-enum TailDeskBridge {
+enum HostEnvironment {
     static func localInfo() -> (hostname: String, arch: String) { ("bench-v2-host", "arm64") }
 }
 
@@ -86,7 +86,7 @@ struct TLFeatureToggles: Sendable {
     var kqueuePacing: Bool = true
     var svcZeroNack: Bool = true
     var owdBwe: Bool = true
-    var frameBurstPacing: Bool = false
+    var frameBurstPacing: Bool = true
     var stageTiming: Bool = false
 
     static func load() -> TLFeatureToggles {
@@ -101,7 +101,7 @@ struct TLFeatureToggles: Sendable {
             kqueuePacing: flag("TAILDESK_KQUEUE_PACING", true),
             svcZeroNack: flag("TAILDESK_SVC_ZERO_NACK", true),
             owdBwe: flag("TAILDESK_OWD_BWE", true),
-            frameBurstPacing: flag("TAILDESK_FRAME_BURST", false),
+            frameBurstPacing: flag("TAILDESK_FRAME_BURST", true),
             stageTiming: flag("TAILDESK_STAGE_TIMING", false)
         )
     }
@@ -343,6 +343,8 @@ final class LinkEmulatorV2: @unchecked Sendable {
         }
         var pktIdx: UInt64 = 0
         var burstRem: UInt64 = 0
+        var reverseLargePackets = 0
+        let stressClipboard = ProcessInfo.processInfo.environment["TL_CLIP_STRESS"] == "1"
         var nextTxNs = nowNs()
         var gateStartNs: UInt64 = 0
         var lastTickNs = nowNs()
@@ -390,6 +392,10 @@ final class LinkEmulatorV2: @unchecked Sendable {
             while true {
                 let n = Darwin.recv(relayClientFD, &rxBuf, 2048, 0)
                 if n <= 0 { break }
+                if active && stressClipboard && n > 900 {
+                    reverseLargePackets += 1
+                    if reverseLargePackets.isMultiple(of: 47) { continue }
+                }
                 c2hQ.append(QP(bytes: Array(rxBuf[0..<n]), readyNs: now &+ delayNs, len: n, competing: false))
             }
             while c2hHead < c2hQ.count && c2hQ[c2hHead].readyNs <= now {
@@ -469,10 +475,25 @@ func runSingle(
     var rxBytes: UInt64 = 0
     var rxFrames: UInt64 = 0
     var lastRxNs: UInt64 = 0
+    var activeStartNs: UInt64 = 0
+    var firstKeyMs: Double?
+    var warmP99: [Double] = []
     var freezes: Int = 0
     var curTargetMbps: Double = 24.0
     var forceNextIDR = false
     var recoveryIDRs = 0
+    let stressClipboard = ProcessInfo.processInfo.environment["TL_CLIP_STRESS"] == "1"
+    let chunk = String(repeating: "A", count: 32 * 1024)
+    var receivedChunks = 0
+    if stressClipboard {
+        host.onControlJSON = { json in
+            guard let msg = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+                  msg["type"] as? String == "clipboard_chunk" else { return }
+            lock.lock(); defer { lock.unlock() }
+            precondition(msg["index"] as? Int == receivedChunks && msg["data"] as? String == chunk)
+            receivedChunks += 1
+        }
+    }
 
     // REAL recovery cost modeling: respond to `onKeyframeReq` by emitting an actual IDR next frame!
     host.onKeyframeReq = {
@@ -492,9 +513,17 @@ func runSingle(
             }
         }
     }
-    client.onVideoFrame = { data, _, pts in
+    client.onVideoFrame = { data, isKey, pts in
         let t = nowNs()
         lock.lock()
+        if activeStartNs > 0 && pts >= activeStartNs {
+            if isKey && firstKeyMs == nil {
+                firstKeyMs = Double(t - activeStartNs) / 1e6
+            }
+            if pts - activeStartNs >= 1_000_000_000 {
+                warmP99.append(Double(t &- pts) / 1e6)
+            }
+        }
         vLats.append(Double(t &- pts) / 1_000_000.0)
         if lastRxNs > 0 {
             let gapMs = Double(t &- lastRxNs) / 1_000_000.0
@@ -524,7 +553,18 @@ func runSingle(
     rxBytes = 0; rxFrames = 0; lastRxNs = 0; freezes = 0; forceNextIDR = false; recoveryIDRs = 0
     lock.unlock()
 
+    lock.lock(); activeStartNs = nowNs(); lock.unlock()
     emu.activate()
+    if stressClipboard {
+        Thread {
+            client.sendControlJSON(#"{"type":"clipboard_begin","id":"stress"}"#)
+            for i in 0..<40 {
+                client.sendControlJSON(#"{"type":"clipboard_chunk","index":\#(i),"data":"\#(chunk)"}"#)
+                usleep(2_000)
+            }
+            client.sendControlJSON(#"{"type":"clipboard_end","id":"stress"}"#)
+        }.start()
+    }
     var stopGen = false
     let stopLock = NSLock()
     func isStopped() -> Bool { stopLock.lock(); defer { stopLock.unlock() }; return stopGen }
@@ -587,6 +627,12 @@ func runSingle(
     let rf = rxFrames
     let frz = freezes
     let idrs = recoveryIDRs
+    if stressClipboard {
+        let key = firstKeyMs.map { String(format: "%.1f", $0) } ?? "missing"
+        let postStartup = percentile(warmP99.sorted(), 0.99)
+        print("first complete IDR=\(key) ms; video p99 after first second=\(postStartup) ms")
+        print("clipboard \(receivedChunks)/40, input n=\(il.count), p99=\(percentile(il, 0.99)) ms, max=\(il.last ?? 0) ms")
+    }
     lock.unlock()
 
     let qd = emu.dropQPkts
@@ -660,6 +706,11 @@ struct BenchV2Main {
                 rateSchedule: [(0, 32.0), (2500, 16.0), (5000, 30.0)],
                 oneWayMs: 2, queueBytes: 220 * 1024, lossPct: 0.8, burstEveryPkts: 250, burstLen: 3,
                 stall: (periodMs: 100, durMs: 28), competingFlow: nil
+            )),
+            ("7_pause", 5000, 0, LinkProfile(
+                rateSchedule: [(0, 35.0)], oneWayMs: 3, queueBytes: 256 * 1024,
+                lossPct: 0.3, burstEveryPkts: 0, burstLen: 0,
+                stall: (periodMs: 1500, durMs: 100), competingFlow: nil
             )),
         ]
 

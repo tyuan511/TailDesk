@@ -108,24 +108,6 @@ struct SettingsView: View {
                         }
                     )
                 )
-
-                SettingsDivider()
-
-                SettingsRow(
-                    title: L10n.t("Transport Engine", "传输引擎"),
-                    subtitle: state.transportMode == .tailLink
-                        ? L10n.t("Zero-copy Swift UDP with FEC, NACK & ABR (auto-falls back to WebRTC)", "纯 Swift 零拷贝 UDP + FEC / NACK / ABR（兼容回退 WebRTC）")
-                        : L10n.t("Legacy Rust str0m WebRTC (DTLS-SRTP + ICE + SCTP)", "经典 Rust str0m WebRTC（DTLS-SRTP + ICE + SCTP）")
-                ) {
-                    Picker(L10n.t("Transport Engine", "传输引擎"), selection: $state.transportMode) {
-                        ForEach(TransportMode.allCases) { m in
-                            Text(m.displayName).tag(m)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 176, alignment: .trailing)
-                }
             }
 
             // 2. Interaction & Audio

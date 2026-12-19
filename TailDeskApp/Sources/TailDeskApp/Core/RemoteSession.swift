@@ -3,8 +3,8 @@ import CoreVideo
 import Foundation
 import Observation
 
-/// Represents one independent remote desktop client connection with its own WebRTC
-/// engine (`TailDeskBridge`), hardware HEVC decoder, Metal frame relay, audio player,
+/// Represents one independent remote desktop client connection with its own TailLink
+/// engine (`TailDeskTransport` / TailLink), hardware HEVC decoder, Metal frame relay, audio player,
 /// auto-reconnect state, and per-window display/quality controls.
 @Observable
 @MainActor
@@ -70,9 +70,7 @@ final class RemoteSession: Identifiable {
         initialQuality: QualityConfig,
         localCursorEnabled: Bool,
         clipboardSyncEnabled: Bool,
-        audioEnabled: Bool,
-        transportMode: TransportMode = .tailLink,
-        tailLinkEncrypt: Bool = true
+        audioEnabled: Bool
     ) {
         self.id = id
         self.machine = machine
@@ -85,8 +83,6 @@ final class RemoteSession: Identifiable {
 
         clipboardSync.enabled = clipboardSyncEnabled
         audioPlayer.setMuted(!audioEnabled)
-        bridge.setPreferredMode(transportMode)
-        bridge.setEncryptionEnabled(tailLinkEncrypt)
         bridge.setDeviceID(deviceID)
         bridge.setDownloadDir(path: downloadDir)
         bridge.setQuality(initialQuality)
@@ -145,15 +141,15 @@ final class RemoteSession: Identifiable {
         }
         bridge.onVideoFrameWithMeta = { [weak self] data, isKF, ptsUs, ltrToken, timing in
             if isKF { self?.benchMetrics.recordRecoveryIDR() }
-            if ltrToken != 0 { self?.bridge.sendLTRAck(token: ltrToken) }
             self?.decoder.decode(annexB: data, ptsUs: ptsUs, isKeyframe: isKF, ltrToken: ltrToken, timing: timing)
         }
         bridge.onFrameLost = { [weak self] in
             self?.decoder.enterRecoveryWait()
         }
+        decoder.onReferenceDecoded = { [weak self] token in self?.bridge.sendLTRAck(token: token) }
         decoder.onDecodeError = { [weak self] in
             self?.decoder.enterRecoveryWait()
-            self?.bridge.requestRefresh()
+            self?.bridge.requestKeyframe()
         }
         frameRelay.onFramePresented = { [weak self] st in
             self?.benchMetrics.recordPresented(st)
@@ -236,7 +232,7 @@ final class RemoteSession: Identifiable {
         switch res {
         case .success:
             bridge.setQuality(qualityConfig)
-            onLog?(isReconnect ? L10n.t("Reconnecting WebRTC session to \(machine.name)…", "正在重建与 \(machine.name) 的 WebRTC 会话…") : L10n.t("Starting WebRTC session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 WebRTC 会话"))
+            onLog?(isReconnect ? L10n.t("Reconnecting TailLink session to \(machine.name)…", "正在重建与 \(machine.name) 的 TailLink 会话…") : L10n.t("Starting TailLink session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 TailLink 会话"))
             return .success(())
         case .failure(let err):
             if isReconnect && !userInitiatedDisconnect {
@@ -531,7 +527,7 @@ final class RemoteSession: Identifiable {
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.prompt = L10n.t("Send via WebRTC", "通过 WebRTC 发送")
+        panel.prompt = L10n.t("Send via TailLink", "通过 TailLink 发送")
         if panel.runModal() == .OK {
             sendFiles(panel.urls)
         }

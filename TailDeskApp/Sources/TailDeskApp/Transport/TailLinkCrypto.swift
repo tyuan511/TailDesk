@@ -33,7 +33,7 @@ struct TailLinkSessionCipher: @unchecked Sendable {
               let shared = try? localPrivateKey.sharedSecretFromKeyAgreement(with: peerPub) else {
             return nil
         }
-        let salt = transcriptHash ?? Data("TailLink-v5:\(sessionID)".utf8)
+        let salt = transcriptHash ?? Data("TailLink:\(sessionID)".utf8)
         let hostToClient = shared.hkdfDerivedSymmetricKey(
             using: SHA256.self,
             salt: salt,

@@ -3,7 +3,7 @@ import CoreGraphics
 import Foundation
 import QuartzCore
 
-/// Runtime feature toggles (env `TAILDESK_FEAT_*` or UserDefaults) for bisecting individual TailLink v5 features.
+/// Runtime feature toggles (env `TAILDESK_FEAT_*` or UserDefaults) for bisecting individual TailLink features.
 struct TLFeatureToggles: Sendable {
     var rsFEC: Bool = true
     var inflightCap: Bool = true

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 struct TailLinkConnectRequest: Codable, Sendable {
-    var protoVersion: Int = 5
+    var protoVersion: Int = TailLinkSecurity.protocolVersion
     var clientID: String
     var clientName: String = ""
     var clientEdPub: String = ""
@@ -27,7 +27,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
     }
 
     init(
-        protoVersion: Int = 5,
+        protoVersion: Int = TailLinkSecurity.protocolVersion,
         clientID: String,
         clientName: String = "",
         clientEdPub: String = "",
@@ -67,7 +67,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
 
 struct TailLinkConnectResponse: Codable, Sendable {
     var ok: Bool
-    var protoVersion: Int = 5
+    var protoVersion: Int = TailLinkSecurity.protocolVersion
     var pairingRequired: Bool = false
     var sessionID: String
     var hostName: String = ""
@@ -103,7 +103,7 @@ struct TailLinkConnectResponse: Codable, Sendable {
 
     init(
         ok: Bool,
-        protoVersion: Int = 5,
+        protoVersion: Int = TailLinkSecurity.protocolVersion,
         pairingRequired: Bool = false,
         sessionID: String,
         hostName: String = "",
@@ -159,7 +159,7 @@ struct TailLinkConnectResponse: Codable, Sendable {
 }
 
 struct TailLinkPairInitRequest: Codable, Sendable {
-    var protoVersion: Int = 5
+    var protoVersion: Int = TailLinkSecurity.protocolVersion
     var mode: String          // "sas" (in-person 6-digit) or "code" (remote 8-char one-time code)
     var clientName: String
     var clientEdPub: String
@@ -227,7 +227,7 @@ struct TailLinkPairCompleteResponse: Codable, Sendable {
     }
 }
 
-/// Lightweight POSIX TCP HTTP/1.1 signaling server for TailLink v5.
+/// Lightweight POSIX TCP HTTP/1.1 signaling server for TailLink.
 /// Passes BOTH `peerIP` and `localIP` (from `getpeername` / `getsockname`) to handlers.
 final class TailLinkSignalingServer: @unchecked Sendable {
     typealias ConnectHandler = (TailLinkConnectRequest, String, String) -> TailLinkConnectResponse

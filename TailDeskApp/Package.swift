@@ -10,21 +10,10 @@ let package = Package(
         .executable(name: "TailDesk", targets: ["TailDeskApp"])
     ],
     targets: [
-        .systemLibrary(
-            name: "CTailDeskCore",
-            path: "Sources/CTailDeskCore"
-        ),
         .executableTarget(
             name: "TailDeskApp",
-            dependencies: ["CTailDeskCore"],
             path: "Sources/TailDeskApp",
             linkerSettings: [
-                .unsafeFlags([
-                    "-L", "../taildesk-core/target/release",
-                    "-L", "../taildesk-core/target/debug",
-                ]),
-                .linkedLibrary("taildesk_core"),
-                .linkedLibrary("iconv"),
                 .linkedFramework("Security"),
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("ScreenCaptureKit"),

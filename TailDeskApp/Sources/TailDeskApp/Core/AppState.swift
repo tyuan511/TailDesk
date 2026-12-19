@@ -7,7 +7,7 @@ import Observation
 @MainActor
 final class AppState {
     var selectedSection: SidebarSection = .devices
-    var localInfo: LocalHostInfo = TailDeskBridge.localInfo()
+    var localInfo: LocalHostInfo = HostEnvironment.localInfo()
     var deviceID: String = ""
     var lanHosts: [LANDiscoveredHost] = []
     var discoveredDevices: [DiscoveredHostEntry] = []
@@ -30,21 +30,6 @@ final class AppState {
     var language: AppLanguage = .system {
         didSet {
             AppLanguageObserver.shared.apply(language)
-            savePreferences()
-        }
-    }
-    var transportMode: TransportMode = .tailLink {
-        didSet {
-            bridge.setPreferredMode(transportMode)
-            savePreferences()
-            if !isRestoringPreferences && isHosting {
-                startHosting()
-            }
-        }
-    }
-    var tailLinkEncrypt: Bool = true {
-        didSet {
-            bridge.setEncryptionEnabled(tailLinkEncrypt)
             savePreferences()
         }
     }
@@ -240,16 +225,12 @@ final class AppState {
         autoLockOnDisconnect = prefs.autoLockOnDisconnect
         language = prefs.language
         AppLanguageObserver.shared.apply(prefs.language)
-        transportMode = prefs.transportMode
-        tailLinkEncrypt = prefs.tailLinkEncrypt
-        bridge.setPreferredMode(transportMode)
-        bridge.setEncryptionEnabled(tailLinkEncrypt)
         qualityConfig = prefs.qualityConfig
         clipboardSync.enabled = clipboardSyncEnabled
         audioPlayer.setMuted(!audioEnabled)
         isRestoringPreferences = false
 
-        machines = TailDeskBridge.loadMachines()
+        machines = HostEnvironment.loadMachines()
         bridge.setDeviceID(deviceID)
         bridge.setDownloadDir(path: downloadDir)
         bridge.setQuality(qualityConfig)
@@ -299,8 +280,6 @@ final class AppState {
             muteHostSpeaker: muteHostSpeaker,
             autoLockOnDisconnect: autoLockOnDisconnect,
             language: language,
-            transportMode: transportMode,
-            tailLinkEncrypt: tailLinkEncrypt,
             qualityConfig: qualityConfig
         ))
     }
@@ -421,7 +400,7 @@ final class AppState {
         }
 
         bridge.onKeyframeReq = { [weak self] in
-            self?.encoder.requestLTRRefresh()
+            self?.encoder.requestKeyframe()
         }
 
         bridge.onLTRAck = { [weak self] tok in
@@ -446,11 +425,15 @@ final class AppState {
             }
         }
 
-        bridge.onVideoFrame = { [weak self] data, _, ptsUs in
-            self?.decoder.decode(annexB: data, ptsUs: ptsUs)
+        decoder.onReferenceDecoded = { [weak self] token in self?.bridge.sendLTRAck(token: token) }
+        decoder.onDecodeError = { [weak self] in
+            self?.decoder.enterRecoveryWait()
+            self?.bridge.requestKeyframe()
+        }
+        bridge.onVideoFrame = { [weak self] data, isKF, ptsUs in
+            self?.decoder.decode(annexB: data, ptsUs: ptsUs, isKeyframe: isKF)
         }
         bridge.onVideoFrameWithMeta = { [weak self] data, isKF, ptsUs, ltrToken, timing in
-            if ltrToken != 0 { self?.bridge.sendLTRAck(token: ltrToken) }
             self?.decoder.decode(annexB: data, ptsUs: ptsUs, isKeyframe: isKF, ltrToken: ltrToken, timing: timing)
         }
 
@@ -608,10 +591,10 @@ final class AppState {
     }
 
     func refreshTailscaleAndProbes() async {
-        let peers = await Task.detached { TailDeskBridge.listTailscalePeers() }.value
+        let peers = await Task.detached { HostEnvironment.listTailscalePeers() }.value
         // Only keep online macOS peers — never clutter with Linux/Android/Windows/offline nodes.
         tailscalePeers = peers.filter { !$0.isSelf && $0.online && Self.isMacOSPeer($0) }
-        localInfo = TailDeskBridge.localInfo()
+        localInfo = HostEnvironment.localInfo()
         await probeAllMachines()
     }
 
@@ -640,7 +623,7 @@ final class AppState {
         await withTaskGroup(of: (String, String, ProbeResult).self) { group in
             for t in targets {
                 group.addTask {
-                    let res = TailDeskBridge.probeHost(host: t.host, port: t.port, clientID: myID)
+                    let res = HostEnvironment.probeHost(host: t.host, port: t.port, clientID: myID)
                     return (t.key, "\(t.host):\(t.port)", res)
                 }
             }
@@ -803,7 +786,7 @@ final class AppState {
             lastConnectedAt: nil
         )
         machines.append(rec)
-        TailDeskBridge.saveMachines(machines)
+        HostEnvironment.saveMachines(machines)
         Task { await probeAllMachines() }
     }
 
@@ -822,7 +805,7 @@ final class AppState {
             }
             machines.append(copy)
         }
-        TailDeskBridge.saveMachines(machines)
+        HostEnvironment.saveMachines(machines)
         rebuildDiscoveredList()
         Task { await probeAllMachines() }
     }
@@ -830,7 +813,7 @@ final class AppState {
     func removeMachine(_ rec: MachineRecord) {
         machines.removeAll { $0.id == rec.id }
         probeResults.removeValue(forKey: rec.id)
-        TailDeskBridge.saveMachines(machines)
+        HostEnvironment.saveMachines(machines)
     }
 
     // MARK: - Host Mode
@@ -847,7 +830,7 @@ final class AppState {
         refreshPermissions()
         isHostRoleActive = true
         bridge.setDisplays(hostDisplays)
-        switch bridge.startHost(bindAddr: "0.0.0.0", port: hostPort, pin: hostPin) {
+        switch bridge.startHost(port: hostPort, pin: hostPin) {
         case .success(let actualPort):
             hostPort = actualPort
             isHosting = true
@@ -1152,7 +1135,7 @@ final class AppState {
         errorBanner = nil
         if let idx = machines.firstIndex(where: { $0.id == machine.id }) {
             machines[idx].lastConnectedAt = UInt64(Date().timeIntervalSince1970)
-            TailDeskBridge.saveMachines(machines)
+            HostEnvironment.saveMachines(machines)
         }
 
         let session = RemoteSession(
@@ -1163,9 +1146,7 @@ final class AppState {
             initialQuality: qualityConfig,
             localCursorEnabled: localCursorEnabled,
             clipboardSyncEnabled: clipboardSyncEnabled,
-            audioEnabled: audioEnabled,
-            transportMode: transportMode,
-            tailLinkEncrypt: tailLinkEncrypt
+            audioEnabled: audioEnabled
         )
         session.onLog = { [weak self] line in
             self?.appendLog(line)
@@ -1236,7 +1217,7 @@ final class AppState {
 
         if !isReconnect, let idx = machines.firstIndex(where: { $0.id == machine.id }) {
             machines[idx].lastConnectedAt = UInt64(Date().timeIntervalSince1970)
-            TailDeskBridge.saveMachines(machines)
+            HostEnvironment.saveMachines(machines)
         }
 
         let host = machine.host
@@ -1252,7 +1233,7 @@ final class AppState {
                 connectingHostKey = nil
                 isViewingRemote = true
                 bridge.setQuality(qualityConfig)
-                appendLog(isReconnect ? L10n.t("Reconnecting WebRTC session to \(machine.name)…", "正在重建与 \(machine.name) 的 WebRTC 会话…") : L10n.t("Starting WebRTC session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 WebRTC 会话"))
+                appendLog(isReconnect ? L10n.t("Reconnecting TailLink session to \(machine.name)…", "正在重建与 \(machine.name) 的 TailLink 会话…") : L10n.t("Starting TailLink session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 TailLink 会话"))
             case .failure(let err):
                 connectingHostKey = nil
                 if err.message == "PAIRING_REQUIRED" && !isReconnect {
@@ -1627,7 +1608,7 @@ final class AppState {
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.prompt = L10n.t("Send via WebRTC", "通过 WebRTC 发送")
+        panel.prompt = L10n.t("Send via TailLink", "通过 TailLink 发送")
         if panel.runModal() == .OK {
             sendFiles(panel.urls)
         }

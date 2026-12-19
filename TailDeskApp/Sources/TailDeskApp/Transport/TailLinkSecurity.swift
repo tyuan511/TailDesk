@@ -34,8 +34,8 @@ struct ActivePairingCode: Sendable {
 }
 
 enum TailLinkSecurity {
-    static let protocolVersion: Int = 5
-    static let protocolName: String = "taillink-v5"
+    static let protocolVersion: Int = 1
+    static let protocolName: String = "taillink"
 
     /// Canonical device ID derived strictly from the Ed25519 public key (64-bit hex fingerprint).
     static func fingerprint(pubKeyRaw: Data) -> String {
@@ -64,7 +64,7 @@ enum TailLinkSecurity {
     ) -> Data {
         var h = SHA256()
         for part in [
-            "TailLink-v5-transcript",
+            "TailLink-transcript",
             clientEdPubB64,
             hostEdPubB64,
             clientX25519B64,
@@ -83,7 +83,7 @@ enum TailLinkSecurity {
     /// Any MITM key substitution produces a completely different 6-digit code on the two screens.
     static func sasCode6(transcript: Data) -> String {
         var h = SHA256()
-        h.update(data: Data("TailDesk-SAS-v5:".utf8))
+        h.update(data: Data("TailDesk-SAS:".utf8))
         h.update(data: transcript)
         let d = Data(h.finalize())
         let v = d.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) } % 1_000_000
@@ -111,7 +111,7 @@ enum TailLinkSecurity {
     static func pairingProof(code: String, salt: Data, label: String, transcript: Data, rounds: UInt32 = 250_000) -> String {
         let norm = normalizePairingCode(code)
         let passBytes = Array(norm.utf8)
-        let saltBytes = Array(Data("TailDesk-Pair-v5:".utf8) + salt)
+        let saltBytes = Array(Data("TailDesk-Pair:".utf8) + salt)
         var derived = [UInt8](repeating: 0, count: 32)
         _ = passBytes.withUnsafeBytes { pRaw in
             saltBytes.withUnsafeBytes { sRaw in

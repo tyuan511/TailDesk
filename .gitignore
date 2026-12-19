@@ -1,6 +1,3 @@
-# Rust build outputs
-taildesk-core/target/
-
 # SwiftPM / Xcode build outputs
 TailDeskApp/.build/
 TailDeskApp/.swiftpm/

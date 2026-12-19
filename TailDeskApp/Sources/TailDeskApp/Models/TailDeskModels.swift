@@ -72,7 +72,7 @@ enum QualityPreset: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var subtitle: String {
         switch self {
-        case .auto: L10n.t("Real-time TWCC bitrate and scaling", "WebRTC TWCC 实时调码率与分辨率")
+        case .auto: L10n.t("TailLink real-time bitrate & scaling", "TailLink 实时自适应码率与分辨率")
         case .sharp: L10n.t("High bitrate priority with 10-bit HEVC", "高码率优先，启用 10-bit HEVC")
         case .balanced: L10n.t("Balanced quality and latency for daily work", "画质与延迟均衡，适合日常办公")
         case .lowLatency: L10n.t("Minimal queue depth for instant response", "极限压低队列与延迟，优先跟手")

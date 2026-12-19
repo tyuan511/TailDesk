@@ -5,10 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK="${SDKROOT:-/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk}"
 export SDKROOT="$SDK"
 
-echo "==> [1/3] Building Rust core (taildesk-core release)..."
-(cd "$ROOT/taildesk-core" && cargo build --release)
-
-echo "==> [2/3] Building SwiftUI Liquid Glass app (TailDeskApp release)..."
+echo "==> [1/2] Building SwiftUI Liquid Glass app (TailDeskApp release)..."
 (cd "$ROOT/TailDeskApp" && swift build -c release --sdk "$SDK")
 
 BIN="$ROOT/TailDeskApp/.build/release/TailDesk"
@@ -17,10 +14,13 @@ CONTENTS="$APP/Contents"
 MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
 
-echo "==> [3/3] Packaging $APP..."
+echo "==> [2/2] Packaging $APP..."
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RESOURCES"
 cp "$BIN" "$MACOS/TailDesk"
+if [[ -f "$ROOT/assets/AppIcon.icns" ]]; then
+    cp "$ROOT/assets/AppIcon.icns" "$RESOURCES/AppIcon.icns"
+fi
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -38,6 +38,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>TailDesk</string>
     <key>CFBundleIdentifier</key>
     <string>com.taildesk.mac</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -55,7 +57,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>TailDesk 需要访问局域网或 Tailscale 网络以建立 WebRTC 远程桌面连接。</string>
+    <string>TailDesk 需要访问局域网或 Tailscale 网络以建立 TailLink 远程桌面连接。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_taildesk._tcp</string>

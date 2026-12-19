@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-// MARK: - TailLink-v2 Wire Format (16-byte compact header, authenticated via GCM AAD or sessionTag)
+// MARK: - TailLink Wire Format (16-byte compact header)
 //   [0]      magic = 0xD5
 //   [1]      msgType (video/videoFEC/nack/control/input/audio/file*/ack/ping/pong/feedback/bye)
 //   [2]      flags (bit0=keyframe, bit1=encrypted, bit2=retransmit, bit3=lane1)
@@ -31,6 +31,8 @@ private enum TLMType: UInt8 {
     case feedback = 15
     case ltrAck = 16
     case refreshReq = 17
+    case clipboard = 18 // negotiated; ordered fragments on the paced bulk lane
+    case motion = 19    // absolute mouse position; never retried
 }
 
 private let kTLMagic: UInt8 = 0xD5
@@ -342,7 +344,7 @@ private enum PacedItem {
     }
 }
 
-/// Pure-Swift TailLink-v3 transport engine:
+/// Pure-Swift TailLink transport engine:
 /// - L1 single-buffer connected Darwin UDP (zero per-packet locks, pre-allocated 6-slot RX slab pool, batched clocks)
 /// - Non-blocking zero-copy token-bucket pacer (`txPacer`) with strict priority: Lane0/Audio -> Video/NACK -> FEC -> Lane1 scavenger
 /// - Frame-Level hardware AES-256-GCM for video (1 seal/open per frame, 0 re-encrypt on NACK, linear with XOR FEC!)
@@ -423,6 +425,16 @@ final class TailLinkEngine: @unchecked Sendable {
     private var txAudioQueue: [Data] = []
     private var txLane0Queue: [(TLMType, Data)] = []
     private var txLane1Queue: [(TLMType, Data)] = []
+    // Both capabilities travel inside the existing reliable control channel.
+    // Peers without this feature announcement keep using lane 0 for both.
+    private var peerSupportsBulkClipboard = false
+    private var sendingBulkClipboard = false
+    private var clipboardMessage = Data()
+    private var pendingMotion: Data?
+    private var motionTx: UInt32 = 0
+    private var motionRx: UInt32 = 0
+    private var deferredMotion: (fence: UInt32, data: Data)?
+    private var bulkHead = 0
     private var txLTRAcks: [UInt32] = []
     private var txRefreshReqPending: Bool = false
     private var txCancelledFiles: Set<UInt64> = []
@@ -481,6 +493,33 @@ final class TailLinkEngine: @unchecked Sendable {
     private let framePool: [TLFrameBuffer] = (0..<12).map { _ in TLFrameBuffer() }
     private var highestCompletedFrameID: UInt32 = 0
     private var completedFrameMask: UInt32 = 0
+    // Frame prefix bits 1...7 carry distance to the previous reference.
+    // Zero means independent or legacy. Only buffer frames with a real gap.
+    private struct ReadyFrame {
+        let id: UInt32
+        let reference: UInt32
+        let key: Bool
+        let disposable: Bool
+        let bytes: Data
+        let pts: UInt64
+        let token: UInt32
+        let timing: FrameStageTimestamps?
+        let readyNs: UInt64
+    }
+    private var readyFrames: [ReadyFrame] = []
+    private var txReference: UInt32 = 0
+    private var rxReference: UInt32 = 0
+    private var lastVideoPacketNs: UInt64 = 0
+    private var lastProbedReference: UInt32 = 0
+    private var lastDelivered: UInt32 = 0
+    private var waitingForIDR = false
+    private var lastIDRRequestNs: UInt64 = 0
+    private var txNeedsIDR = false
+    private var encoderNeedsIDR = false
+    private var queuedKeyBytes = 0
+    // One extra RTT sample for a large keyframe. Keep enough credit for a
+    // normal bandwidth-delay product but don't fill a sleeping Wi-Fi AP.
+    private var keyProbe: (startNs: UInt64, byteLimit: UInt64)?
 
     // Lock-free telemetry / ABR state (ioThread only, synced periodically)
     private var targetBitrateMbps: Double = 24.0
@@ -508,6 +547,7 @@ final class TailLinkEngine: @unchecked Sendable {
     private var rxFeedbackBytes: UInt64 = 0
     private var txTotalBytesSession: UInt64 = 0
     private var txAckedBytesSession: UInt64 = 0
+    private var confirmedBytes: UInt64 = 0
     private var rxTotalBytesSession: UInt64 = 0
     private var lastRxTotalKB16: UInt16 = 0
     private var hasRxTotalKB16: Bool = false
@@ -538,7 +578,7 @@ final class TailLinkEngine: @unchecked Sendable {
     func setDeviceID(_ id: String) { lock.lock(); deviceID = id.isEmpty ? identity.deviceID : id; lock.unlock() }
     func setDownloadDir(path: String) { lock.lock(); downloadDir = path; lock.unlock() }
     func setDisplays(_ list: [DisplayInfo]) { lock.lock(); displays = list; lock.unlock() }
-    func setEncryptionEnabled(_ enabled: Bool) { /* TailLink v5 always encrypts */ }
+    func setEncryptionEnabled(_ enabled: Bool) { /* TailLink always encrypts */ }
     func setFeatureToggles(_ t: TLFeatureToggles) { lock.lock(); toggles = t; lock.unlock(); wakePipe.wake() }
     func setAllowLoopbackAutoPair(_ allow: Bool) { lock.lock(); allowLoopbackAutoPair = allow; lock.unlock() }
 
@@ -623,7 +663,7 @@ final class TailLinkEngine: @unchecked Sendable {
                 }
             )
             lock.lock(); signalingServer = srv; lock.unlock()
-            onState?("listening", L10n.t("Listening on port \(srv.port) (TailLink v5)", "等待连接 (端口 \(srv.port) · TailLink v5)"))
+            onState?("listening", L10n.t("Listening on port \(srv.port) (TailLink)", "等待连接 (端口 \(srv.port) · TailLink)"))
             return .success(srv.port)
         } catch let e as TailDeskError {
             return .failure(e)
@@ -651,7 +691,7 @@ final class TailLinkEngine: @unchecked Sendable {
         let dList = displays
         lock.unlock()
         let encDisplays = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(dList))) ?? []
-        let info = TailDeskBridge.localInfo()
+        let info = HostEnvironment.localInfo()
         return [
             "ok": true,
             "name": info.hostname,
@@ -678,7 +718,7 @@ final class TailLinkEngine: @unchecked Sendable {
               !req.clientNonce.isEmpty else {
             return TailLinkPairInitResponse(ok: false, requestID: "", hostName: "", hostEdPub: "", hostNonce: "", hostSig: "", sasCode: "", error: "Invalid client identity")
         }
-        let initDigest = Data(SHA256.hash(data: Data("TailLink-v5-pair-init:\(req.clientEdPub):\(req.clientNonce)".utf8)))
+        let initDigest = Data(SHA256.hash(data: Data("TailLink-pair-init:\(req.clientEdPub):\(req.clientNonce)".utf8)))
         guard TailLinkSecurity.verify(pubKeyB64: req.clientEdPub, signatureB64: req.clientSig, label: "client-pair-init", transcript: initDigest) else {
             return TailLinkPairInitResponse(ok: false, requestID: "", hostName: "", hostEdPub: "", hostNonce: "", hostSig: "", sasCode: "", error: "Invalid client signature")
         }
@@ -686,7 +726,7 @@ final class TailLinkEngine: @unchecked Sendable {
         let requestID = UUID().uuidString
         let hostNonce = TailLinkSecurity.randomNonceBase64()
         let hostEdPub = identity.publicKeyBase64
-        let hostName = TailDeskBridge.localInfo().hostname
+        let hostName = HostEnvironment.localInfo().hostname
         let transcript = TailLinkSecurity.transcriptHash(
             clientEdPubB64: req.clientEdPub,
             hostEdPubB64: hostEdPub,
@@ -754,7 +794,7 @@ final class TailLinkEngine: @unchecked Sendable {
             return TailLinkPairCompleteResponse(ok: false, status: "expired", hostProof: nil, hostName: nil, hostEdPub: nil, error: L10n.t("Pairing request expired", "配对请求已过期"))
         }
 
-        let hostName = TailDeskBridge.localInfo().hostname
+        let hostName = HostEnvironment.localInfo().hostname
         let hostEdPub = identity.publicKeyBase64
 
         if sess.mode == "sas" {
@@ -844,7 +884,7 @@ final class TailLinkEngine: @unchecked Sendable {
         }
 
         // Verify caller actually owns `clientEdPub`
-        let initDigest = Data(SHA256.hash(data: Data("TailLink-v5-connect:\(req.clientEdPub):\(req.clientPubKey):\(req.clientNonce)".utf8)))
+        let initDigest = Data(SHA256.hash(data: Data("TailLink-connect:\(req.clientEdPub):\(req.clientPubKey):\(req.clientNonce)".utf8)))
         guard TailLinkSecurity.verify(pubKeyB64: req.clientEdPub, signatureB64: req.clientSig, label: "client-connect", transcript: initDigest) else {
             return TailLinkConnectResponse(
                 ok: false, sessionID: "", hostPubKey: "", hostUDPPort: 0, maxPayload: 1172,
@@ -882,7 +922,7 @@ final class TailLinkEngine: @unchecked Sendable {
                     protoVersion: TailLinkSecurity.protocolVersion,
                     pairingRequired: true,
                     sessionID: "",
-                    hostName: TailDeskBridge.localInfo().hostname,
+                    hostName: HostEnvironment.localInfo().hostname,
                     hostEdPub: identity.publicKeyBase64,
                     hostPubKey: "",
                     hostUDPPort: 0,
@@ -942,7 +982,7 @@ final class TailLinkEngine: @unchecked Sendable {
             protoVersion: TailLinkSecurity.protocolVersion,
             pairingRequired: false,
             sessionID: sessionID,
-            hostName: TailDeskBridge.localInfo().hostname,
+            hostName: HostEnvironment.localInfo().hostname,
             hostEdPub: hostEdPub,
             hostPubKey: pubB64,
             hostNonce: hostNonce,
@@ -964,7 +1004,7 @@ final class TailLinkEngine: @unchecked Sendable {
         role = "client"
         state = "connecting"
         lock.unlock()
-        onState?("connecting", L10n.t("Connecting to \(host):\(port) (TailLink v5)…", "正在连接 \(host):\(port) (TailLink v5)…"))
+        onState?("connecting", L10n.t("Connecting to \(host):\(port) (TailLink)…", "正在连接 \(host):\(port) (TailLink)…"))
 
         guard let (fd, localUDPPort) = Self.openUDPSocket(connectHost: nil, connectPort: 0) else {
             return .failure(TailDeskError(message: L10n.t("Failed to create UDP socket", "无法创建 UDP Socket")))
@@ -973,12 +1013,12 @@ final class TailLinkEngine: @unchecked Sendable {
         let (priv, pubB64) = TailLinkSessionCipher.generateKeyPair()
         let clientEdPub = identity.publicKeyBase64
         let clientNonce = TailLinkSecurity.randomNonceBase64()
-        let initDigest = Data(SHA256.hash(data: Data("TailLink-v5-connect:\(clientEdPub):\(pubB64):\(clientNonce)".utf8)))
+        let initDigest = Data(SHA256.hash(data: Data("TailLink-connect:\(clientEdPub):\(pubB64):\(clientNonce)".utf8)))
         let clientSig = TailLinkSecurity.sign(privateKey: identity.privateKey, label: "client-connect", transcript: initDigest)
         let req = TailLinkConnectRequest(
             protoVersion: TailLinkSecurity.protocolVersion,
             clientID: identity.deviceID,
-            clientName: TailDeskBridge.localInfo().hostname,
+            clientName: HostEnvironment.localInfo().hostname,
             clientEdPub: clientEdPub,
             clientPubKey: pubB64,
             clientNonce: clientNonce,
@@ -1041,12 +1081,12 @@ final class TailLinkEngine: @unchecked Sendable {
     func startPairing(host: String, port: UInt16, mode: String) -> Result<(requestID: String, sasCode: String, hostName: String, hostEdPub: String, clientNonce: String, hostNonce: String, transcript: Data), TailDeskError> {
         let clientEdPub = identity.publicKeyBase64
         let clientNonce = TailLinkSecurity.randomNonceBase64()
-        let initDigest = Data(SHA256.hash(data: Data("TailLink-v5-pair-init:\(clientEdPub):\(clientNonce)".utf8)))
+        let initDigest = Data(SHA256.hash(data: Data("TailLink-pair-init:\(clientEdPub):\(clientNonce)".utf8)))
         let sig = TailLinkSecurity.sign(privateKey: identity.privateKey, label: "client-pair-init", transcript: initDigest)
         let req = TailLinkPairInitRequest(
             protoVersion: TailLinkSecurity.protocolVersion,
             mode: mode,
-            clientName: TailDeskBridge.localInfo().hostname,
+            clientName: HostEnvironment.localInfo().hostname,
             clientEdPub: clientEdPub,
             clientNonce: clientNonce,
             clientSig: sig
@@ -1139,6 +1179,18 @@ final class TailLinkEngine: @unchecked Sendable {
         txAudioQueue.removeAll()
         txLane0Queue.removeAll()
         txLane1Queue.removeAll()
+        peerSupportsBulkClipboard = false
+        sendingBulkClipboard = false
+        pendingMotion = nil
+        motionTx = 0
+        motionRx = 0
+        deferredMotion = nil
+        bulkHead = 0
+        txLTRAcks.removeAll()
+        txRefreshReqPending = false
+        encoderNeedsIDR = false
+        clipboardMessage.removeAll()
+        txLane0Queue.append((.control, Data(#"{"type":"tl_bulk_clip_v1"}"#.utf8)))
         txCancelledFiles.removeAll()
         let q = quality
         lock.unlock()
@@ -1162,6 +1214,17 @@ final class TailLinkEngine: @unchecked Sendable {
         for slot in framePool { slot.inUse = false }
         highestCompletedFrameID = 0
         completedFrameMask = 0
+        readyFrames.removeAll()
+        txReference = 0
+        rxReference = 0
+        lastVideoPacketNs = 0
+        lastProbedReference = 0
+        lastDelivered = 0
+        waitingForIDR = false
+        lastIDRRequestNs = 0
+        txNeedsIDR = false
+        queuedKeyBytes = 0
+        keyProbe = nil
         targetBitrateMbps = max(q.minBitrateMbps, min(q.maxBitrateMbps, q.preset == .sharp ? 36.0 : (q.preset == .balanced ? 20.0 : 24.0)))
         lastEmittedBitrateMbps = targetBitrateMbps
         activeFecK = 0
@@ -1188,6 +1251,7 @@ final class TailLinkEngine: @unchecked Sendable {
         txTotalBytesSession = 0
         txAckedBytesSession = 0
         rxTotalBytesSession = 0
+        confirmedBytes = 0
         lastRxTotalKB16 = 0
         hasRxTotalKB16 = false
         lastFeedbackRxNs = 0
@@ -1236,7 +1300,7 @@ final class TailLinkEngine: @unchecked Sendable {
         t.start()
         lock.lock(); ioThread = t; lock.unlock()
 
-        onState?("connected", "TailLink v5 (AES-256-GCM · Ed25519) · \(peerLabel)")
+        onState?("connected", "TailLink (AES-256-GCM · Ed25519) · \(peerLabel)")
     }
 
     private func stopSession() {
@@ -1294,23 +1358,34 @@ final class TailLinkEngine: @unchecked Sendable {
         ltrToken: UInt32 = 0,
         timing: FrameStageTimestamps? = nil
     ) {
-        guard !data.isEmpty, data.count + 64 <= kTLMaxFrameBytes else { return }
+        guard !data.isEmpty else { return }
         var droppedBaseFrame = false
         lock.lock()
         guard sessionActive else { lock.unlock(); return }
-        if txVideoQueue.count >= 4 {
-            // SVC-lite: shed droppable enhancement frame first -> zero decoder corruption, no IDR needed!
-            if let dropIdx = txVideoQueue.firstIndex(where: { $0.3 }) {
-                txVideoQueue.remove(at: dropIdx)
-            } else if let nonKF = txVideoQueue.firstIndex(where: { !$0.2 }) {
-                txVideoQueue.remove(at: nonKF)
-                droppedBaseFrame = true
+        if data.count + 64 > kTLMaxFrameBytes {
+            if !isDroppable { encoderNeedsIDR = true }
+            lock.unlock()
+            if !isDroppable { onKeyframeReq?() }
+            return
+        }
+        if encoderNeedsIDR && !isKeyframe { lock.unlock(); return }
+        if isKeyframe {
+            encoderNeedsIDR = false
+            txVideoQueue.removeAll(keepingCapacity: true)
+        } else if txVideoQueue.count >= 4 {
+            if let index = txVideoQueue.firstIndex(where: { $0.3 }) {
+                txVideoQueue.remove(at: index)
+            } else if isDroppable {
+                lock.unlock()
+                return
             } else {
-                txVideoQueue.removeFirst()
+                encoderNeedsIDR = true
                 droppedBaseFrame = true
             }
         }
-        txVideoQueue.append((data, ptsUs, isKeyframe, isDroppable, ltrToken, timing))
+        if !droppedBaseFrame {
+            txVideoQueue.append((data, ptsUs, isKeyframe, isDroppable && !isKeyframe, ltrToken, timing))
+        }
         lock.unlock()
         wakePipe.wake()
         if droppedBaseFrame {
@@ -1319,11 +1394,54 @@ final class TailLinkEngine: @unchecked Sendable {
     }
 
     func sendControlJSON(_ json: String) {
-        enqueueLane0(type: .control, payload: Data(json.utf8))
+        let payload = Data(json.utf8)
+        if json.contains("clipboard_"),
+           let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+           let type = obj["type"] as? String, type.hasPrefix("clipboard_") {
+            lock.lock()
+            guard sessionActive else { lock.unlock(); return }
+            // Pin a whole transfer to one lane even if capabilities arrive mid-copy.
+            if type == "clipboard_begin" { sendingBulkClipboard = peerSupportsBulkClipboard }
+            // Keep single-datagram text ordered with the user's subsequent Cmd-V.
+            let useBulk = type == "clipboard_text" ? (peerSupportsBulkClipboard && payload.count > maxPayload - 32)
+                : sendingBulkClipboard
+            if type == "clipboard_end" { sendingBulkClipboard = false }
+            if useBulk {
+                let strideBytes = maxPayload - 32
+                for start in stride(from: 0, to: payload.count, by: strideBytes) {
+                    let end = min(payload.count, start + strideBytes)
+                    var chunk = Data([end == payload.count ? 1 : 0])
+                    chunk.append(payload[start..<end])
+                    txLane1Queue.append((.clipboard, chunk))
+                }
+            } else {
+                txLane0Queue.append((.control, payload))
+            }
+            lock.unlock()
+            wakePipe.wake()
+            return
+        }
+        enqueueLane0(type: .control, payload: payload)
     }
 
     func sendInputJSON(_ json: String) {
-        enqueueLane0(type: .input, payload: Data(json.utf8))
+        sendInputPayload(Data(json.utf8), motion: false)
+    }
+
+    func sendInputPayload(_ data: Data, motion: Bool) {
+        lock.lock()
+        guard sessionActive else { lock.unlock(); return }
+        if motion {
+            pendingMotion = data
+        } else {
+            if let last = pendingMotion {
+                txLane0Queue.append((.input, last))
+                pendingMotion = nil
+            }
+            txLane0Queue.append((.input, data))
+        }
+        lock.unlock()
+        wakePipe.wake()
     }
 
     func sendAudio(_ pcmData: Data) {
@@ -1377,7 +1495,7 @@ final class TailLinkEngine: @unchecked Sendable {
     private func fileTransferStatus(tid: UInt64) -> (cancelled: Bool, qDepth: Int) {
         lock.lock()
         defer { lock.unlock() }
-        return (txCancelledFiles.contains(tid), txLane1Queue.count)
+        return (txCancelledFiles.contains(tid), txLane1Queue.count - bulkHead)
     }
 
     func sendFile(path: String) {
@@ -1597,16 +1715,14 @@ final class TailLinkEngine: @unchecked Sendable {
 
             let now = tlNowNs()
 
-            // Drain any ready paced shards and staggered audio duplicates immediately after RX burst.
-            drainAudioDups(fd: fd, now: now)
-            if curQuality.wifiPacing {
-                drainPacer(fd: fd, cipher: ciph, mtu: mtu, aadHdr: aadHdr, txScratch: txScratch, now: now)
-            }
-
-            // 2. Drain urgent lanes in strict priority: LTR ctrl -> Lane0 (input/control) -> Audio -> Video -> Lane1 (files)
+            // Drain input before spending tokens on video and background traffic.
             flushLTRControl(fd: fd, ck0: ck0, ck1: ck1)
             flushLane0(fd: fd, cipher: ciph, mtu: mtu, aadHdr: aadHdr, txScratch: txScratch, now: now)
             flushAudioQueue(fd: fd, cipher: ciph, mtu: mtu, aadHdr: aadHdr, txScratch: txScratch, now: now)
+            drainAudioDups(fd: fd, now: now)
+            if hasPacedWork {
+                drainPacer(fd: fd, cipher: ciph, mtu: mtu, aadHdr: aadHdr, txScratch: txScratch, now: now)
+            }
             flushVideoQueue(
                 fd: fd, cipher: ciph, mtu: mtu, wifiPacing: curQuality.wifiPacing,
                 txScratch: txScratch, txFramePlainSlab: txFramePlainSlab, now: now
@@ -1625,13 +1741,13 @@ final class TailLinkEngine: @unchecked Sendable {
                 drainPacer(fd: fd, cipher: ciph, mtu: mtu, aadHdr: aadHdr, txScratch: txScratch, now: now)
             }
 
-            // 5. Receiver-side delivery-rate + pre-FEC loss + OWD + inflight feedback (replay-safe AES-256-GCM, 100ms window)
-            if now &- lastFeedbackNs >= 100_000_000 {
+            // 5. Receiver-side delivery-rate + pre-FEC loss + OWD + inflight feedback (replay-safe AES-256-GCM, 50ms window)
+            if now &- lastFeedbackNs >= 50_000_000 {
                 sendReceiverFeedback(fd: fd, cipher: ciph, aadHdr: aadHdr, txScratch: txScratch, now: now)
             }
 
             // 6. Fast multi-in-flight heartbeat ping (every 100ms, matched token, 160 B/s) & dead-peer detection (6s silence)
-            if now &- lastPingNs >= 100_000_000 {
+            if now &- lastPingNs >= 100_000_000 || keyProbe?.startNs == now {
                 lastPingNs = now
                 pingSeq &+= 1
                 pendingPings[pingSeq] = now
@@ -1897,25 +2013,25 @@ final class TailLinkEngine: @unchecked Sendable {
             : max(Double(4 * mtu), min(Double(10 * mtu), rateBps * 0.003))
         pacerTokensBytes = min(maxBurst, pacerTokensBytes + rateBps * dtS)
 
-        // BBRv2/v3-style inflight BDP closed-loop cap (never blocks Priority-0 NACK retransmits!)
-        // Continuously advance estimated delivered bytes at receiver-confirmed delivery rate between 30ms feedbacks
-        // so inflight NEVER suffers from feedback-interval sawtooth stalls, and only caps true excess queue buildup!
-        let effMbps = max(6.0, smoothedDeliveryMbps > 1.0 ? smoothedDeliveryMbps : pacingRateMbps)
-        let effRateBps = effMbps * 1_000_000.0 / 8.0
-        if txAckedBytesSession < txTotalBytesSession {
-            let estDelivered = UInt64(effRateBps * dtS)
-            txAckedBytesSession = min(txTotalBytesSession, txAckedBytesSession &+ estDelivered)
+        // Predict only since the last feedback snapshot. Do not add a measured
+        // delivery delta to bytes already extrapolated over the same interval.
+        if lastFeedbackRxNs > 0 && now >= lastFeedbackRxNs {
+            let horizon = min(0.10, Double(now - lastFeedbackRxNs) / 1e9)
+            let predicted = UInt64(smoothedDeliveryMbps * 125_000 * horizon)
+            txAckedBytesSession = min(txTotalBytesSession, confirmedBytes &+ predicted)
         }
         let effRttS = max(0.025, (minRttMs < 9000 ? minRttMs : 25.0) / 1000.0)
-        let bdpBytes = effRateBps * (effRttS + 0.050)
-        let cwndGain = now < drainUntilNs ? 1.10 : 1.65
-        let maxInflightBytes = max(160_000, Int(bdpBytes * cwndGain))
+        let effRateBps = max(6.0, smoothedDeliveryMbps > 1.0 ? smoothedDeliveryMbps : pacingRateMbps) * 125_000
+        let bdpBytes = effRateBps * (effRttS + 0.035)
+        let cwndGain = now < drainUntilNs ? 1.10 : 1.50
+        let maxInflightBytes = max(64 * mtu, Int(bdpBytes * cwndGain))
         let inflightActive = toggles.inflightCap && hasRxTotalKB16 && lastFeedbackRxNs > 0 && (now &- lastFeedbackRxNs) < 220_000_000 && (rttQ > 12.0 || now < drainUntilNs)
 
         while pacerTokensBytes >= 0 {
             let hasRetx = pacerRetxHead < pacerRetxQ.count
             let inflight = txTotalBytesSession > txAckedBytesSession ? Int(txTotalBytesSession - txAckedBytesSession) : 0
-            let cwndBlocked = inflightActive && inflight > maxInflightBytes
+            let probeBlocked = keyProbe.map { now &- $0.startNs < 135_000_000 && txTotalBytesSession >= $0.byteLimit } ?? false
+            let cwndBlocked = probeBlocked || (inflightActive && inflight > maxInflightBytes)
             let hasVideo = !cwndBlocked && (pacerVideoHead < pacerVideoQ.count)
             let hasBulk = !cwndBlocked && (pacerBulkHead < pacerBulkQ.count)
             let allowBulk = hasBulk && (
@@ -1965,6 +2081,7 @@ final class TailLinkEngine: @unchecked Sendable {
             switch item {
             case .videoShard(let fid, let shard, let total, let lastLen, let flags, let off, let len):
                 pacerVideoBytes = max(0, pacerVideoBytes - len)
+                if item.isKeyframe && (flags & kTLFlagRetransmit) == 0 { queuedKeyBytes = max(0, queuedKeyBytes - len) }
                 guard let idx = txRingByFID[fid] else { continue }
                 let slot = txRing[idx]
                 guard slot.fid == fid, off + len <= slot.wireLen else { continue }
@@ -1977,6 +2094,7 @@ final class TailLinkEngine: @unchecked Sendable {
                 pacerTokensBytes -= Double(kTLHeader + len)
             case .videoFEC(let fid, let stripe, let nStripes, let total, let lastLen, let flags, let len):
                 pacerVideoBytes = max(0, pacerVideoBytes - len)
+                if item.isKeyframe { queuedKeyBytes = max(0, queuedKeyBytes - len) }
                 guard let idx = txRingByFID[fid] else { continue }
                 let slot = txRing[idx]
                 let off = Int(stripe) * mtu
@@ -1989,6 +2107,7 @@ final class TailLinkEngine: @unchecked Sendable {
                 pacerTokensBytes -= Double(kTLHeader + len)
             case .lane1Packet(let seq, let type, let flags, let payload):
                 pacerBulkBytes = max(0, pacerBulkBytes - payload.count)
+                guard txReliableLane1[seq] != nil else { continue }
                 txReliableLane1[seq]?.inPacer = false
                 txReliableLane1[seq]?.lastSentNs = now
                 var wireLen = 0
@@ -2049,9 +2168,28 @@ final class TailLinkEngine: @unchecked Sendable {
         now: UInt64
     ) {
         lock.lock()
+        var motion = pendingMotion
+        pendingMotion = nil
+        if let last = motion, !peerSupportsBulkClipboard {
+            txLane0Queue.append((.input, last))
+            motion = nil
+        }
         let items = txLane0Queue
         txLane0Queue.removeAll(keepingCapacity: true)
         lock.unlock()
+        // Carry the next reliable sequence as a fence. A delayed move cannot
+        // cross a click, drag, or modifier change that already reached the host.
+        defer {
+            if let motion, motion.count <= mtu {
+                motionTx &+= 1
+                motion.withUnsafeBytes { raw in
+                    guard let p = raw.baseAddress else { return }
+                    sendPacket(fd: fd, type: .motion, baseFlags: 0, id: motionTx,
+                               shard: UInt16(truncatingIfNeeded: lane0TxSeq), total: UInt16(lane0TxSeq >> 16),
+                               payload: p, len: motion.count, cipher: cipher, aadHdr: aadHdr, txScratch: txScratch)
+                }
+            }
+        }
         guard !items.isEmpty else { return }
 
         let fragMTU = max(512, mtu - 32)
@@ -2087,8 +2225,13 @@ final class TailLinkEngine: @unchecked Sendable {
         while txReliableLane1.count < lane1Cwnd {
             if wifiPacing && (pacerBulkQ.count - pacerBulkHead) >= 32 { break }
             lock.lock()
-            guard !txLane1Queue.isEmpty else { lock.unlock(); break }
-            let (type, payload) = txLane1Queue.removeFirst()
+            guard bulkHead < txLane1Queue.count else { lock.unlock(); break }
+            let (type, payload) = txLane1Queue[bulkHead]
+            bulkHead += 1
+            if bulkHead == txLane1Queue.count || (bulkHead >= 256 && bulkHead * 2 >= txLane1Queue.count) {
+                txLane1Queue.removeFirst(bulkHead)
+                bulkHead = 0
+            }
             lock.unlock()
 
             let seq = lane1TxSeq
@@ -2217,34 +2360,39 @@ final class TailLinkEngine: @unchecked Sendable {
         txVideoQueue.removeAll(keepingCapacity: true)
         lock.unlock()
 
-        let rateBps = max(6.0, pacingRateMbps) * 1_000_000.0 / 8.0
-        let maxVideoPacerBytes = max(280_000, Int(rateBps * 0.22))
-        let kfClearThresholdBytes = max(260_000, Int(rateBps * 0.14))
-        let svcShedThresholdBytes = max(90_000, Int(rateBps * 0.045))
+        guard !frames.isEmpty else { return }
+        let rateBps = max(6.0, pacingRateMbps) * 125_000
+        // Count P-frame debt separately to avoid requesting another IDR
+        // while a large Retina IDR is still being transmitted.
+        let maxVideoPacerBytes = max(12 * mtu, Int(rateBps * 0.085))
+        let svcShedThresholdBytes = max(6 * mtu, Int(rateBps * 0.030))
         let curRttQ = (minRttMs < 9000 && fastRttMs > 0) ? max(0.0, fastRttMs - minRttMs) : 0.0
 
         let owdCheck = toggles.owdBwe ? owdTrendMs : 0.0
         for (frameData, ptsUs, isKF, isDroppable, ltrToken, rawTiming) in frames {
-            if wifiPacing {
-                // SVC-lite instant lossless shedding: drop enhancement frames under congestion/backlog
-                // BEFORE encryption or pacing -> instant ~40% bitrate cut with zero decoder corruption!
-                if isDroppable && (now < drainUntilNs || pacerVideoBytes > svcShedThresholdBytes || curRttQ > 18.0 || owdCheck > 12.0) {
+            if isKF {
+                txNeedsIDR = false
+                clearStaleNonKeyframePacedItems()
+            } else if txNeedsIDR {
+                continue
+            } else if wifiPacing {
+                // A lone Wi-Fi sleep/wake spike must not halve the frame rate
+                // for several RTT samples when the local queue is already empty.
+                let pressure = now < drainUntilNs || curRttQ > 18 || owdCheck > 12
+                if isDroppable && pacerVideoBytes > (pressure ? svcShedThresholdBytes / 3 : svcShedThresholdBytes) {
                     continue
                 }
-                if isKF && pacerVideoBytes > kfClearThresholdBytes {
+                if pacerVideoBytes - queuedKeyBytes > maxVideoPacerBytes {
                     clearStaleNonKeyframePacedItems(droppableOnly: true)
-                    if pacerVideoBytes > kfClearThresholdBytes {
-                        clearStaleNonKeyframePacedItems(droppableOnly: false)
-                    }
-                } else if !isKF && pacerVideoBytes > maxVideoPacerBytes {
-                    clearStaleNonKeyframePacedItems(droppableOnly: true)
-                    if pacerVideoBytes > maxVideoPacerBytes {
+                    if pacerVideoBytes - queuedKeyBytes > maxVideoPacerBytes {
+                        txNeedsIDR = true
+                        onKeyframeReq?()
                         continue
                     }
                 }
             }
 
-            // v5 frame prefix: [ptsUs: 8B][ltrToken: 4B][frameFlags: 1B] + optional [24B stage timing]
+            // frame prefix: [ptsUs: 8B][ltrToken: 4B][frameFlags: 1B] + optional [24B stage timing]
             let includeTiming = toggles.stageTiming && (rawTiming != nil)
             let prefixLen = 13 + (includeTiming ? FrameStageTimestamps.wireSize : 0)
             let plainLen = prefixLen + frameData.count
@@ -2266,7 +2414,8 @@ final class TailLinkEngine: @unchecked Sendable {
                 _ = withUnsafeBytes(of: &ptsLE) { memcpy(dst, $0.baseAddress!, 8) }
                 var ltrLE = ltrToken.littleEndian
                 _ = withUnsafeBytes(of: &ltrLE) { memcpy(dst.advanced(by: 8), $0.baseAddress!, 4) }
-                dst[12] = includeTiming ? 0x01 : 0x00
+                let distance = !isKF && self.txReference != 0 ? fid &- self.txReference : 0
+                dst[12] = (includeTiming ? 1 : 0) | (distance <= 127 ? UInt8(distance) << 1 : 0)
                 if includeTiming, var st = rawTiming {
                     st.txEnterNs = tailDeskUptimeNs()
                     st.writeWire(to: dst.advanced(by: 13))
@@ -2303,6 +2452,13 @@ final class TailLinkEngine: @unchecked Sendable {
 
             // Congestion-safe proactive IDR protection + Interleaved GF(2^8) Cauchy RS (or XOR fallback if toggled off for bisecting)
             var fecK = activeFecK
+            // Protect large references even after an idle period.
+            // NACK-only repair costs at least one RTT and blocks every dependent
+            // frame. Never add this floor during congestion drain or for tiny AUs.
+            if wifiPacing && !isDroppable && fecK == 0 && totalShards >= 6 &&
+                now >= drainUntilNs && curRttQ < 20 && owdCheck < 12 {
+                fecK = isKF ? 12 : 24
+            }
             let rttQueue = (minRttMs < 9000 && smoothedRttMs > 0) ? max(0.0, smoothedRttMs - minRttMs) : 0.0
             if isKF && observedRemoteLossPct >= 0.15 && now >= drainUntilNs && rttQueue < 22.0 {
                 fecK = fecK == 0 ? 10 : min(fecK, 6)
@@ -2360,6 +2516,7 @@ final class TailLinkEngine: @unchecked Sendable {
                 useRS = false
             }
 
+            if !isDroppable { txReference = fid }
             slot.fid = fid
             slot.wireLen = wireBodyLen
             slot.parityLen = totalParityShards * mtu
@@ -2370,18 +2527,25 @@ final class TailLinkEngine: @unchecked Sendable {
             lastTxWireNs = now
 
             if wifiPacing {
-                // Append video shards followed immediately by their own FEC parity shards in pacerVideoQ (0-RTT healing, zero starvation!)
+                if isKF && toggles.inflightCap && wireBodyLen >= 160 * 1024 {
+                    let rttSeconds = min(0.15, max(0.005, smoothedRttMs / 1000))
+                    let credit = max(144 * 1024, UInt64(rateBps * rttSeconds * 1.5))
+                    keyProbe = (now, txTotalBytesSession &+ credit)
+                }
+                // Pace video before its parity so repair packets never displace the data.
                 for s in 0..<totalShards {
                     let off = s * mtu
                     let sLen = min(mtu, wireBodyLen - off)
                     pacerVideoQ.append(.videoShard(fid: fid, shard: UInt16(s), total: UInt16(totalShards), lastLen: lastShardLen, flags: baseFlags, off: off, len: sLen))
                     pacerVideoBytes += sLen
+                    if isKF { queuedKeyBytes += sLen }
                 }
                 if totalParityShards > 0 {
                     let fecFlags = useRS ? (baseFlags | kTLFlagRSFEC) : baseFlags
                     for pIdx in 0..<totalParityShards {
                         pacerVideoQ.append(.videoFEC(fid: fid, stripe: UInt16(pIdx), nStripes: rsExtra, total: UInt16(totalShards), lastLen: lastShardLen, flags: fecFlags, len: mtu))
                         pacerVideoBytes += mtu
+                        if isKF { queuedKeyBytes += mtu }
                     }
                 }
             } else {
@@ -2458,6 +2622,7 @@ final class TailLinkEngine: @unchecked Sendable {
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
             if let sentNs = pendingPings.removeValue(forKey: id) {
                 // Fresh timestamp for microsecond-accurate RTT even inside batched recv loop.
+                if let probe = keyProbe, sentNs >= probe.startNs { keyProbe = nil }
                 let pongNow = tlNowNs()
                 let rtt = Double(pongNow &- sentNs) / 1_000_000.0
                 if rtt >= 0 && rtt < 5000 {
@@ -2615,19 +2780,19 @@ final class TailLinkEngine: @unchecked Sendable {
                 let deltaKB = UInt16(truncatingIfNeeded: rxTotalKB16 &- lastRxTotalKB16)
                 if deltaKB < 32768 {
                     let deliveredDelta = UInt64(deltaKB) << 10
-                    let lossFrac = min(0.5, lastFeedbackLossPct / 100.0)
-                    let accountedDelta = UInt64(Double(deliveredDelta) / max(0.5, 1.0 - lossFrac))
-                    txAckedBytesSession = min(txTotalBytesSession, max(txAckedBytesSession, txTotalBytesSession > accountedDelta ? txAckedBytesSession &+ accountedDelta : txTotalBytesSession))
+                    confirmedBytes = min(txTotalBytesSession, confirmedBytes &+ deliveredDelta)
                 }
             } else {
-                txAckedBytesSession = txTotalBytesSession
+                confirmedBytes = min(txTotalBytesSession, UInt64(rxTotalKB16) << 10)
                 hasRxTotalKB16 = true
             }
+            txAckedBytesSession = confirmedBytes
             lastRxTotalKB16 = rxTotalKB16
             lastFeedbackRxNs = now
             let fbRttQ = (minRttMs < 9000 && fastRttMs > 0) ? max(0.0, fastRttMs - minRttMs) : 0.0
             if fbRttQ < 6.0 || (pacerVideoHead >= pacerVideoQ.count && pacerBulkHead >= pacerBulkQ.count && pacerRetxHead >= pacerRetxQ.count && (now &- lastTxWireNs) > 30_000_000) {
-                txAckedBytesSession = txTotalBytesSession
+                confirmedBytes = txTotalBytesSession
+                txAckedBytesSession = confirmedBytes
             }
             if now &- lastAbrNs >= 100_000_000 {
                 runABR(cfg: curQuality, now: now)
@@ -2653,10 +2818,16 @@ final class TailLinkEngine: @unchecked Sendable {
                 if diff < 32 { audioSeenMask |= (UInt32(1) << diff) }
             }
             onAudioFrame?(Data(bytes: payloadPtr, count: plainLen))
+        case .motion:
+            guard Int32(bitPattern: id &- motionRx) > 0 else { return false }
+            motionRx = id
+            deferredMotion = (UInt32(shard) | (UInt32(total) << 16), Data(bytes: payloadPtr, count: plainLen))
+            deliverMotionIfReady()
         case .control, .input:
             sendTaggedControl(fd: fd, type: .ack, flags: 0, id: id, ck0: ck0, ck1: ck1)
             handleLane0Reliable(seq: id, type: type, fragIdx: shard, fragTotal: total, data: Data(bytes: payloadPtr, count: plainLen))
-        case .fileStart, .fileChunk, .fileEnd, .fileCancel:
+            deliverMotionIfReady()
+        case .clipboard, .fileStart, .fileChunk, .fileEnd, .fileCancel:
             sendTaggedControl(fd: fd, type: .ack, flags: kTLFlagLane1, id: id, ck0: ck0, ck1: ck1)
             handleLane1Reliable(seq: id, type: type, data: Data(bytes: payloadPtr, count: plainLen))
         default:
@@ -2728,6 +2899,8 @@ final class TailLinkEngine: @unchecked Sendable {
             }
         }
 
+        guard frameID > lastDelivered, !waitingForIDR || (flags & kTLFlagKeyframe) != 0 else { return }
+        lastVideoPacketNs = now
         if highestCompletedFrameID > 0 && frameID <= highestCompletedFrameID {
             let diff = highestCompletedFrameID - frameID
             if diff < 32 {
@@ -2894,8 +3067,7 @@ final class TailLinkEngine: @unchecked Sendable {
                     into: rxFramePlainSlab
                 )
                 guard decLen > 13 else {
-                    kfReqLocal += 1
-                    sendControlJSON(#"{"type":"keyframe_req"}"#)
+                    if !slot.isDroppable { requestCleanFrame(now) }
                     return
                 }
                 plainBase = UnsafePointer(rxFramePlainSlab)
@@ -2920,13 +3092,54 @@ final class TailLinkEngine: @unchecked Sendable {
                 payloadOff = 13 + FrameStageTimestamps.wireSize
             }
             let annexB = Data(bytes: plainBase.advanced(by: payloadOff), count: plainLen - payloadOff)
-            framesRecvLocal += 1
-            if let cb = onVideoFrameWithMeta {
-                cb(annexB, slot.isKeyframe, ptsUs, ltrToken, stageTiming)
-            } else {
-                onVideoFrame?(annexB, slot.isKeyframe, ptsUs)
+            let delta = UInt32(frameFlags >> 1)
+            let ready = ReadyFrame(id: frameID, reference: delta == 0 ? 0 : frameID &- delta,
+                                   key: slot.isKeyframe, disposable: slot.isDroppable,
+                                   bytes: annexB, pts: ptsUs, token: ltrToken, timing: stageTiming, readyNs: now)
+            if ready.key {
+                waitingForIDR = false
+                readyFrames.removeAll { $0.id <= frameID }
+            } else if waitingForIDR {
+                return
+            }
+            if ready.reference > rxReference && !ready.key {
+                if readyFrames.count >= 12 { requestCleanFrame(now); return }
+                readyFrames.append(ready)
+                readyFrames.sort { $0.id < $1.id }
+                return
+            }
+            deliverVideo(ready)
+            while let first = readyFrames.first, first.reference <= rxReference {
+                readyFrames.removeFirst()
+                deliverVideo(first)
             }
         }
+    }
+
+    private func deliverVideo(_ frame: ReadyFrame) {
+        guard frame.id > lastDelivered else { return }
+        guard frame.key || frame.reference == 0 || frame.reference == rxReference else { return }
+        lastDelivered = frame.id
+        if !frame.disposable { rxReference = frame.id }
+        for slot in framePool where slot.inUse && slot.frameID <= lastDelivered { slot.inUse = false }
+        framesRecvLocal += 1
+        if let cb = onVideoFrameWithMeta {
+            cb(frame.bytes, frame.key, frame.pts, frame.token, frame.timing)
+        } else {
+            onVideoFrame?(frame.bytes, frame.key, frame.pts)
+        }
+    }
+
+    private func requestCleanFrame(_ now: UInt64) {
+        if !waitingForIDR {
+            readyFrames.removeAll(keepingCapacity: true)
+            for slot in framePool where !slot.isKeyframe { slot.inUse = false }
+            waitingForIDR = true
+            onFrameLost?()
+        } else if now &- lastIDRRequestNs < 300_000_000 { return }
+        lastIDRRequestNs = now
+        kfReqLocal += 1
+        requestKeyframe()
     }
 
     @inline(__always)
@@ -2946,18 +3159,57 @@ final class TailLinkEngine: @unchecked Sendable {
         }
     }
 
+    private func sendMissing(_ miss: [UInt16], frameID: UInt32, fd: Int32, ck0: UInt64, ck1: UInt64) {
+        var buf = [UInt8](repeating: 0, count: kTLHeader + miss.count * 2)
+        let mac = TailLinkSessionCipher.ctrlMac24(
+            k0: ck0, k1: ck1, type: TLMType.nack.rawValue, flags: 0,
+            id: frameID, shard: UInt16(miss.count), total: 0, payloadLen: UInt16(miss.count * 2)
+        )
+        buf.withUnsafeMutableBufferPointer { raw in
+            let base = raw.baseAddress!
+            writeHeader(
+                base, type: .nack, flags: 0, extra: UInt8((mac >> 16) & 0xFF),
+                id: frameID, shard: UInt16(miss.count),
+                payloadLen: UInt16(miss.count * 2), meta: UInt16(mac & 0xFFFF)
+            )
+            for i in 0..<miss.count {
+                base[kTLHeader + i * 2] = UInt8(miss[i] & 0xFF)
+                base[kTLHeader + i * 2 + 1] = UInt8(miss[i] >> 8)
+            }
+            reliableSend(fd, base, kTLHeader + miss.count * 2)
+        }
+    }
+
     private func checkIncompleteVideoFrames(fd: Int32, ck0: UInt64, ck1: UInt64, now: UInt64) {
         let rtt = smoothedRttMs > 0 ? smoothedRttMs : 8.0
-        let expireNs = UInt64(max(45.0, min(340.0, rtt * 2.5 + 45.0))) * 1_000_000
-        let firstNackNs = UInt64(max(1.5, min(14.0, rtt * 0.35 + 1.0))) * 1_000_000
+        let firstNackNs = UInt64(max(3.0, min(10.0, rtt * 0.25 + 1.0)) * 1_000_000)
+        let expireNs = UInt64(max(55.0, min(340.0, rtt * 2.5 + 45.0)) * 1_000_000)
         let retryNackNs = UInt64(max(5.0, min(180.0, rtt * 1.15 + 5.0))) * 1_000_000
-        var needIDR = false
+        // A completely missing reference has no slot to time out.
+        var needIDR = waitingForIDR
+        // No packets at all usually means a link stall, not an isolated lost
+        // reference. Give the burst time to arrive before forcing a large IDR.
+        let quiet = now >= lastVideoPacketNs && now - lastVideoPacketNs > 15_000_000
+        let gapBudget = quiet ? max(expireNs, 140_000_000) : expireNs
+        if let first = readyFrames.first, now >= first.readyNs {
+            let age = now - first.readyNs
+            if age > gapBudget {
+                needIDR = true
+            } else if age >= firstNackNs && first.reference > rxReference &&
+                        first.reference != lastProbedReference &&
+                        !framePool.contains(where: { $0.inUse && $0.frameID == first.reference }) {
+                // A lost one-packet reference has no assembly slot. Recover it
+                // directly; if larger, shard 0 seeds the ordinary NACK loop.
+                lastProbedReference = first.reference
+                sendMissing([0], frameID: first.reference, fd: fd, ck0: ck0, ck1: ck1)
+            }
+        }
 
         for slot in framePool where slot.inUse && !slot.completed {
             let ageNs = now >= slot.createdNs ? (now - slot.createdNs) : 0
             let idleNs = now >= slot.lastPktNs ? (now - slot.lastPktNs) : 0
             // SVC-lite zero-NACK drop: droppable enhancement frames NEVER waste NACK bandwidth or trigger IDR!
-            if toggles.svcZeroNack && slot.isDroppable {
+            if toggles.svcZeroNack && slot.isDroppable && !slot.isKeyframe {
                 let dropNs = UInt64(max(20.0, min(45.0, rtt * 0.6))) * 1_000_000
                 if ageNs > dropNs && idleNs > 12_000_000 {
                     rxVideoMissingPkts &+= UInt64(max(0, slot.totalShards - slot.receivedCount))
@@ -2965,7 +3217,7 @@ final class TailLinkEngine: @unchecked Sendable {
                 }
                 continue
             }
-            let frameExpireNs = slot.isKeyframe ? max(expireNs, 300_000_000) : expireNs
+            let frameExpireNs = slot.isKeyframe ? max(expireNs, 300_000_000) : gapBudget
             let hardExpireNs: UInt64 = slot.isKeyframe ? 500_000_000 : max(expireNs, 220_000_000)
             if ageNs > hardExpireNs || (ageNs > frameExpireNs && idleNs > 25_000_000) {
                 rxVideoMissingPkts &+= UInt64(max(0, slot.totalShards - slot.receivedCount))
@@ -2975,9 +3227,10 @@ final class TailLinkEngine: @unchecked Sendable {
             }
             let shouldNack: Bool
             if slot.nackAttempts == 0 {
-                shouldNack = now >= slot.lastPktNs && (now - slot.lastPktNs) >= firstNackNs
+                shouldNack = idleNs >= firstNackNs || (highestCompletedFrameID > slot.frameID && idleNs >= 1_000_000)
             } else if slot.nackAttempts == 1 {
-                shouldNack = now >= slot.lastNackNs && (now - slot.lastNackNs) >= retryNackNs
+                shouldNack = idleNs >= firstNackNs && now >= slot.lastNackNs &&
+                    now - slot.lastNackNs >= (quiet ? max(retryNackNs, 110_000_000) : retryNackNs)
             } else {
                 shouldNack = false
             }
@@ -2991,36 +3244,24 @@ final class TailLinkEngine: @unchecked Sendable {
                 if !miss.isEmpty {
                     slot.nackAttempts += 1
                     slot.lastNackNs = now
-                    var buf = [UInt8](repeating: 0, count: kTLHeader + miss.count * 2)
-                    let mac = TailLinkSessionCipher.ctrlMac24(
-                        k0: ck0, k1: ck1, type: TLMType.nack.rawValue, flags: 0,
-                        id: slot.frameID, shard: UInt16(miss.count), total: 0, payloadLen: UInt16(miss.count * 2)
-                    )
-                    buf.withUnsafeMutableBufferPointer { raw in
-                        let base = raw.baseAddress!
-                        writeHeader(
-                            base, type: .nack, flags: 0, extra: UInt8((mac >> 16) & 0xFF),
-                            id: slot.frameID, shard: UInt16(miss.count),
-                            payloadLen: UInt16(miss.count * 2), meta: UInt16(mac & 0xFFFF)
-                        )
-                        for i in 0..<miss.count {
-                            base[kTLHeader + i * 2] = UInt8(miss[i] & 0xFF)
-                            base[kTLHeader + i * 2 + 1] = UInt8(miss[i] >> 8)
-                        }
-                        reliableSend(fd, base, kTLHeader + miss.count * 2)
-                    }
+                    sendMissing(miss, frameID: slot.frameID, fd: fd, ck0: ck0, ck1: ck1)
                 }
             }
         }
-        if needIDR {
-            kfReqLocal += 1
-            onFrameLost?()
-            sendTaggedControl(fd: fd, type: .refreshReq, id: highestCompletedFrameID, ck0: ck0, ck1: ck1)
-            sendControlJSON(#"{"type":"keyframe_req"}"#)
+        if needIDR && !framePool.contains(where: { $0.inUse && $0.isKeyframe }) {
+            requestCleanFrame(now)
         }
     }
 
-    // MARK: - Dual-Lane Reliable Reassembly
+    // MARK: - Input fencing and reliable reassembly
+
+    private func deliverMotionIfReady() {
+        guard let pending = deferredMotion, Int32(bitPattern: lane0RxExpected &- pending.fence) >= 0 else { return }
+        deferredMotion = nil
+        if pending.fence == lane0RxExpected {
+            dispatchLane0(type: .input, data: pending.data)
+        }
+    }
 
     private func handleLane0Reliable(seq: UInt32, type: TLMType, fragIdx: UInt16, fragTotal: UInt16, data: Data) {
         if seq < lane0RxExpected { return }
@@ -3063,7 +3304,11 @@ final class TailLinkEngine: @unchecked Sendable {
         guard let s = String(data: data, encoding: .utf8) else { return }
         if type == .input {
             onInputJSON?(s)
-        } else if s.contains("\"keyframe_req\"") {
+        } else if s == #"{"type":"tl_bulk_clip_v1"}"# {
+            lock.lock(); peerSupportsBulkClipboard = true; lock.unlock()
+        } else if s.contains("keyframe_req"),
+                  let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  message["type"] as? String == "keyframe_req" {
             onKeyframeReq?()
         } else {
             onControlJSON?(s)
@@ -3086,6 +3331,16 @@ final class TailLinkEngine: @unchecked Sendable {
 
     private func dispatchLane1(type: TLMType, data: Data) {
         switch type {
+        case .clipboard:
+            guard let final = data.first, clipboardMessage.count + data.count <= 128 * 1024 else {
+                clipboardMessage.removeAll()
+                return
+            }
+            clipboardMessage.append(data.dropFirst())
+            if final == 1 {
+                if let json = String(data: clipboardMessage, encoding: .utf8) { onControlJSON?(json) }
+                clipboardMessage.removeAll(keepingCapacity: true)
+            }
         case .fileStart:
             guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let tid = (obj["id"] as? NSNumber)?.uint64Value,
@@ -3149,7 +3404,7 @@ final class TailLinkEngine: @unchecked Sendable {
         txScratch: UnsafeMutablePointer<UInt8>,
         now: UInt64
     ) {
-        let elapsedS = max(0.05, Double(now &- lastFeedbackNs) / 1e9)
+        let elapsedS = max(0.025, Double(now &- lastFeedbackNs) / 1e9)
         lastFeedbackNs = now
         let totalPkts = rxVideoUniquePkts + rxVideoMissingPkts
         guard rxFeedbackBytes > 0 || totalPkts > 0 else { return }
@@ -3302,7 +3557,7 @@ final class TailLinkEngine: @unchecked Sendable {
             role: r,
             state: s,
             rttMs: lastRttMs,
-            bweMbps: targetBitrateMbps,
+            bweMbps: smoothedDeliveryMbps,
             txMbps: txMbps,
             rxMbps: rxMbps,
             lossPct: observedRemoteLossPct,

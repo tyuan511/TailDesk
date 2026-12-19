@@ -429,6 +429,7 @@ final class HEVCEncoder: @unchecked Sendable {
 final class HEVCDecoder: @unchecked Sendable {
     var onDecodedFrame: ((CVPixelBuffer, UInt64, Double, FrameStageTimestamps?) -> Void)?
     var onDecodeError: (() -> Void)?
+    var onReferenceDecoded: ((UInt32) -> Void)?
     var onResolution: ((Int, Int) -> Void)?
 
     private var formatDesc: CMVideoFormatDescription?
@@ -437,19 +438,18 @@ final class HEVCDecoder: @unchecked Sendable {
     private var sps: Data?
     private var pps: Data?
     private let lock = NSLock()
-    private var decodeStartByPts: [UInt64: (startNs: UInt64, timing: FrameStageTimestamps?)] = [:]
+    private var decodeStartByPts: [UInt64: (startNs: UInt64, token: UInt32, timing: FrameStageTimestamps?)] = [:]
     private var hvccBuffer = Data(capacity: 256 * 1024)
     private var expect10Bit = false
     private var decodeLogOnce = false
-    /// Zero-glitch recovery guard: when a base frame is lost or decode errors, hold last clean frame
-    /// and drop dependent corrupted P-frames until the next keyframe or LTR refresh frame arrives.
+    // A token asks for an acknowledgement; it does not identify a clean refresh.
     private var awaitingCleanRefresh = false
     private var recoveryWaitStartNs: UInt64 = 0
 
     func enterRecoveryWait() {
         lock.lock()
+        if !awaitingCleanRefresh { recoveryWaitStartNs = tailDeskUptimeNs() }
         awaitingCleanRefresh = true
-        recoveryWaitStartNs = tailDeskUptimeNs()
         lock.unlock()
     }
 
@@ -480,16 +480,15 @@ final class HEVCDecoder: @unchecked Sendable {
         var hasVCL = false
 
         lock.lock()
-        if awaitingCleanRefresh {
-            let isCleanEntry = isKeyframe || ltrToken != 0
-            let timedOut = (tailDeskUptimeNs() &- recoveryWaitStartNs) > 400_000_000
-            if isCleanEntry || timedOut {
-                awaitingCleanRefresh = false
-            } else {
-                lock.unlock()
-                return
-            }
+        if awaitingCleanRefresh && !isKeyframe {
+            let now = tailDeskUptimeNs()
+            let retry = now &- recoveryWaitStartNs >= 350_000_000
+            if retry { recoveryWaitStartNs = now }
+            lock.unlock()
+            if retry { onDecodeError?() }
+            return
         }
+        if isKeyframe { awaitingCleanRefresh = false }
         hvccBuffer.removeAll(keepingCapacity: true)
 
         annexB.withUnsafeBytes { raw in
@@ -566,10 +565,8 @@ final class HEVCDecoder: @unchecked Sendable {
             blockBuf = bb
             return cp
         }
-        decodeStartByPts[ptsUs] = (tailDeskUptimeNs(), timing)
-        if decodeStartByPts.count > 64 {
-            decodeStartByPts.removeAll(keepingCapacity: true)
-        }
+        if decodeStartByPts.count >= 64 { decodeStartByPts.removeAll(keepingCapacity: true) }
+        decodeStartByPts[ptsUs] = (tailDeskUptimeNs(), ltrToken, timing)
         lock.unlock()
 
         guard rc1 == noErr, let bb = blockBuf else { return }
@@ -595,7 +592,13 @@ final class HEVCDecoder: @unchecked Sendable {
 
         let ref = Unmanaged.passUnretained(self).toOpaque()
         let flags: VTDecodeFrameFlags = [._EnableAsynchronousDecompression, ._1xRealTimePlayback]
-        VTDecompressionSessionDecodeFrame(sess, sampleBuffer: sb, flags: flags, frameRefcon: ref, infoFlagsOut: nil)
+        let result = VTDecompressionSessionDecodeFrame(sess, sampleBuffer: sb, flags: flags, frameRefcon: ref, infoFlagsOut: nil)
+        if result != noErr {
+            lock.lock()
+            decodeStartByPts.removeValue(forKey: ptsUs)
+            lock.unlock()
+            onDecodeError?()
+        }
     }
 
     func invalidate() {
@@ -606,6 +609,8 @@ final class HEVCDecoder: @unchecked Sendable {
         vps = nil
         sps = nil
         pps = nil
+        awaitingCleanRefresh = false
+        decodeStartByPts.removeAll()
         lock.unlock()
         if let old {
             VTDecompressionSessionInvalidate(old)
@@ -666,12 +671,14 @@ final class HEVCDecoder: @unchecked Sendable {
                     dec.onDecodeError?()
                     return
                 }
-                let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
+                let ptsUs = UInt64(max(0, CMTimeConvertScale(pts, timescale: 1_000_000, method: .roundHalfAwayFromZero).value))
+                var token: UInt32 = 0
                 let decDoneNs = tailDeskUptimeNs()
                 var decodeMs = 0.0
                 var stageTiming: FrameStageTimestamps?
                 dec.lock.lock()
                 if let entry = dec.decodeStartByPts.removeValue(forKey: ptsUs) {
+                    if !dec.awaitingCleanRefresh { token = entry.token }
                     decodeMs = Double(decDoneNs &- entry.startNs) / 1_000_000.0
                     if var st = entry.timing {
                         st.decodeDoneNs = decDoneNs
@@ -679,6 +686,7 @@ final class HEVCDecoder: @unchecked Sendable {
                     }
                 }
                 dec.lock.unlock()
+                if token != 0 { dec.onReferenceDecoded?(token) }
                 if !dec.decodeLogOnce && ProcessInfo.processInfo.environment["TAILDESK_LOG"] == "1" {
                     dec.decodeLogOnce = true
                     let pf = CVPixelBufferGetPixelFormatType(pb)

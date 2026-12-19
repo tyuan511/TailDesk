@@ -29,14 +29,14 @@ struct SessionStats: Sendable {
     var lossPct: Double; var targetBitrateMbps: Double; var keyframeRequests: UInt64; var framesSent: UInt64; var framesReceived: UInt64
     var controlOpen: Bool; var inputOpen: Bool; var filesOpen: Bool
 }
-enum TailDeskBridge { static func localInfo() -> (hostname: String, arch: String) { ("test-mac", "arm64") } }
+enum HostEnvironment { static func localInfo() -> (hostname: String, arch: String) { ("test-mac", "arm64") } }
 private let kMachTB: mach_timebase_info_data_t = { var tb = mach_timebase_info_data_t(); mach_timebase_info(&tb); return tb }()
 @inline(__always) func tailDeskUptimeNs() -> UInt64 {
     let t = mach_absolute_time(); return kMachTB.numer == kMachTB.denom ? t : (t &* UInt64(kMachTB.numer)) / UInt64(kMachTB.denom)
 }
 struct TLFeatureToggles: Sendable {
     var rsFEC: Bool = true; var inflightCap: Bool = true; var kqueuePacing: Bool = true
-    var svcZeroNack: Bool = true; var owdBwe: Bool = true; var frameBurstPacing: Bool = false; var stageTiming: Bool = false
+    var svcZeroNack: Bool = true; var owdBwe: Bool = true; var frameBurstPacing: Bool = true; var stageTiming: Bool = false
     static func load() -> TLFeatureToggles { TLFeatureToggles() }
 }
 struct FrameStageTimestamps: Sendable {
@@ -85,8 +85,8 @@ struct Phase1Tests {
             fatalError("Unpaired LAN client should have been rejected!")
         }
 
-        // 1c. Version mismatch (v2 vs v5) MUST be rejected cleanly
-        let oldReq = TailLinkConnectRequest(protoVersion: 2, clientID: clientId.deviceID, clientEdPub: clientId.publicKeyBase64, clientPubKey: TailLinkSessionCipher.generateKeyPair().1, clientNonce: "abc", clientSig: "sig", clientUDPPort: 12345)
+        // 1c. Version mismatch MUST be rejected cleanly
+        let oldReq = TailLinkConnectRequest(protoVersion: 0, clientID: clientId.deviceID, clientEdPub: clientId.publicKeyBase64, clientPubKey: TailLinkSessionCipher.generateKeyPair().1, clientNonce: "abc", clientSig: "sig", clientUDPPort: 12345)
         if case .failure(let err) = TailLinkSignalingClient.connect(host: "127.0.0.1", port: port, request: oldReq) {
             precondition(err.message.lowercased().contains("version") || err.message.contains("版本"), "expected version mismatch error, got \(err.message)")
         } else {
@@ -94,7 +94,7 @@ struct Phase1Tests {
         }
 
         // 1d. Forged client Ed25519 signature MUST be rejected
-        let forgedReq = TailLinkConnectRequest(protoVersion: 5, clientID: clientId.deviceID, clientEdPub: clientId.publicKeyBase64, clientPubKey: TailLinkSessionCipher.generateKeyPair().1, clientNonce: "n1", clientSig: Data(repeating: 0xAA, count: 64).base64EncodedString(), clientUDPPort: 12345)
+        let forgedReq = TailLinkConnectRequest(protoVersion: TailLinkSecurity.protocolVersion, clientID: clientId.deviceID, clientEdPub: clientId.publicKeyBase64, clientPubKey: TailLinkSessionCipher.generateKeyPair().1, clientNonce: "n1", clientSig: Data(repeating: 0xAA, count: 64).base64EncodedString(), clientUDPPort: 12345)
         if case .failure(let err) = TailLinkSignalingClient.connect(host: "127.0.0.1", port: port, request: forgedReq) {
             precondition(err.message != "PAIRING_REQUIRED", "forged signature must fail before pairing")
         } else {
@@ -288,7 +288,7 @@ struct Phase1Tests {
     }
 
     static func testReplaySafeFeedbackAndBye() {
-        print("[4/4] Testing Replay-Safe AES-256-GCM Control Path & End-to-End Video/File/Audio/Input...")
+        print("[4/4] Testing video, input, clipboard and disconnect on loopback...")
         let hostId = DeviceIdentityManager(ephemeral: true)
         let clientId = DeviceIdentityManager(ephemeral: true)
         let hostStore = TrustedPeerStore(storageKey: nil)
@@ -302,11 +302,34 @@ struct Phase1Tests {
         let lock = NSLock()
         var rxV = 0; var hostState = ""
         host.onState = { st, _ in lock.lock(); hostState = st; lock.unlock() }
-        client.onVideoFrame = { _, _, _ in lock.lock(); rxV += 1; lock.unlock() }
+        var receivedPTS: [UInt64] = []
+        var inputs: [String] = []
+        var controls: [String] = []
+        client.onVideoFrame = { _, _, pts in
+            lock.lock(); rxV += 1; receivedPTS.append(pts); lock.unlock()
+        }
+        host.onInputJSON = { input in
+            lock.lock(); inputs.append(input); lock.unlock()
+        }
+        host.onControlJSON = { message in
+            lock.lock(); controls.append(message); lock.unlock()
+        }
 
         guard case .success(let port) = host.startHost(port: 0) else { fatalError() }
         guard case .success = client.connectClient(host: "127.0.0.1", port: port) else { fatalError() }
         usleep(50_000)
+        let text = #"{"type":"clipboard_text","text":"keyframe_req"}"#
+        let begin = #"{"type":"clipboard_begin","id":"clip"}"#
+        let chunk = #"{"type":"clipboard_chunk","data":"\#(String(repeating: "Q", count: 32768))"}"#
+        let end = #"{"type":"clipboard_end","id":"clip"}"#
+        let move = #"{"type":"mouse_move","x":0.75,"y":0.25}"#
+        client.sendControlJSON(text)
+        client.sendControlJSON(begin)
+        client.sendControlJSON(chunk)
+        client.sendControlJSON(end)
+        client.sendInputJSON("down")
+        client.sendInputJSON("up")
+        client.sendInputPayload(Data(move.utf8), motion: true)
         for i in 0..<10 {
             var d = Data(repeating: UInt8(i + 1), count: i == 0 ? 120_000 : 24_000)
             d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 1
@@ -314,8 +337,16 @@ struct Phase1Tests {
             usleep(18_000)
         }
         usleep(200_000)
-        lock.lock(); let vCount = rxV; lock.unlock()
-        precondition(vCount == 10, "expected 10 encrypted v5 frames, got \(vCount)")
+        lock.lock()
+        let vCount = rxV
+        let timestamps = receivedPTS
+        let actualControls = controls
+        let actualInputs = inputs
+        lock.unlock()
+        precondition(actualInputs == ["down", "up", move], "motion crossed input fence")
+        precondition(actualControls == [text, begin, chunk, end], "clipboard data lost or misrouted")
+        precondition(timestamps == (0..<10).map { UInt64($0 * 16_667) }, "out-of-order video")
+        precondition(vCount == 10, "expected 10 encrypted frames, got \(vCount)")
 
         // Disconnect sends monotonic AES-256-GCM BYE -> host cleanly returns to listening!
         client.disconnect()
@@ -323,7 +354,7 @@ struct Phase1Tests {
         lock.lock(); let st = hostState; lock.unlock()
         precondition(st == "listening", "expected host 'listening' after encrypted BYE, got '\(st)'")
         host.stopHost()
-        print("  PASS: Encrypted v5 frames (10/10) + AES-256-GCM replay-safe feedback & BYE verified!")
+        print("  PASS: 10 ordered frames, input fence, clipboard reassembly and clean disconnect")
     }
 
     static func main() {

@@ -1,5 +1,0 @@
-module CTailDeskCore {
-    header "../../../taildesk-core/include/taildesk_core.h"
-    link "taildesk_core"
-    export *
-}

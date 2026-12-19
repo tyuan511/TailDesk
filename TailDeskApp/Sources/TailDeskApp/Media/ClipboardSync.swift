@@ -20,8 +20,11 @@ final class ClipboardSync {
     private var lastAppliedHash: String = ""
     private var lastSentHash: String = ""
     private var sendTask: Task<Void, Never>?
+    private var assemblyTask: Task<Void, Never>?
+    private var localRevision: UInt64 = 0
+    private var remoteRevision: UInt64 = 0
 
-    private struct IncomingTransfer {
+    private struct IncomingTransfer: Sendable {
         let id: String
         let kind: String
         let hash: String
@@ -50,12 +53,25 @@ final class ClipboardSync {
         timer = nil
         sendTask?.cancel()
         sendTask = nil
+        assemblyTask?.cancel()
+        assemblyTask = nil
+        remoteRevision = 0
         incoming.removeAll()
     }
 
     func handleControlMessage(type: String, obj: [String: Any]) {
         guard enabled else { return }
 
+        // A short text copy can overtake an image on the paced lane. Never
+        // replace the newer clipboard when a previous set of chunks arrives.
+        if type == "clipboard_text" || type == "clipboard_begin" {
+            if let revision = (obj["revision"] as? NSNumber)?.uint64Value {
+                guard revision > remoteRevision else { return }
+                remoteRevision = revision
+            }
+            assemblyTask?.cancel()
+            incoming.removeAll(keepingCapacity: true)
+        }
         switch type {
         case "clipboard_text":
             guard let text = obj["text"] as? String else { return }
@@ -68,7 +84,7 @@ final class ClipboardSync {
                   let hash = obj["hash"] as? String,
                   let totalChunks = (obj["total_chunks"] as? NSNumber)?.intValue,
                   let totalBytes = (obj["total_bytes"] as? NSNumber)?.intValue,
-                  totalChunks > 0, totalBytes > 0, totalBytes <= Self.maxPayloadBytes else { return }
+                  (1...1024).contains(totalChunks), totalBytes > 0, totalBytes <= Self.maxPayloadBytes else { return }
             incoming[id] = IncomingTransfer(
                 id: id,
                 kind: kind,
@@ -77,43 +93,46 @@ final class ClipboardSync {
                 totalBytes: totalBytes,
                 chunks: [:]
             )
-            // Keep memory bounded if a transfer is abandoned.
-            if incoming.count > 4 {
-                if let oldestKey = incoming.keys.first(where: { $0 != id }) {
-                    incoming.removeValue(forKey: oldestKey)
-                }
-            }
 
         case "clipboard_chunk":
             guard let id = obj["id"] as? String,
                   let idx = (obj["index"] as? NSNumber)?.intValue,
                   let data = obj["data"] as? String,
-                  var xfer = incoming[id] else { return }
-            xfer.chunks[idx] = data
-            incoming[id] = xfer
+                  let count = incoming[id]?.totalChunks, (0..<count).contains(idx),
+                  data.utf8.count <= 4 * Self.rawChunkSize / 3 else { return }
+            incoming[id]?.chunks[idx] = data
 
         case "clipboard_end":
             guard let id = obj["id"] as? String,
                   let xfer = incoming.removeValue(forKey: id) else { return }
             guard xfer.chunks.count == xfer.totalChunks else { return }
 
-            var assembled = Data()
-            assembled.reserveCapacity(xfer.totalBytes)
-            for idx in 0..<xfer.totalChunks {
-                guard let b64 = xfer.chunks[idx],
-                      let part = Data(base64Encoded: b64) else { return }
-                assembled.append(part)
-            }
-            guard sha256Hex(assembled) == xfer.hash else { return }
-
-            if xfer.kind == "text", let text = String(data: assembled, encoding: .utf8) {
-                applyRemoteText(text, hash: xfer.hash)
-            } else if xfer.kind == "png" {
-                applyRemotePNG(assembled, hash: xfer.hash)
+            let changeCount = NSPasteboard.general.changeCount
+            assemblyTask = Task.detached(priority: .userInitiated) { [weak self] in
+                var assembled = Data()
+                assembled.reserveCapacity(xfer.totalBytes)
+                for idx in 0..<xfer.totalChunks {
+                    guard !Task.isCancelled, let b64 = xfer.chunks[idx],
+                          let part = Data(base64Encoded: b64),
+                          assembled.count + part.count <= xfer.totalBytes else { return }
+                    assembled.append(part)
+                }
+                guard assembled.count == xfer.totalBytes,
+                      self?.sha256Hex(assembled) == xfer.hash else { return }
+                await self?.applyTransfer(xfer, data: assembled, changeCount: changeCount)
             }
 
         default:
             break
+        }
+    }
+
+    private func applyTransfer(_ transfer: IncomingTransfer, data: Data, changeCount: Int) {
+        guard enabled, !Task.isCancelled, NSPasteboard.general.changeCount == changeCount else { return }
+        if transfer.kind == "text", let text = String(data: data, encoding: .utf8) {
+            applyRemoteText(text, hash: transfer.hash)
+        } else if transfer.kind == "png" {
+            applyRemotePNG(data, hash: transfer.hash)
         }
     }
 
@@ -148,7 +167,10 @@ final class ClipboardSync {
             lastSentHash = hash
 
             if data.count <= Self.inlineTextLimit {
+                sendTask?.cancel()
+                localRevision &+= 1
                 emitJSON([
+                    "revision": localRevision,
                     "type": "clipboard_text",
                     "hash": hash,
                     "text": text,
@@ -167,17 +189,10 @@ final class ClipboardSync {
         let totalBytes = data.count
         let totalChunks = (totalBytes + chunkSize - 1) / chunkSize
 
-        var chunks: [String] = []
-        chunks.reserveCapacity(totalChunks)
-        var offset = 0
-        while offset < totalBytes {
-            let end = min(totalBytes, offset + chunkSize)
-            chunks.append(data[offset..<end].base64EncodedString())
-            offset = end
-        }
-
+        localRevision &+= 1
         emitJSON([
             "type": "clipboard_begin",
+            "revision": localRevision,
             "id": transferID,
             "kind": kind,
             "hash": hash,
@@ -186,15 +201,18 @@ final class ClipboardSync {
         ])
 
         sendTask = Task { @MainActor [weak self] in
-            for (idx, b64) in chunks.enumerated() {
-                if Task.isCancelled { return }
+            for idx in 0..<totalChunks {
+                guard !Task.isCancelled else { return }
+                let offset = idx * chunkSize
+                let end = min(totalBytes, offset + chunkSize)
+                let b64 = data[offset..<end].base64EncodedString()
                 self?.emitJSON([
                     "type": "clipboard_chunk",
                     "id": transferID,
                     "index": idx,
                     "data": b64,
                 ])
-                if chunks.count > 2 {
+                if totalChunks > 2 {
                     try? await Task.sleep(for: .milliseconds(2))
                 }
             }
@@ -263,7 +281,7 @@ final class ClipboardSync {
         return nil
     }
 
-    private func sha256Hex(_ data: Data) -> String {
+    nonisolated private func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 

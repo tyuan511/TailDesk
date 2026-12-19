@@ -1,76 +1,154 @@
+<div align="center">
+
+<img src="assets/logo.svg" width="96" height="96" alt="TailDesk logo" />
+
 # TailDesk
 
-原生 macOS **液态玻璃 (Liquid Glass)** 远程桌面客户端/服务端，面向 Apple Silicon（M 系列芯片）与 Tailscale 组网深度优化。
+**Native macOS Liquid Glass remote desktop powered by Rust WebRTC (HEVC) and zero-copy Metal.**
 
-## 架构
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+[![macOS](https://img.shields.io/badge/macOS-26%2B-000000?logo=apple&logoColor=white)](https://developer.apple.com/macos/)
+[![Swift](https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white)](https://swift.org/)
+[![Rust](https://img.shields.io/badge/Rust-str0m%200.26-DEA584?logo=rust&logoColor=black)](https://github.com/algesten/str0m)
+[![HEVC](https://img.shields.io/badge/Codec-HEVC%208%2F10--bit-2563EB)](#video--color-pipeline)
+
+</div>
+
+---
+
+TailDesk is a lightweight, low-latency remote desktop app built for Apple Silicon Macs connected over a LAN or [Tailscale](https://tailscale.com/). It combines a native SwiftUI Liquid Glass interface with a pure-Rust `str0m` WebRTC core—delivering hardware-accelerated HEVC streaming, accurate 8/10-bit color, stereo audio, clipboard sync, and SHA-256 verified file transfers with no relay server required.
+
+## Preview
+
+> [!NOTE]
+> The images below are mock UI previews illustrating TailDesk's layout, metrics bar, and controls.
+
+### Remote Viewer Window
+
+Each connection opens in its own resizable window (preserving per-device window size) with a native title bar showing live **FPS**, **Resolution**, **Bitrate**, and **RTT**—without obstructing the remote macOS menu bar.
+
+![TailDesk Remote Viewer mock screenshot](assets/mock-viewer.png)
+
+### Devices & Active Host Banner
+
+Auto-discovers TailDesk-ready Macs over Bonjour (`_taildesk._tcp`) and Tailscale. Multiple remote sessions can run side by side while the main window stays available—and clearly shows when your Mac is being remotely controlled.
+
+![TailDesk Devices mock screenshot](assets/mock-devices.png)
+
+### Settings
+
+Direct controls for bitrate, resolution, frame rate (up to 120 FPS), 10-bit color, Wi-Fi burst pacing, stereo audio, clipboard sync, and unattended host behavior.
+
+![TailDesk Settings mock screenshot](assets/mock-settings.png)
+
+## Features
+
+| Category | Capabilities |
+| :--- | :--- |
+| **Video & Color** | Zero-copy `ScreenCaptureKit` → `VideoToolbox` HEVC (`4:2:0`) → `Metal` (`CAMetalLayer`) pipeline. Supports **8-bit (BT.709)** and **10-bit Main10 (BT.601 matrix-matched)**, HiDPI / 1x scaling, and **30 / 60 / 90 / 120 FPS**. |
+| **Network & Adaptive Control** | Pure-Rust `str0m 0.26.0` WebRTC (DTLS-SRTP, ICE, SCTP) with RFC 7798 MTU-safe H.265 packetization (1140–1200 B for Tailscale), TWCC adaptive bitrate, token-bucket **Wi-Fi Burst Pacing**, and exponential-backoff auto-reconnect (`1s → 15s`). |
+| **Input & Cursor** | `CGEvent` injection with sanitized modifiers, left/right/middle drag, precise trackpad scroll calibration, shortcut passthrough, anti-stuck key release on blur/disconnect, and local zero-latency native cursor rendering. |
+| **Audio** | 48 kHz 16-bit stereo PCM capture via `ScreenCaptureKit` over an unreliable, unordered `audio` DataChannel, plus optional host speaker muting during remote sessions. |
+| **Clipboard & Files** | Bidirectional text and PNG clipboard sync with SHA-256 loop prevention. Drag-and-drop or `⌘C / ⌘V` transfers for files and folders (auto-zipped via `ditto`), chunked at 48 KB with SHA-256 verification, cancel, and retry. |
+| **Unattended & Privacy** | Host service starts automatically on `:7788`, stays resident via `MenuBarExtra`, holds IOKit sleep assertions while active, supports saved per-device PINs, auto-lock on disconnect, and a **Privacy Screen** (`sharingType = .none`, exit by pressing `Esc` twice). |
+
+## Architecture
 
 ```text
-TailDesk.app (Swift 6 / SwiftUI Liquid Glass, macOS 26/27)
- ├── Media & Control (零拷贝 GPU 管线)
- │    ├── ScreenCaptureKit        多显示器零拷贝采集（支持 HiDPI 原生像素 / 1x 逻辑像素）+ 动态切换显示器
- │    ├── VideoToolbox HEVC       硬件 H.265 编解码（严格 4:2:0，8-bit BT.709 / 10-bit BT.601 自动对齐）
- │    ├── Metal (CAMetalLayer)    CVMetalTextureCache 零拷贝 NV12/P010 渲染（自适应 / 1:1 原生像素）
- │    ├── CGEvent InputInjector   修饰键清洗 + 左/右/中键拖动 + 精确滚动 + 防卡键全释放
- │    ├── CursorMonitor           系统光标形状变化通道 + 本地零延迟原生光标渲染
- │    ├── ClipboardSync           双向文本 / PNG 图片剪贴板同步（SHA-256 去重 + 分片防阻塞）
- │    └── AudioEngine             ScreenCaptureKit 48kHz 立体声采集 + AVAudioEngine 播放 + 被控静音
+TailDesk.app (Swift 6.2 / SwiftUI Liquid Glass, macOS 26+)
+ ├── Media & Input
+ │    ├── ScreenCaptureEngine     Multi-display zero-copy capture (HiDPI / 1x) + audio
+ │    ├── HEVCCodec               Hardware VideoToolbox H.265 (8-bit BT.709 / 10-bit BT.601)
+ │    ├── MetalVideoView          CVMetalTextureCache NV12 / P010 shader renderer
+ │    ├── AudioEngine             48 kHz stereo PCM capture / playback + host mute
+ │    ├── InputInjector           CGEvent mouse, drag, scroll & anti-stuck keyboard control
+ │    ├── CursorMonitor           Remote cursor shape channel + local native rendering
+ │    └── ClipboardSync           Bidirectional text / PNG sync with SHA-256 dedup
  │
- ├── App & Reliability (无人值守与常驻)
- │    ├── MenuBarExtra            菜单栏常驻（关闭主窗口保持被控运行）
- │    ├── PowerAssertionManager   IOKit 防系统 / 显示器休眠断言
- │    ├── PrivacyShield           防窥黑屏遮罩（`sharingType = .none` + 双击 `Esc` 退出）+ 断开锁屏
- │    ├── PreferencesStore        偏好持久化（默认自动开启被控 + 记住设备 PIN）+ 开机自启
- │    ├── LANDiscovery            Bonjour `_taildesk._tcp.` 局域网自动发现（过滤 Linux / 非 TailDesk 设备）
- │    └── Auto-Reconnect          指数退避自动重连 + 心跳保活 + 恢复显示器/画质
+ ├── App & Reliability
+ │    ├── RemoteSession           Independent multi-session windows & size persistence
+ │    ├── LANDiscovery            Bonjour (_taildesk._tcp) discovery filtered to macOS hosts
+ │    ├── PrivacyShield           Blackout privacy overlay (double-tap Esc to dismiss)
+ │    ├── PowerAssertionManager   IOKit display & system sleep prevention
+ │    └── PreferencesStore        Persistent settings, saved PINs & launch-at-login
  │
  └── CTailDeskCore (C ABI FFI)
-      └── taildesk-core (Rust, staticlib)
-           ├── str0m 0.26.0       纯 Rust WebRTC (apple-crypto DTLS-SRTP, ICE, SCTP)
-           ├── RFC 7798 H.265 RTP MTU 1140–1200 分片保护（适配 Tailscale MTU 1280）
-           ├── TxPacer            无线程 Token-Bucket UDP 突发平滑（缓解 Wi-Fi 100ms 顿挫）
-           ├── AdaptiveBitrate    TWCC BWE + 丢包/RTT 滞回控制（抗 Wi-Fi 100ms 突吐）
-           ├── Direct Signaling   内置 HTTP/JSON 信令服务（默认 TCP :7788 + 可选 PIN）
-           ├── File Transfer      SCTP 可靠 DataChannel 48KB 分片直传 + SHA-256 校验
-           └── Machine Store      Tailscale 自动发现 (`tailscale status --json`) + 本地持久化
+      └── taildesk-core (Rust staticlib)
+           ├── str0m 0.26.0       DTLS-SRTP (apple-crypto), ICE, SCTP DataChannels
+           ├── TxPacer            Inline token-bucket UDP pacing for Wi-Fi bursts
+           ├── AdaptiveBitrate    TWCC BWE + loss/RTT hysteresis controller
+           ├── Direct Signaling   Embedded HTTP/JSON server (default TCP :7788 + PIN)
+           ├── Protocol           48 KB chunked file transfer with SHA-256 verification
+           └── Store              Tailscale discovery (`tailscale status --json`) + persistence
 ```
 
-## 构建与打包
+## Prerequisites
+
+- **macOS 26.0+** (Apple Silicon recommended)
+- **Xcode / Swift 6.2** command-line tools
+- **Rust toolchain** (supports Edition 2024)
+- **Tailscale** *(optional)* for connecting across networks outside your LAN
+
+## Quick Start
+
+### 1. Build & Package
 
 ```bash
-cd ~/Code/TailDesk
+git clone https://github.com/tyuan511/TailDesk.git
+cd TailDesk
 ./scripts/build.sh
 ```
 
-输出：
-- `~/Code/TailDesk/TailDesk.app`（自动使用钥匙串中的 `Developer ID Application` / `Apple Development` 签名，无证书时回退 ad-hoc）
+This builds the Rust static library (`taildesk-core`), compiles the SwiftUI app in release mode, packages `TailDesk.app`, and signs it.
 
-运行 Rust 内核测试（包含本机回环 WebRTC H.265 + DataChannel + SHA-256 文件传输集成测试）：
+> [!TIP]
+> `scripts/build.sh` automatically selects a `Developer ID Application` or `Apple Development` identity from your keychain so macOS **Screen Recording** and **Accessibility** permissions survive rebuilds. If none is found, it falls back to ad-hoc signing. You can override this with `TAILDESK_CODESIGN_IDENTITY="..."`.
+
+### 2. Run Core Tests
 
 ```bash
-cd ~/Code/TailDesk/taildesk-core
-cargo test
+cargo test --manifest-path taildesk-core/Cargo.toml
 ```
 
-## 双机联调步骤
+Runs unit and integration tests including an end-to-end WebRTC loopback test covering H.265 transport, DataChannels, and SHA-256 file transfers.
 
-1. 将 `TailDesk.app` 拷到另一台 Mac（或同步源码运行 `./scripts/build.sh`）。
-2. **被控端**：打开 TailDesk 后默认自动启动被控服务（监听 `:7788`）；首次使用在「设置」中授权「屏幕录制」与「辅助功能」，可选设置连接 PIN。本机正在被远程控制时，「设备」页会显示状态卡片并支持一键开启防窥黑屏或断开连接。
-3. **主控端**：打开 TailDesk → 在「设备」中自动发现局域网（Bonjour）与 Tailscale 内已启动服务的 macOS 设备（也可手动添加 `<IP>:7788`）→ 点击「连接」。连接后会在**独立窗口**打开远程画面，保留主窗口并支持**同时连接多台被控端**；首次打开按远端画面比例初始化，后续自动记住每台设备的窗口大小。
-4. 远程窗口顶部原生标题栏（不遮挡远端菜单栏，支持拖动与双击放大/复原，实时显示 `帧率 / 分辨率 / 码率 / 延迟`）提供：
-   - 多显示器切换（快捷键 **`⌃⌥1~9`** 秒切显示器）
-   - **目标码率**（自动自适应 / 10 / 20 / 35 / 50 / 80 Mbps）、**分辨率**（HiDPI 100% / 75%、1x 100% / 75%）、**目标帧率**（30 / 60 / 90 / 120 FPS）、**10-bit 色彩**、**自适应 / 1:1 缩放**、**Wi-Fi 突发平滑 (Pacing)** 切换
-   - 常用系统快捷键菜单（`⌘Tab`、`⌘Space`、`⌃↑`、`⌘W/H/Q`、`⌘⌥Esc`、`⌃⌘Q` 锁屏）与快捷键透传开关
-   - 键鼠控制开关、本地零延迟光标开关、双向剪贴板开关、**远端立体声开关**、**远端防窥黑屏开关**（双击 **`Esc`** 退出）、请求关键帧、全屏、断开
-   - 拖拽文件/文件夹（自动 `ditto` zip 打包）或 **`⌘C / ⌘V` 文件直传**，支持多任务取消与失败重试
-5. 无人值守与隐私安全：
-   - 支持编辑机器信息与连接时 **PIN 校验弹窗**（可选记住 PIN）
-   - 关闭主窗口后常驻右上角菜单栏，提供「启动后自动开启被控」「被控期间防休眠」「被控期间静音本机扬声器」「断开后自动锁屏」「开机自启动」「防窥黑屏」开关
-   - 网络短暂中断时自动按指数退避重连（`1s → 2s → 4s → 8s → 15s`）并恢复显示器与画质设置
+### 3. Connect Two Macs
 
-## 已知边界（MVP v0.2）
+1. Launch `TailDesk.app` on the **host** Mac. The host service starts automatically on TCP `:7788`.
+2. Open **Settings** and grant **Screen Recording** and **Accessibility** permissions (optionally set a connection PIN).
+3. Launch `TailDesk.app` on the **client** Mac. Nearby Macs running TailDesk appear automatically under **Devices** via Bonjour or Tailscale (or click **+** to add `<IP>:7788` manually).
+4. Click **Connect**. A dedicated remote desktop window opens while keeping the main window accessible.
 
-- 立体声音频当前走 WebRTC 不可靠无序 `audio` DataChannel（48kHz 16-bit PCM，约 1.5 Mbps，零外部依赖、超低延迟）；在极窄带宽场景后续可按需接入 Opus 压缩。
-- Apple Silicon 硬件编解码优先走 **HEVC (H.265)**；由于部分机型缺乏 AV1 硬件编解码支持，暂不走软件 AV1。
-- **跨公网非 Tailscale 环境**暂未内置 STUN/TURN 中继；当前直连覆盖 Tailscale (`100.64.0.0/10`) 与局域网。
-- 文件传输当前支持单/多文件与文件夹自动打包（暂不含断点续传）。
-- `./scripts/build.sh` 会自动检测本机钥匙串中的 `Developer ID Application` / `Apple Development` 证书签名，重编译后 **不会丢失** 屏幕录制与辅助功能权限（无证书时回退 ad-hoc 签名；也可通过 `TAILDESK_CODESIGN_IDENTITY` 指定）。
+### Same-Mac Loopback Testing
+
+For local development without a second Mac, launch a secondary host instance on a different port:
+
+```bash
+./TailDesk.app/Contents/MacOS/TailDesk --dev-host 7799 --allow-input
+```
+
+Then connect to `127.0.0.1:7799` from your primary TailDesk window.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `⌃⌥1` – `⌃⌥9` | Switch remote display |
+| `⌃⌘F` | Toggle remote viewer fullscreen |
+| `⌘C` / `⌘V` *(with files)* | Send copied Finder files directly to the remote Mac |
+| `Esc` *(double-tap)* | Dismiss the Privacy Screen blackout overlay on the host |
+
+## Video & Color Pipeline
+
+- **Bitrate presets:** Auto Adaptive (up to 40 Mbps), `10`, `20`, `35`, `50`, or `80 Mbps`
+- **Resolution presets:** `HiDPI 100%`, `HiDPI 75%`, `1x 100%`, `1x 75%`
+- **Frame rate:** `30`, `60`, `90`, or `120 FPS` (capped by host display refresh rate)
+- **Color accuracy:** `ScreenCaptureKit` outputs **BT.709** for 8-bit `420v` buffers, but ignores `colorMatrix` and outputs **BT.601** without attachments for 10-bit `x420` buffers. TailDesk detects the pixel format per frame and preserves or tags the exact matching matrix (`ITU_R_709_2` for 8-bit, `ITU_R_601_4` for 10-bit) so `MetalVideoView` renders identical colors in both modes.
+
+## Current Limitations
+
+- **Audio codec:** Stereo audio currently streams as uncompressed 48 kHz 16-bit PCM (~1.5 Mbps) over an unreliable WebRTC DataChannel for minimal latency and zero extra dependencies. Opus compression is not yet enabled.
+- **Public relay:** No built-in STUN/TURN relay server; connectivity relies on LAN or Tailscale mesh networking.
+- **File transfers:** Supports single/multiple files and folders (auto-zipped), cancellation, and retry, but not resumable transfers yet.
+- **Codec scope:** Hardware HEVC (`4:2:0`) only. `4:4:4` and software AV1 are intentionally disabled to avoid chroma corruption and high CPU load.

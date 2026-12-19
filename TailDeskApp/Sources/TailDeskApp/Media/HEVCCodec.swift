@@ -46,7 +46,8 @@ enum HEVCProbe {
 }
 
 final class HEVCEncoder: @unchecked Sendable {
-    var onEncodedFrame: ((Data, Bool, UInt64, Double) -> Void)?
+    /// `(annexBData, isKeyframe, isDroppable, ltrToken, ptsUs, encodeMs, stageTiming)`
+    var onEncodedFrame: ((Data, Bool, Bool, UInt32, UInt64, Double, FrameStageTimestamps) -> Void)?
     var onCodecInfo: ((CodecStatus) -> Void)?
 
     private var session: VTCompressionSession?
@@ -55,13 +56,20 @@ final class HEVCEncoder: @unchecked Sendable {
     private var currentBitrateMbps: Double = 16.0
     private var currentFps: Int32 = 60
     private var forceNextKeyframe = true
+    private var forceNextLTRRefresh = false
+    private var lastAckedLTRToken: UInt32 = 0
+    private var ltrEnabled: Bool = (ProcessInfo.processInfo.environment["TAILDESK_LTR"] == "1")
+    private var ltrActive: Bool = false
     private var use10Bit = false
     private var use444 = false
     private var staticSharp = true
+    private var congestionTightCap = false
+    private var dynamicStaticMode = false
+    private var lastQualitySwitchNs: UInt64 = 0
     private let lock = NSLock()
     private let capabilities: HEVCProbe.Capabilities
 
-    private var lastEncodeStartNs: [UInt64: UInt64] = [:]
+    private var lastEncodeStartNs: [UInt64: (startNs: UInt64, displayNs: UInt64, dirtyRatio: Double)] = [:]
     // Reusable Annex-B output buffer eliminates per-frame allocations at 60fps.
     private var annexBBuffer = Data(capacity: 256 * 1024)
 
@@ -107,11 +115,12 @@ final class HEVCEncoder: @unchecked Sendable {
         }
     }
 
-    func updateBitrate(mbps: Double, fps: UInt32) {
+    func updateBitrate(mbps: Double, fps: UInt32, congested: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
         currentBitrateMbps = max(1.0, min(100.0, mbps))
         currentFps = Int32(max(15, min(120, fps)))
+        congestionTightCap = congested
         applyDynamicPropertiesLocked()
     }
 
@@ -121,7 +130,26 @@ final class HEVCEncoder: @unchecked Sendable {
         lock.unlock()
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime) {
+    func acknowledgeLTR(token: UInt32) {
+        guard token != 0 else { return }
+        lock.lock()
+        lastAckedLTRToken = token
+        lock.unlock()
+    }
+
+    /// Requests a small LTR refresh frame referencing the receiver's last acknowledged LTR frame;
+    /// automatically falls back to a full IDR keyframe if LTR is inactive or no token has been acknowledged yet.
+    func requestLTRRefresh() {
+        lock.lock()
+        if ltrActive && lastAckedLTRToken != 0 {
+            forceNextLTRRefresh = true
+        } else {
+            forceNextKeyframe = true
+        }
+        lock.unlock()
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, dirtyRatio: Double = 1.0, displayTimeNs: UInt64 = 0) {
         lock.lock()
         guard let s = session else {
             lock.unlock()
@@ -129,9 +157,24 @@ final class HEVCEncoder: @unchecked Sendable {
         }
         let kf = forceNextKeyframe
         forceNextKeyframe = false
+        let ltrRefresh = forceNextLTRRefresh
+        forceNextLTRRefresh = false
+        let ackTok = lastAckedLTRToken
+        let isLTR = ltrActive
         let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        lastEncodeStartNs[ptsUs] = nowNs
+        let nowNs = tailDeskUptimeNs()
+        // Dynamic static/motion QP switching with 300ms hysteresis: razor-sharp text when static, smooth when scrolling.
+        let wantStatic = dirtyRatio < 0.015
+        let wantMotion = dirtyRatio > 0.15
+        if (wantStatic && !dynamicStaticMode) || (wantMotion && dynamicStaticMode) {
+            if nowNs &- lastQualitySwitchNs >= 300_000_000 {
+                dynamicStaticMode = wantStatic
+                lastQualitySwitchNs = nowNs
+                let q: Double = (dynamicStaticMode && staticSharp) ? 0.92 : 0.72
+                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
+            }
+        }
+        lastEncodeStartNs[ptsUs] = (nowNs, displayTimeNs > 0 ? displayTimeNs : nowNs, dirtyRatio)
         if lastEncodeStartNs.count > 64 {
             lastEncodeStartNs.removeAll(keepingCapacity: true)
         }
@@ -154,7 +197,18 @@ final class HEVCEncoder: @unchecked Sendable {
             CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, mat, .shouldPropagate)
         }
 
-        let frameProps: CFDictionary? = kf ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary) : nil
+        var props: [CFString: Any] = [:]
+        if kf {
+            props[kVTEncodeFrameOptionKey_ForceKeyFrame] = true
+        } else if isLTR {
+            if ackTok != 0 {
+                props[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = [NSNumber(value: Int32(bitPattern: ackTok))]
+            }
+            if ltrRefresh {
+                props[kVTEncodeFrameOptionKey_ForceLTRRefresh] = kCFBooleanTrue
+            }
+        }
+        let frameProps: CFDictionary? = props.isEmpty ? nil : (props as CFDictionary)
         let ref = Unmanaged.passUnretained(self).toOpaque()
         VTCompressionSessionEncodeFrame(
             s,
@@ -178,10 +232,19 @@ final class HEVCEncoder: @unchecked Sendable {
     }
 
     private func createSessionLocked() {
-        let spec: [CFString: Any] = [
+        // Note: M4 hardware probe proved `EnableLTR` requires `EnableLowLatencyRateControl = true`,
+        // which disables `BaseLayerFrameRate` (SVC-lite) and adds +12.4ms HiDPI encode latency.
+        // Default keeps SVC-lite (~3.4ms encode, <=30ms g2g); opt-in `TAILDESK_LTR=1` activates hardware LTR.
+        var spec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: false,
         ]
+        if ltrEnabled {
+            spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
+        }
+        ltrActive = false
+        lastAckedLTRToken = 0
+        forceNextLTRRefresh = false
         var out: VTCompressionSession?
         let callback: VTCompressionOutputCallback = { _, sourceFrameRefCon, status, _, sampleBuffer in
             guard status == noErr, let ref = sourceFrameRefCon, let sb = sampleBuffer else { return }
@@ -231,8 +294,18 @@ final class HEVCEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: targetMatrix)
-        // Spatial AQ sharpens desktop text/UI edges without hurting encode speed (requires LLRC disabled).
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, value: kVTQPModulationLevel_Default as CFNumber)
+        if ltrEnabled {
+            let rcLTR = VTSessionSetProperty(s, key: kVTCompressionPropertyKey_EnableLTR, value: kCFBooleanTrue)
+            ltrActive = (rcLTR == noErr)
+        } else {
+            // Spatial AQ sharpens desktop text/UI edges without hurting encode speed (requires LLRC disabled).
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, value: kVTQPModulationLevel_Default as CFNumber)
+            // Hardware 2-layer Temporal Scalability (SVC-lite): verified rc=0 on Apple Silicon M4!
+            // Half of all P-frames become droppable enhancement frames (IsDependedOnByOthers == false)
+            // so TailLink can shed 40% bitrate in 1ms on congestion with zero decoder corruption or IDR storm!
+            let baseFps = Double(max(15, currentFps / 2))
+            _ = VTSessionSetProperty(s, key: kVTCompressionPropertyKey_BaseLayerFrameRate, value: baseFps as CFNumber)
+        }
         applyDynamicPropertiesLocked()
         VTCompressionSessionPrepareToEncodeFrames(s)
         forceNextKeyframe = true
@@ -254,31 +327,48 @@ final class HEVCEncoder: @unchecked Sendable {
         guard let s = session else { return }
         let bps = Int(currentBitrateMbps * 1_000_000.0)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
-        // Soft burst cap prevents 100ms Wi-Fi beacon queue bloat; allow slightly higher headroom for >=90fps.
-        let burstMult = currentFps >= 90 ? 1.45 : 1.25
-        let peakBytesPerSec = Int((currentBitrateMbps * burstMult * 1_000_000.0) / 8.0)
-        let limits: [CFNumber] = [peakBytesPerSec as CFNumber, 1.0 as CFNumber]
+        // Sub-second 250ms burst cap prevents hardware encoder spikes from overflowing shallow Wi-Fi queues.
+        let burstMult: Double = congestionTightCap ? 1.08 : (currentFps >= 90 ? 1.35 : 1.20)
+        let windowSec = 0.25
+        let peakBytesPerWindow = Int((currentBitrateMbps * burstMult * 1_000_000.0 / 8.0) * windowSec)
+        let limits: [CFNumber] = [peakBytesPerWindow as CFNumber, windowSec as CFNumber]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: currentFps as CFNumber)
-        let q: Double = staticSharp ? 0.95 : 0.72
+        let baseFps = Double(max(15, currentFps / 2))
+        _ = VTSessionSetProperty(s, key: kVTCompressionPropertyKey_BaseLayerFrameRate, value: baseFps as CFNumber)
+        let q: Double = (dynamicStaticMode && staticSharp) ? 0.92 : (staticSharp ? 0.84 : 0.72)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
     }
 
     private func handleEncodedSampleBuffer(_ sb: CMSampleBuffer) {
         guard let dataBuf = CMSampleBufferGetDataBuffer(sb) else { return }
         var isKeyframe = true
+        var isDroppable = false
+        var ltrToken: UInt32 = 0
         if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
-           let first = arr.first,
-           let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
-            isKeyframe = !notSync
+           let first = arr.first {
+            if let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
+                isKeyframe = !notSync
+            }
+            if !isKeyframe, let depended = first[kCMSampleAttachmentKey_IsDependedOnByOthers] as? Bool {
+                isDroppable = !depended
+            }
+            if let tok = first[kVTSampleAttachmentKey_RequireLTRAcknowledgementToken] as? NSNumber {
+                ltrToken = UInt32(bitPattern: tok.int32Value)
+            }
         }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
         let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
+        let encDoneNs = tailDeskUptimeNs()
         var encodeMs = 0.0
+        var displayNs: UInt64 = encDoneNs
+        var dirtyRatio = 1.0
         lock.lock()
-        if let startNs = lastEncodeStartNs.removeValue(forKey: ptsUs) {
-            encodeMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+        if let meta = lastEncodeStartNs.removeValue(forKey: ptsUs) {
+            encodeMs = Double(encDoneNs &- meta.startNs) / 1_000_000.0
+            displayNs = meta.displayNs
+            dirtyRatio = meta.dirtyRatio
         }
         annexBBuffer.removeAll(keepingCapacity: true)
         let startCode: [UInt8] = [0, 0, 0, 1]
@@ -325,17 +415,20 @@ final class HEVCEncoder: @unchecked Sendable {
         lock.unlock()
 
         if let payload {
+            FrameTraceRecorder.shared.record(bytes: payload.count, isKeyframe: isKeyframe, isDroppable: isDroppable, dirtyRatio: dirtyRatio)
             if isKeyframe && ProcessInfo.processInfo.environment["TAILDESK_LOG"] == "1" {
                 let line = "[ENC] KF \(width)x\(height) \(use10Bit ? "10b" : "8b") bytes=\(payload.count)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
             }
-            onEncodedFrame?(payload, isKeyframe, ptsUs, encodeMs)
+            let st = FrameStageTimestamps(displayNs: displayNs, encodeDoneNs: encDoneNs)
+            onEncodedFrame?(payload, isKeyframe, isDroppable, ltrToken, ptsUs, encodeMs, st)
         }
     }
 }
 
 final class HEVCDecoder: @unchecked Sendable {
-    var onDecodedFrame: ((CVPixelBuffer, UInt64, Double) -> Void)?
+    var onDecodedFrame: ((CVPixelBuffer, UInt64, Double, FrameStageTimestamps?) -> Void)?
+    var onDecodeError: (() -> Void)?
     var onResolution: ((Int, Int) -> Void)?
 
     private var formatDesc: CMVideoFormatDescription?
@@ -344,10 +437,21 @@ final class HEVCDecoder: @unchecked Sendable {
     private var sps: Data?
     private var pps: Data?
     private let lock = NSLock()
-    private var decodeStartByPts: [UInt64: UInt64] = [:]
+    private var decodeStartByPts: [UInt64: (startNs: UInt64, timing: FrameStageTimestamps?)] = [:]
     private var hvccBuffer = Data(capacity: 256 * 1024)
     private var expect10Bit = false
     private var decodeLogOnce = false
+    /// Zero-glitch recovery guard: when a base frame is lost or decode errors, hold last clean frame
+    /// and drop dependent corrupted P-frames until the next keyframe or LTR refresh frame arrives.
+    private var awaitingCleanRefresh = false
+    private var recoveryWaitStartNs: UInt64 = 0
+
+    func enterRecoveryWait() {
+        lock.lock()
+        awaitingCleanRefresh = true
+        recoveryWaitStartNs = tailDeskUptimeNs()
+        lock.unlock()
+    }
 
     func setExpected10Bit(_ is10Bit: Bool) {
         lock.lock()
@@ -371,11 +475,21 @@ final class HEVCDecoder: @unchecked Sendable {
         invalidate()
     }
 
-    func decode(annexB: Data, ptsUs: UInt64) {
+    func decode(annexB: Data, ptsUs: UInt64, isKeyframe: Bool = false, ltrToken: UInt32 = 0, timing: FrameStageTimestamps? = nil) {
         var paramsChanged = false
         var hasVCL = false
 
         lock.lock()
+        if awaitingCleanRefresh {
+            let isCleanEntry = isKeyframe || ltrToken != 0
+            let timedOut = (tailDeskUptimeNs() &- recoveryWaitStartNs) > 400_000_000
+            if isCleanEntry || timedOut {
+                awaitingCleanRefresh = false
+            } else {
+                lock.unlock()
+                return
+            }
+        }
         hvccBuffer.removeAll(keepingCapacity: true)
 
         annexB.withUnsafeBytes { raw in
@@ -452,7 +566,7 @@ final class HEVCDecoder: @unchecked Sendable {
             blockBuf = bb
             return cp
         }
-        decodeStartByPts[ptsUs] = DispatchTime.now().uptimeNanoseconds
+        decodeStartByPts[ptsUs] = (tailDeskUptimeNs(), timing)
         if decodeStartByPts.count > 64 {
             decodeStartByPts.removeAll(keepingCapacity: true)
         }
@@ -546,13 +660,23 @@ final class HEVCDecoder: @unchecked Sendable {
         ]
         var cb = VTDecompressionOutputCallbackRecord(
             decompressionOutputCallback: { _, sourceFrameRefCon, status, _, imageBuffer, pts, _ in
-                guard status == noErr, let ref = sourceFrameRefCon, let pb = imageBuffer else { return }
+                guard let ref = sourceFrameRefCon else { return }
                 let dec = Unmanaged<HEVCDecoder>.fromOpaque(ref).takeUnretainedValue()
+                guard status == noErr, let pb = imageBuffer else {
+                    dec.onDecodeError?()
+                    return
+                }
                 let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
+                let decDoneNs = tailDeskUptimeNs()
                 var decodeMs = 0.0
+                var stageTiming: FrameStageTimestamps?
                 dec.lock.lock()
-                if let startNs = dec.decodeStartByPts.removeValue(forKey: ptsUs) {
-                    decodeMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                if let entry = dec.decodeStartByPts.removeValue(forKey: ptsUs) {
+                    decodeMs = Double(decDoneNs &- entry.startNs) / 1_000_000.0
+                    if var st = entry.timing {
+                        st.decodeDoneNs = decDoneNs
+                        stageTiming = st
+                    }
                 }
                 dec.lock.unlock()
                 if !dec.decodeLogOnce && ProcessInfo.processInfo.environment["TAILDESK_LOG"] == "1" {
@@ -572,7 +696,7 @@ final class HEVCDecoder: @unchecked Sendable {
                     let line = "[DEC] \(w)x\(h) fmt=\(fcc) planes=\(planes) mat=\(mat)\n"
                     try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
                 }
-                dec.onDecodedFrame?(pb, ptsUs, decodeMs)
+                dec.onDecodedFrame?(pb, ptsUs, decodeMs, stageTiming)
             },
             decompressionOutputRefCon: nil
         )

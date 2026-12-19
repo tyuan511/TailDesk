@@ -1,16 +1,117 @@
+import AudioToolbox
 import AVFoundation
 import CoreAudio
 import CoreMedia
 import Foundation
 
+/// Wire prefix identifying hardware-accelerated AAC-ELD 48kHz stereo 10ms frames (`~80–180 bytes`).
+private let kAudioMagicAELD: [UInt8] = [0x41, 0x45, 0x4C, 0x44] // "AELD"
+
+/// Stateful thread-safe `AudioToolbox` `kAudioFormatMPEG4AAC_ELD` encoder (48kHz stereo, 480 frames = 10ms, 128 kbps).
+/// Shrinks audio bandwidth by 12×–24× vs raw PCM16 (`1.54 Mbps -> ~0.10 Mbps`) and guarantees every packet
+/// fits well below Tailscale/LAN MTU (`~120 B << 1172 B`).
+final class AudioAACELDEncoder: @unchecked Sendable {
+    static let shared = AudioAACELDEncoder()
+    static let frameSamples = 480 // 10ms @ 48kHz
+
+    private let lock = NSLock()
+    private let pcmFmt: AVAudioFormat
+    private let aacFmt: AVAudioFormat?
+    private let converter: AVAudioConverter?
+    private var ringL: [Float32] = []
+    private var ringR: [Float32] = []
+
+    init() {
+        let pcm = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: AudioPCMCodec.sampleRate, channels: AudioPCMCodec.channels, interleaved: false)!
+        self.pcmFmt = pcm
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: AudioPCMCodec.sampleRate,
+            mFormatID: kAudioFormatMPEG4AAC_ELD,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: UInt32(Self.frameSamples),
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: AudioPCMCodec.channels,
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+        let aac = AVAudioFormat(streamDescription: &asbd)
+        self.aacFmt = aac
+        if let aac, let conv = AVAudioConverter(from: pcm, to: aac) {
+            conv.bitRate = 128_000
+            self.converter = conv
+        } else {
+            self.converter = nil
+        }
+        ringL.reserveCapacity(4096)
+        ringR.reserveCapacity(4096)
+    }
+
+    func reset() {
+        lock.lock()
+        ringL.removeAll(keepingCapacity: true)
+        ringR.removeAll(keepingCapacity: true)
+        converter?.reset()
+        lock.unlock()
+    }
+
+    func encode(left: [Float32], right: [Float32]) -> [Data] {
+        guard !left.isEmpty, left.count == right.count else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let aacFmt, let conv = converter else { return [] }
+        ringL.append(contentsOf: left)
+        ringR.append(contentsOf: right)
+        // Bound buffer if encoder ever falls behind
+        if ringL.count > Self.frameSamples * 8 {
+            let drop = ringL.count - Self.frameSamples * 4
+            ringL.removeFirst(drop)
+            ringR.removeFirst(drop)
+        }
+
+        var outPackets: [Data] = []
+        let maxPktSize = max(512, conv.maximumOutputPacketSize)
+        while ringL.count >= Self.frameSamples {
+            guard let inBuf = AVAudioPCMBuffer(pcmFormat: pcmFmt, frameCapacity: AVAudioFrameCount(Self.frameSamples)),
+                  let chL = inBuf.floatChannelData?[0],
+                  let chR = inBuf.floatChannelData?[1] else { break }
+            inBuf.frameLength = AVAudioFrameCount(Self.frameSamples)
+            for i in 0..<Self.frameSamples {
+                chL[i] = ringL[i]
+                chR[i] = ringR[i]
+            }
+            ringL.removeFirst(Self.frameSamples)
+            ringR.removeFirst(Self.frameSamples)
+
+            let compBuf = AVAudioCompressedBuffer(format: aacFmt, packetCapacity: 1, maximumPacketSize: maxPktSize)
+            var provided = false
+            var err: NSError?
+            let st = conv.convert(to: compBuf, error: &err) { _, outStatus in
+                if provided { outStatus.pointee = .noDataNow; return nil }
+                provided = true
+                outStatus.pointee = .haveData
+                return inBuf
+            }
+            if st != .error, compBuf.byteLength > 0 {
+                let len = Int(compBuf.byteLength)
+                var pkt = Data(capacity: 4 + len)
+                pkt.append(contentsOf: kAudioMagicAELD)
+                pkt.append(compBuf.data.assumingMemoryBound(to: UInt8.self), count: len)
+                outPackets.append(pkt)
+            }
+        }
+        return outPackets
+    }
+}
+
 /// Converts ScreenCaptureKit audio `CMSampleBuffer` (48kHz stereo Float32) into compact
-/// 48kHz stereo Int16 interleaved PCM chunks (<= 3840 bytes / 20ms) for low-latency WebRTC
-/// unreliable DataChannel streaming with zero external codec dependencies.
+/// hardware-encoded `AAC-ELD` 10ms frames (`~80–180 bytes`, zero external deps) for ultra-low-latency streaming.
 enum AudioPCMCodec {
     static let sampleRate: Double = 48_000
     static let channels: UInt32 = 2
-    /// 20ms @ 48kHz stereo Int16 = 960 frames * 2 ch * 2 bytes = 3840 bytes.
-    static let packetFrames = 960
+    /// Fallback raw PCM slice size (5ms @ 48kHz stereo Int16 = 960 bytes <= MTU).
+    static let packetFrames = 240
 
     static func encodeSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> [Data] {
         guard let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
@@ -26,7 +127,18 @@ enum AudioPCMCodec {
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         let bits = asbd.mBitsPerChannel
 
-        let neededBytes = MemoryLayout<AudioBufferList>.size + max(0, chCount - 1) * MemoryLayout<AudioBuffer>.size
+        var neededBytes = 0
+        _ = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededBytes,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard neededBytes > 0 else { return [] }
         var rawABL = Data(count: neededBytes)
         var blockBuffer: CMBlockBuffer?
 
@@ -45,7 +157,8 @@ enum AudioPCMCodec {
         }
         guard status == noErr else { return [] }
 
-        var interleaved = [Int16](repeating: 0, count: numFrames * 2)
+        var left = [Float32](repeating: 0, count: numFrames)
+        var right = [Float32](repeating: 0, count: numFrames)
         rawABL.withUnsafeBytes { rawPtr in
             let abl = rawPtr.bindMemory(to: AudioBufferList.self).baseAddress!
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
@@ -56,57 +169,59 @@ enum AudioPCMCodec {
                    let lData = buffers[0].mData?.assumingMemoryBound(to: Float32.self),
                    let rData = buffers[1].mData?.assumingMemoryBound(to: Float32.self) {
                     for i in 0..<numFrames {
-                        interleaved[i * 2] = floatToInt16(lData[i])
-                        interleaved[i * 2 + 1] = floatToInt16(rData[i])
+                        left[i] = max(-1.0, min(1.0, lData[i]))
+                        right[i] = max(-1.0, min(1.0, rData[i]))
                     }
                 } else if isNonInterleaved, let mData = buffers[0].mData?.assumingMemoryBound(to: Float32.self) {
                     for i in 0..<numFrames {
-                        let s = floatToInt16(mData[i])
-                        interleaved[i * 2] = s
-                        interleaved[i * 2 + 1] = s
+                        let s = max(-1.0, min(1.0, mData[i]))
+                        left[i] = s; right[i] = s
                     }
                 } else if let fData = buffers[0].mData?.assumingMemoryBound(to: Float32.self) {
                     for i in 0..<numFrames {
-                        let l = fData[i * chCount]
-                        let r = chCount >= 2 ? fData[i * chCount + 1] : l
-                        interleaved[i * 2] = floatToInt16(l)
-                        interleaved[i * 2 + 1] = floatToInt16(r)
+                        let l = max(-1.0, min(1.0, fData[i * chCount]))
+                        let r = chCount >= 2 ? max(-1.0, min(1.0, fData[i * chCount + 1])) : l
+                        left[i] = l; right[i] = r
                     }
                 }
             } else if !isFloat && bits == 16, let sData = buffers[0].mData?.assumingMemoryBound(to: Int16.self) {
+                let inv: Float32 = 1.0 / 32768.0
                 for i in 0..<numFrames {
-                    let l = sData[i * chCount]
-                    let r = chCount >= 2 ? sData[i * chCount + 1] : l
-                    interleaved[i * 2] = l
-                    interleaved[i * 2 + 1] = r
+                    let l = Float32(sData[i * chCount]) * inv
+                    let r = chCount >= 2 ? Float32(sData[i * chCount + 1]) * inv : l
+                    left[i] = l; right[i] = r
                 }
             }
         }
 
-        // Slice into <= 20ms packets so SCTP unreliable channel delivers smoothly.
+        // Primary path: native hardware AAC-ELD (~80–180 bytes / 10ms = 12×–24× bandwidth reduction)
+        let encoded = AudioAACELDEncoder.shared.encode(left: left, right: right)
+        if !encoded.isEmpty {
+            return encoded
+        }
+
+        // Fallback: MTU-safe 5ms PCM16 packets (960 bytes)
         var packets: [Data] = []
         var offset = 0
         while offset < numFrames {
             let count = min(packetFrames, numFrames - offset)
-            let sampleStart = offset * 2
-            let sampleEnd = sampleStart + count * 2
-            let chunk = interleaved[sampleStart..<sampleEnd].withUnsafeBufferPointer { buf in
+            var chunk = [Int16](repeating: 0, count: count * 2)
+            for i in 0..<count {
+                chunk[i * 2] = Int16(left[offset + i] * 32767.0)
+                chunk[i * 2 + 1] = Int16(right[offset + i] * 32767.0)
+            }
+            let d = chunk.withUnsafeBufferPointer { buf in
                 Data(bytes: buf.baseAddress!, count: buf.count * MemoryLayout<Int16>.size)
             }
-            packets.append(chunk)
+            packets.append(d)
             offset += count
         }
         return packets
     }
-
-    @inline(__always)
-    private static func floatToInt16(_ v: Float32) -> Int16 {
-        let clamped = max(-1.0, min(1.0, v))
-        return Int16(clamped * 32767.0)
-    }
 }
 
-/// Low-latency stereo PCM player using `AVAudioEngine` + `AVAudioPlayerNode`.
+/// Low-latency stereo audio player supporting both `AAC-ELD` (`"AELD"` magic) and legacy raw `PCM16`,
+/// equipped with an adaptive 20–60ms Jitter Buffer and smooth cosine fade-out PLC on Wi-Fi stalls.
 final class AudioPlayerEngine: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
@@ -116,11 +231,40 @@ final class AudioPlayerEngine: @unchecked Sendable {
         channels: AudioPCMCodec.channels,
         interleaved: false
     )!
+    private let aacFmt: AVAudioFormat?
+    private let aacDecoder: AVAudioConverter?
     private let queue = DispatchQueue(label: "com.taildesk.audio.play", qos: .userInteractive)
     private var started = false
     private var queuedBuffers = 0
+    private var prefillQueue: [AVAudioPCMBuffer] = []
+    private var isBuffering = true
+    private var lastArrivalNs: UInt64 = 0
+    private var jitterMs: Double = 0
+    private var lastGoodL: [Float32] = []
+    private var lastGoodR: [Float32] = []
     private let lock = NSLock()
     private var muted = false
+
+    init() {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: AudioPCMCodec.sampleRate,
+            mFormatID: kAudioFormatMPEG4AAC_ELD,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: UInt32(AudioAACELDEncoder.frameSamples),
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: AudioPCMCodec.channels,
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+        let aac = AVAudioFormat(streamDescription: &asbd)
+        self.aacFmt = aac
+        if let aac {
+            self.aacDecoder = AVAudioConverter(from: aac, to: self.format)
+        } else {
+            self.aacDecoder = nil
+        }
+    }
 
     func setMuted(_ isMuted: Bool) {
         lock.lock()
@@ -141,56 +285,165 @@ final class AudioPlayerEngine: @unchecked Sendable {
             self.engine.stop()
             self.engine.detach(self.player)
             self.started = false
+            self.prefillQueue.removeAll()
+            self.isBuffering = true
+            self.lastArrivalNs = 0
+            self.jitterMs = 0
+            self.aacDecoder?.reset()
             self.lock.lock()
             self.queuedBuffers = 0
             self.lock.unlock()
         }
     }
 
+    /// Plays either an `"AELD"`-prefixed AAC-ELD packet or legacy raw Int16 stereo PCM16 bytes.
     func playPCM16(_ data: Data) {
         lock.lock()
-        if muted || queuedBuffers > 8 {
+        if muted || queuedBuffers > 12 {
             lock.unlock()
             return
         }
         lock.unlock()
-
-        let frameCount = data.count / (2 * MemoryLayout<Int16>.size)
-        guard frameCount > 0 else { return }
+        guard data.count >= 4 else { return }
 
         queue.async { [weak self] in
             guard let self else { return }
             if !self.started {
                 self.startLocked()
             }
-            guard self.started,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: self.format, frameCapacity: AVAudioFrameCount(frameCount)),
-                  let chL = buffer.floatChannelData?[0],
-                  let chR = buffer.floatChannelData?[1] else { return }
-            buffer.frameLength = AVAudioFrameCount(frameCount)
+            guard self.started else { return }
 
+            // Measure arrival jitter to size adaptive jitter buffer (20ms clean -> 50ms jittery Wi-Fi)
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if self.lastArrivalNs > 0 {
+                let deltaMs = Double(nowNs &- self.lastArrivalNs) / 1_000_000.0
+                let dev = abs(deltaMs - 10.0)
+                self.jitterMs = self.jitterMs * 0.85 + min(80.0, dev) * 0.15
+            }
+            self.lastArrivalNs = nowNs
+
+            guard let buffer = self.decodeToPCMBuffer(data) else { return }
+            let targetPrefill = self.jitterMs > 20.0 ? 5 : (self.jitterMs > 8.0 ? 3 : 2)
+
+            if self.isBuffering {
+                self.prefillQueue.append(buffer)
+                if self.prefillQueue.count >= targetPrefill {
+                    self.isBuffering = false
+                    for b in self.prefillQueue {
+                        self.scheduleOneBuffer(b)
+                    }
+                    self.prefillQueue.removeAll(keepingCapacity: true)
+                }
+            } else {
+                self.scheduleOneBuffer(buffer)
+            }
+        }
+    }
+
+    private func decodeToPCMBuffer(_ data: Data) -> AVAudioPCMBuffer? {
+        // Check for "AELD" magic prefix
+        if data.count > 4 &&
+            data[data.startIndex] == kAudioMagicAELD[0] &&
+            data[data.startIndex + 1] == kAudioMagicAELD[1] &&
+            data[data.startIndex + 2] == kAudioMagicAELD[2] &&
+            data[data.startIndex + 3] == kAudioMagicAELD[3] {
+            guard let aacFmt, let dec = aacDecoder else { return nil }
+            let payloadLen = data.count - 4
+            let compBuf = AVAudioCompressedBuffer(format: aacFmt, packetCapacity: 1, maximumPacketSize: max(512, payloadLen))
+            compBuf.byteLength = UInt32(payloadLen)
+            compBuf.packetCount = 1
+            if let desc = compBuf.packetDescriptions {
+                desc[0] = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(payloadLen))
+            }
             data.withUnsafeBytes { raw in
-                guard let samples = raw.bindMemory(to: Int16.self).baseAddress else { return }
-                let inv: Float32 = 1.0 / 32768.0
-                for i in 0..<frameCount {
-                    chL[i] = Float32(samples[i * 2]) * inv
-                    chR[i] = Float32(samples[i * 2 + 1]) * inv
+                guard let base = raw.baseAddress else { return }
+                memcpy(compBuf.data, base.advanced(by: 4), payloadLen)
+            }
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(AudioAACELDEncoder.frameSamples)) else { return nil }
+            var provided = false
+            var err: NSError?
+            let st = dec.convert(to: outBuf, error: &err) { _, outStatus in
+                if provided { outStatus.pointee = .noDataNow; return nil }
+                provided = true
+                outStatus.pointee = .haveData
+                return compBuf
+            }
+            guard st != .error, outBuf.frameLength > 0 else { return nil }
+            cacheLastGood(outBuf)
+            return outBuf
+        }
+
+        // Legacy raw Int16 stereo PCM16 fallback
+        let frameCount = data.count / (2 * MemoryLayout<Int16>.size)
+        guard frameCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+              let chL = buffer.floatChannelData?[0],
+              let chR = buffer.floatChannelData?[1] else { return nil }
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        data.withUnsafeBytes { raw in
+            guard let samples = raw.bindMemory(to: Int16.self).baseAddress else { return }
+            let inv: Float32 = 1.0 / 32768.0
+            for i in 0..<frameCount {
+                chL[i] = Float32(samples[i * 2]) * inv
+                chR[i] = Float32(samples[i * 2 + 1]) * inv
+            }
+        }
+        cacheLastGood(buffer)
+        return buffer
+    }
+
+    private func cacheLastGood(_ buf: AVAudioPCMBuffer) {
+        let n = Int(buf.frameLength)
+        guard n > 0, let l = buf.floatChannelData?[0], let r = buf.floatChannelData?[1] else { return }
+        if lastGoodL.count != n {
+            lastGoodL = [Float32](repeating: 0, count: n)
+            lastGoodR = [Float32](repeating: 0, count: n)
+        }
+        for i in 0..<n { lastGoodL[i] = l[i]; lastGoodR[i] = r[i] }
+    }
+
+    private func makeFadeOutPLC() -> AVAudioPCMBuffer? {
+        let n = lastGoodL.count
+        guard n > 0,
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)),
+              let chL = buf.floatChannelData?[0],
+              let chR = buf.floatChannelData?[1] else { return nil }
+        buf.frameLength = AVAudioFrameCount(n)
+        for i in 0..<n {
+            // Smooth cosine decay from 0.55 -> 0.0 eliminates harsh click/pop on Wi-Fi stall underrun
+            let gain = Float32(0.55 * 0.5 * (1.0 + cos(Double.pi * Double(i) / Double(max(1, n - 1)))))
+            chL[i] = lastGoodL[i] * gain
+            chR[i] = lastGoodR[i] * gain
+        }
+        return buf
+    }
+
+    private func scheduleOneBuffer(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        queuedBuffers += 1
+        lock.unlock()
+
+        player.scheduleBuffer(buffer) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.queuedBuffers = max(0, self.queuedBuffers - 1)
+            let rem = self.queuedBuffers
+            self.lock.unlock()
+            if rem == 0 {
+                self.queue.async { [weak self] in
+                    guard let self, self.started, !self.isBuffering else { return }
+                    self.lock.lock()
+                    let stillEmpty = (self.queuedBuffers == 0)
+                    self.lock.unlock()
+                    if stillEmpty, let plc = self.makeFadeOutPLC() {
+                        self.isBuffering = true
+                        self.player.scheduleBuffer(plc)
+                    }
                 }
             }
-
-            self.lock.lock()
-            self.queuedBuffers += 1
-            self.lock.unlock()
-
-            self.player.scheduleBuffer(buffer) { [weak self] in
-                guard let self else { return }
-                self.lock.lock()
-                self.queuedBuffers = max(0, self.queuedBuffers - 1)
-                self.lock.unlock()
-            }
-            if !self.player.isPlaying {
-                self.player.play()
-            }
+        }
+        if !player.isPlaying {
+            player.play()
         }
     }
 
@@ -250,7 +503,7 @@ final class SystemAudioMuteController {
         guard let dev = defaultOutputDevice() else { return nil }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioDevicePropertyScopeOutput,
+            mScope: kAudioObjectPropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
         var val: UInt32 = 0
@@ -263,7 +516,7 @@ final class SystemAudioMuteController {
         guard let dev = defaultOutputDevice() else { return }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioDevicePropertyScopeOutput,
+            mScope: kAudioObjectPropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
         var val = muted

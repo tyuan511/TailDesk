@@ -1,0 +1,371 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import QuartzCore
+
+/// Runtime feature toggles (env `TAILDESK_FEAT_*` or UserDefaults) for bisecting individual TailLink v5 features.
+struct TLFeatureToggles: Sendable {
+    var rsFEC: Bool = true
+    var inflightCap: Bool = true
+    var kqueuePacing: Bool = true
+    var svcZeroNack: Bool = true
+    var owdBwe: Bool = true
+    var frameBurstPacing: Bool = true
+    var stageTiming: Bool = false
+
+    static func load() -> TLFeatureToggles {
+        let env = ProcessInfo.processInfo.environment
+        let ud = UserDefaults.standard
+        func flag(_ envKey: String, _ udKey: String, defaultVal: Bool) -> Bool {
+            if let v = env[envKey] {
+                return v == "1" || v.lowercased() == "true"
+            }
+            if ud.object(forKey: udKey) != nil {
+                return ud.bool(forKey: udKey)
+            }
+            return defaultVal
+        }
+        return TLFeatureToggles(
+            rsFEC: flag("TAILDESK_RS_FEC", "tl.feat.rsFEC", defaultVal: true),
+            inflightCap: flag("TAILDESK_INFLIGHT_CAP", "tl.feat.inflightCap", defaultVal: true),
+            kqueuePacing: flag("TAILDESK_KQUEUE_PACING", "tl.feat.kqueuePacing", defaultVal: true),
+            svcZeroNack: flag("TAILDESK_SVC_ZERO_NACK", "tl.feat.svcZeroNack", defaultVal: true),
+            owdBwe: flag("TAILDESK_OWD_BWE", "tl.feat.owdBwe", defaultVal: true),
+            frameBurstPacing: flag("TAILDESK_FRAME_BURST", "tl.feat.frameBurstPacing", defaultVal: true),
+            stageTiming: flag("TAILDESK_STAGE_TIMING", "tl.feat.stageTiming", defaultVal: false)
+        )
+    }
+}
+
+private let kMachTimebase: mach_timebase_info_data_t = {
+    var tb = mach_timebase_info_data_t()
+    mach_timebase_info(&tb)
+    return tb
+}()
+
+/// Convert raw `mach_absolute_time` ticks (e.g. `SCStreamFrameInfo.displayTime`) to nanoseconds.
+@inline(__always)
+func machTicksToNs(_ ticks: UInt64) -> UInt64 {
+    if kMachTimebase.numer == kMachTimebase.denom { return ticks }
+    return (ticks &* UInt64(kMachTimebase.numer)) / UInt64(kMachTimebase.denom)
+}
+
+/// Shared hardware `mach_absolute_time` clock in nanoseconds — identical to `SCStreamFrameInfo.displayTime`
+/// and `MTLDrawable.presentedTime` (`CACurrentMediaTime()`).
+@inline(__always)
+func tailDeskUptimeNs() -> UInt64 {
+    machTicksToNs(mach_absolute_time())
+}
+
+/// Optional per-frame stage timing (24 bytes wire format inside encrypted frame prefix when enabled).
+/// All timestamps use hardware `mach_absolute_time` nanoseconds, directly subtractable on a single Mac!
+struct FrameStageTimestamps: Sendable {
+    var displayNs: UInt64 = 0     // ScreenCaptureKit displayTime (when compositor finished frame)
+    var encodeDoneNs: UInt64 = 0  // VideoToolbox encode callback completion
+    var txEnterNs: UInt64 = 0     // Frame entered transport TX
+    // Receiver-populated fields:
+    var rxFirstNs: UInt64 = 0     // First UDP shard of frame arrived
+    var rxLastNs: UInt64 = 0      // Final UDP shard arrived & frame reassembled/decrypted
+    var decodeDoneNs: UInt64 = 0  // VideoToolbox decode callback completion
+    var presentedNs: UInt64 = 0   // MTLDrawable.presentedTime
+
+    static let wireSize = 24
+
+    func writeWire(to dst: UnsafeMutablePointer<UInt8>) {
+        var vals = (displayNs.littleEndian, encodeDoneNs.littleEndian, txEnterNs.littleEndian)
+        _ = withUnsafeBytes(of: &vals) { memcpy(dst, $0.baseAddress!, Self.wireSize) }
+    }
+
+    static func readWire(from src: UnsafeRawPointer) -> FrameStageTimestamps {
+        FrameStageTimestamps(
+            displayNs: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: 0, as: UInt64.self)),
+            encodeDoneNs: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: 8, as: UInt64.self)),
+            txEnterNs: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: 16, as: UInt64.self))
+        )
+    }
+}
+
+/// Records real encoded frame traces (`TAILDESK_TRACE=<csvPath>`) for realistic benchmark replay.
+final class FrameTraceRecorder: @unchecked Sendable {
+    static let shared = FrameTraceRecorder()
+
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var t0Ns: UInt64 = 0
+
+    private init() {
+        if let path = ProcessInfo.processInfo.environment["TAILDESK_TRACE"], !path.isEmpty {
+            let resolved = path == "1" ? "/tmp/taildesk_trace.csv" : path
+            FileManager.default.createFile(atPath: resolved, contents: Data("t_ms,bytes,is_kf,is_droppable,dirty_ratio\n".utf8))
+            handle = try? FileHandle(forWritingTo: URL(fileURLWithPath: resolved))
+            _ = try? handle?.seekToEnd()
+        }
+    }
+
+    func record(bytes: Int, isKeyframe: Bool, isDroppable: Bool, dirtyRatio: Double) {
+        lock.lock()
+        guard let h = handle else { lock.unlock(); return }
+        let now = tailDeskUptimeNs()
+        if t0Ns == 0 { t0Ns = now }
+        let tMs = Double(now &- t0Ns) / 1_000_000.0
+        let line = String(format: "%.2f,%d,%d,%d,%.4f\n", tMs, bytes, isKeyframe ? 1 : 0, isDroppable ? 1 : 0, dirtyRatio)
+        try? h.write(contentsOf: Data(line.utf8))
+        lock.unlock()
+    }
+}
+
+/// Aggregates end-to-end stage latency distributions and freeze/recovery metrics for local testing.
+final class BenchMetricsCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var glassToGlassMs: [Double] = []
+    private var captureDeliverMs: [Double] = []
+    private var encodeStageMs: [Double] = []
+    private var txDrainMs: [Double] = []
+    private var netOneWayMs: [Double] = []
+    private var decodeStageMs: [Double] = []
+    private var presentWaitMs: [Double] = []
+    private var interFrameMs: [Double] = []
+    private var lastPresentedNs: UInt64 = 0
+    private var freezeCount: Int = 0
+    private var totalFrames: Int = 0
+    private var recoveryIDRs: Int = 0
+
+    func recordPresented(_ st: FrameStageTimestamps) {
+        lock.lock()
+        defer { lock.unlock() }
+        totalFrames += 1
+        if lastPresentedNs > 0 && st.presentedNs > lastPresentedNs {
+            let gapMs = Double(st.presentedNs - lastPresentedNs) / 1_000_000.0
+            interFrameMs.append(gapMs)
+            if gapMs > 100.0 { freezeCount += 1 }
+        }
+        lastPresentedNs = st.presentedNs
+
+        func ms(_ a: UInt64, _ b: UInt64) -> Double? {
+            guard a > 0, b >= a else { return nil }
+            let v = Double(b - a) / 1_000_000.0
+            return v < 5000.0 ? v : nil
+        }
+        if let g = ms(st.displayNs, st.presentedNs) { glassToGlassMs.append(g) }
+        if let enc = ms(st.displayNs, st.encodeDoneNs) { captureDeliverMs.append(enc) }
+        if let tx = ms(st.rxFirstNs, st.rxLastNs) { txDrainMs.append(tx) }
+        if let net = ms(st.txEnterNs, st.rxFirstNs) { netOneWayMs.append(net) }
+        if let dec = ms(st.rxLastNs, st.decodeDoneNs) { decodeStageMs.append(dec) }
+        if let pres = ms(st.decodeDoneNs, st.presentedNs) { presentWaitMs.append(pres) }
+    }
+
+    func recordEncodeMs(_ v: Double) {
+        lock.lock(); encodeStageMs.append(v); lock.unlock()
+    }
+
+    func recordRecoveryIDR() {
+        lock.lock(); recoveryIDRs += 1; lock.unlock()
+    }
+
+    func summaryDict() -> [String: Any] {
+        lock.lock()
+        let g2g = glassToGlassMs.sorted()
+        let capEnc = captureDeliverMs.sorted()
+        let enc = encodeStageMs.sorted()
+        let tx = txDrainMs.sorted()
+        let net = netOneWayMs.sorted()
+        let dec = decodeStageMs.sorted()
+        let pres = presentWaitMs.sorted()
+        let gaps = interFrameMs.sorted()
+        let freezes = freezeCount
+        let frames = totalFrames
+        let idrs = recoveryIDRs
+        lock.unlock()
+
+        func pct(_ a: [Double], _ p: Double) -> Double {
+            guard !a.isEmpty else { return 0 }
+            let idx = min(a.count - 1, max(0, Int((Double(a.count - 1) * p).rounded())))
+            return (a[idx] * 100).rounded() / 100
+        }
+
+        return [
+            "frames": frames,
+            "freezes_gt_100ms": freezes,
+            "recovery_idrs": idrs,
+            "g2g_p50_ms": pct(g2g, 0.50),
+            "g2g_p95_ms": pct(g2g, 0.95),
+            "g2g_p99_ms": pct(g2g, 0.99),
+            "capture_plus_encode_p50_ms": pct(capEnc, 0.50),
+            "encode_p50_ms": pct(enc, 0.50),
+            "tx_drain_p50_ms": pct(tx, 0.50),
+            "tx_drain_p95_ms": pct(tx, 0.95),
+            "net_oneway_p50_ms": pct(net, 0.50),
+            "decode_p50_ms": pct(dec, 0.50),
+            "present_wait_p50_ms": pct(pres, 0.50),
+            "interframe_p95_ms": pct(gaps, 0.95),
+            "interframe_max_ms": gaps.last ?? 0,
+        ]
+    }
+}
+
+/// Deterministic test-content scenes captured via single-window SCContentFilter (eliminates hall-of-mirrors).
+enum BenchSceneKind: String, CaseIterable {
+    case code     // Scrolling syntax-highlighted code editor
+    case drag     // Dragging UI cards across a crisp desktop canvas
+    case video    // Procedural moving gradient + high-frequency chroma/luma noise
+    case typing   // Mostly static desktop with periodic blinking cursor + character typing
+}
+
+@MainActor
+final class BenchSceneView: NSView {
+    let scene: BenchSceneKind
+    private var tick: Int = 0
+    private var timer: Timer?
+
+    private static let sampleCodeLines: [String] = [
+        "import CryptoKit",
+        "import ScreenCaptureKit",
+        "import VideoToolbox",
+        "",
+        "final class TailLinkEngine: @unchecked Sendable {",
+        "    private let txRing: [TLTxFrameSlot] = (0..<32).map { _ in TLTxFrameSlot() }",
+        "    private var pacingRateMbps: Double = 36.0",
+        "    private var minRttMs: Double = 9999.0",
+        "",
+        "    func encodeFrame(_ pb: CVPixelBuffer, pts: CMTime, dirtyRatio: Double) {",
+        "        let wantStatic = dirtyRatio < 0.015",
+        "        let q: Double = wantStatic ? 0.92 : 0.72",
+        "        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)",
+        "        // Cauchy GF(2^8) Reed-Solomon parity protects against burst and random erasures",
+        "        TailLinkRS.shared.encode(dataPtrs: dPtrs, dataLens: dLens, parityPtrs: pPtrs, shardLen: mtu)",
+        "    }",
+        "}",
+    ]
+
+    init(frame: NSRect, scene: BenchSceneKind) {
+        self.scene = scene
+        super.init(frame: frame)
+        wantsLayer = true
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.tick &+= 1
+                self.needsDisplay = true
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let w = bounds.width
+        let h = bounds.height
+
+        switch scene {
+        case .code:
+            ctx.setFillColor(NSColor(calibratedRed: 0.10, green: 0.11, blue: 0.14, alpha: 1).cgColor)
+            ctx.fill(bounds)
+            let lineH: CGFloat = 24
+            let scrollPx = CGFloat((tick * 4) % Int(lineH * CGFloat(Self.sampleCodeLines.count)))
+            let font = NSFont.monospacedSystemFont(ofSize: 15, weight: .regular)
+            let rows = Int(h / lineH) + 3
+            for r in 0..<rows {
+                let lineIdx = (r + Int(scrollPx / lineH)) % Self.sampleCodeLines.count
+                let y = h - CGFloat(r) * lineH + (scrollPx.truncatingRemainder(dividingBy: lineH))
+                let text = String(format: "%04d  %@", r + (tick / 6), Self.sampleCodeLines[lineIdx])
+                let color: NSColor = lineIdx % 3 == 0
+                    ? NSColor(calibratedRed: 0.52, green: 0.80, blue: 0.98, alpha: 1)
+                    : (lineIdx % 3 == 1 ? NSColor(calibratedRed: 0.88, green: 0.89, blue: 0.92, alpha: 1) : NSColor(calibratedRed: 0.65, green: 0.88, blue: 0.62, alpha: 1))
+                (text as NSString).draw(at: NSPoint(x: 24, y: y), withAttributes: [.font: font, .foregroundColor: color])
+            }
+        case .drag:
+            ctx.setFillColor(NSColor(calibratedRed: 0.14, green: 0.16, blue: 0.22, alpha: 1).cgColor)
+            ctx.fill(bounds)
+            let angle = Double(tick) * 0.045
+            let cx = w * 0.5 + CGFloat(cos(angle)) * (w * 0.28)
+            let cy = h * 0.5 + CGFloat(sin(angle * 1.3)) * (h * 0.26)
+            let card = CGRect(x: cx - 220, y: cy - 140, width: 440, height: 280)
+            ctx.setFillColor(NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 1).cgColor)
+            ctx.fill(card)
+            ctx.setStrokeColor(NSColor.systemBlue.cgColor)
+            ctx.setLineWidth(3)
+            ctx.stroke(card)
+            let title = "TailDesk Drag Window Benchmark — Frame \(tick)"
+            (title as NSString).draw(
+                at: NSPoint(x: card.minX + 20, y: card.maxY - 40),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 18, weight: .semibold), .foregroundColor: NSColor.black]
+            )
+            for bar in 0..<6 {
+                let bw = CGFloat(120 + ((bar * 53 + tick * 3) % 240))
+                ctx.setFillColor(NSColor(calibratedHue: CGFloat(bar) / 6.0, saturation: 0.65, brightness: 0.85, alpha: 1).cgColor)
+                ctx.fill(CGRect(x: card.minX + 20, y: card.minY + 24 + CGFloat(bar) * 32, width: bw, height: 20))
+            }
+        case .video:
+            // High-entropy moving color tiles + scrolling bars to approximate real video bitrate
+            let cols = 16, rows = 10
+            let cw = w / CGFloat(cols), ch = h / CGFloat(rows)
+            for r in 0..<rows {
+                for c in 0..<cols {
+                    let hue = CGFloat(((c * 17 + r * 29 + tick * 5) % 360)) / 360.0
+                    let bri = 0.35 + 0.55 * CGFloat(((c * 31 ^ r * 13 ^ tick * 7) & 0x3F)) / 63.0
+                    ctx.setFillColor(NSColor(calibratedHue: hue, saturation: 0.78, brightness: bri, alpha: 1).cgColor)
+                    ctx.fill(CGRect(x: CGFloat(c) * cw, y: CGFloat(r) * ch, width: cw + 1, height: ch + 1))
+                }
+            }
+            let xBar = CGFloat((tick * 11) % Int(max(1, w)))
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fill(CGRect(x: xBar, y: 0, width: 12, height: h))
+        case .typing:
+            ctx.setFillColor(NSColor(calibratedRed: 0.11, green: 0.11, blue: 0.13, alpha: 1).cgColor)
+            ctx.fill(bounds)
+            let font = NSFont.monospacedSystemFont(ofSize: 18, weight: .regular)
+            let full = "func tailDeskTypingTest() { /* deterministic mostly-static editor workload */ }"
+            let chars = (tick / 12) % (full.count + 1)
+            let shown = String(full.prefix(chars)) + (((tick / 30) % 2 == 0) ? "▎" : " ")
+            (shown as NSString).draw(at: NSPoint(x: 40, y: h - 100), withAttributes: [.font: font, .foregroundColor: NSColor.white])
+        }
+
+        // Frame counter badge (top-left, crisp contrast)
+        let badge = String(format: "SCENE:%@  F:%06d", scene.rawValue.uppercased(), tick)
+        (badge as NSString).draw(
+            at: NSPoint(x: 16, y: 12),
+            withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .bold), .foregroundColor: NSColor.yellow]
+        )
+    }
+}
+
+@MainActor
+final class BenchSceneWindowController {
+    private var window: NSWindow?
+    private var sceneView: BenchSceneView?
+
+    var windowNumber: Int { window?.windowNumber ?? 0 }
+
+    func open(scene: BenchSceneKind) -> CGWindowID {
+        close()
+        let rect = NSRect(x: 60, y: 60, width: 1440, height: 900)
+        let win = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "TailDesk Bench Scene (\(scene.rawValue))"
+        win.isReleasedWhenClosed = false
+        let view = BenchSceneView(frame: NSRect(origin: .zero, size: rect.size), scene: scene)
+        win.contentView = view
+        win.orderFrontRegardless()
+        self.window = win
+        self.sceneView = view
+        return CGWindowID(win.windowNumber)
+    }
+
+    func close() {
+        sceneView?.stop()
+        sceneView = nil
+        window?.close()
+        window = nil
+    }
+}

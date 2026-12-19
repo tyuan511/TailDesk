@@ -1,0 +1,554 @@
+import Darwin
+import Foundation
+
+struct TailLinkConnectRequest: Codable, Sendable {
+    var protoVersion: Int = 5
+    var clientID: String
+    var clientName: String = ""
+    var clientEdPub: String = ""
+    var clientPubKey: String
+    var clientNonce: String = ""
+    var clientSig: String = ""
+    var clientUDPPort: UInt16
+    var encrypt: Bool = true
+    var features: UInt32 = 0
+
+    enum CodingKeys: String, CodingKey {
+        case protoVersion = "proto_version"
+        case clientID = "client_id"
+        case clientName = "client_name"
+        case clientEdPub = "client_ed_pub"
+        case clientPubKey = "client_pubkey"
+        case clientNonce = "client_nonce"
+        case clientSig = "client_sig"
+        case clientUDPPort = "client_udp_port"
+        case encrypt
+        case features
+    }
+
+    init(
+        protoVersion: Int = 5,
+        clientID: String,
+        clientName: String = "",
+        clientEdPub: String = "",
+        clientPubKey: String,
+        clientNonce: String = "",
+        clientSig: String = "",
+        clientUDPPort: UInt16,
+        encrypt: Bool = true,
+        features: UInt32 = 0
+    ) {
+        self.protoVersion = protoVersion
+        self.clientID = clientID
+        self.clientName = clientName
+        self.clientEdPub = clientEdPub
+        self.clientPubKey = clientPubKey
+        self.clientNonce = clientNonce
+        self.clientSig = clientSig
+        self.clientUDPPort = clientUDPPort
+        self.encrypt = encrypt
+        self.features = features
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        protoVersion = try c.decodeIfPresent(Int.self, forKey: .protoVersion) ?? 0
+        clientID = try c.decodeIfPresent(String.self, forKey: .clientID) ?? ""
+        clientName = try c.decodeIfPresent(String.self, forKey: .clientName) ?? ""
+        clientEdPub = try c.decodeIfPresent(String.self, forKey: .clientEdPub) ?? ""
+        clientPubKey = try c.decode(String.self, forKey: .clientPubKey)
+        clientNonce = try c.decodeIfPresent(String.self, forKey: .clientNonce) ?? ""
+        clientSig = try c.decodeIfPresent(String.self, forKey: .clientSig) ?? ""
+        clientUDPPort = try c.decode(UInt16.self, forKey: .clientUDPPort)
+        encrypt = try c.decodeIfPresent(Bool.self, forKey: .encrypt) ?? true
+        features = try c.decodeIfPresent(UInt32.self, forKey: .features) ?? 0
+    }
+}
+
+struct TailLinkConnectResponse: Codable, Sendable {
+    var ok: Bool
+    var protoVersion: Int = 5
+    var pairingRequired: Bool = false
+    var sessionID: String
+    var hostName: String = ""
+    var hostEdPub: String = ""
+    var hostPubKey: String
+    var hostNonce: String = ""
+    var hostSig: String = ""
+    var hostUDPPort: UInt16
+    var maxPayload: Int
+    var displays: [DisplayInfo]
+    var encrypt: Bool
+    var viaTailscale: Bool = false
+    var features: UInt32 = 0
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case protoVersion = "proto_version"
+        case pairingRequired = "pairing_required"
+        case sessionID = "session_id"
+        case hostName = "host_name"
+        case hostEdPub = "host_ed_pub"
+        case hostPubKey = "host_pubkey"
+        case hostNonce = "host_nonce"
+        case hostSig = "host_sig"
+        case hostUDPPort = "host_udp_port"
+        case maxPayload = "max_payload"
+        case displays, encrypt
+        case viaTailscale = "via_tailscale"
+        case features
+        case error
+    }
+
+    init(
+        ok: Bool,
+        protoVersion: Int = 5,
+        pairingRequired: Bool = false,
+        sessionID: String,
+        hostName: String = "",
+        hostEdPub: String = "",
+        hostPubKey: String,
+        hostNonce: String = "",
+        hostSig: String = "",
+        hostUDPPort: UInt16,
+        maxPayload: Int,
+        displays: [DisplayInfo],
+        encrypt: Bool,
+        viaTailscale: Bool = false,
+        features: UInt32 = 0,
+        error: String?
+    ) {
+        self.ok = ok
+        self.protoVersion = protoVersion
+        self.pairingRequired = pairingRequired
+        self.sessionID = sessionID
+        self.hostName = hostName
+        self.hostEdPub = hostEdPub
+        self.hostPubKey = hostPubKey
+        self.hostNonce = hostNonce
+        self.hostSig = hostSig
+        self.hostUDPPort = hostUDPPort
+        self.maxPayload = maxPayload
+        self.displays = displays
+        self.encrypt = encrypt
+        self.viaTailscale = viaTailscale
+        self.features = features
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        protoVersion = try c.decodeIfPresent(Int.self, forKey: .protoVersion) ?? 0
+        pairingRequired = try c.decodeIfPresent(Bool.self, forKey: .pairingRequired) ?? false
+        sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID) ?? ""
+        hostName = try c.decodeIfPresent(String.self, forKey: .hostName) ?? ""
+        hostEdPub = try c.decodeIfPresent(String.self, forKey: .hostEdPub) ?? ""
+        hostPubKey = try c.decodeIfPresent(String.self, forKey: .hostPubKey) ?? ""
+        hostNonce = try c.decodeIfPresent(String.self, forKey: .hostNonce) ?? ""
+        hostSig = try c.decodeIfPresent(String.self, forKey: .hostSig) ?? ""
+        hostUDPPort = try c.decodeIfPresent(UInt16.self, forKey: .hostUDPPort) ?? 0
+        maxPayload = try c.decodeIfPresent(Int.self, forKey: .maxPayload) ?? 1172
+        displays = try c.decodeIfPresent([DisplayInfo].self, forKey: .displays) ?? []
+        encrypt = try c.decodeIfPresent(Bool.self, forKey: .encrypt) ?? true
+        viaTailscale = try c.decodeIfPresent(Bool.self, forKey: .viaTailscale) ?? false
+        features = try c.decodeIfPresent(UInt32.self, forKey: .features) ?? 0
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+struct TailLinkPairInitRequest: Codable, Sendable {
+    var protoVersion: Int = 5
+    var mode: String          // "sas" (in-person 6-digit) or "code" (remote 8-char one-time code)
+    var clientName: String
+    var clientEdPub: String
+    var clientNonce: String
+    var clientSig: String
+
+    enum CodingKeys: String, CodingKey {
+        case protoVersion = "proto_version"
+        case mode
+        case clientName = "client_name"
+        case clientEdPub = "client_ed_pub"
+        case clientNonce = "client_nonce"
+        case clientSig = "client_sig"
+    }
+}
+
+struct TailLinkPairInitResponse: Codable, Sendable {
+    var ok: Bool
+    var requestID: String
+    var hostName: String
+    var hostEdPub: String
+    var hostNonce: String
+    var hostSig: String
+    var sasCode: String
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case requestID = "request_id"
+        case hostName = "host_name"
+        case hostEdPub = "host_ed_pub"
+        case hostNonce = "host_nonce"
+        case hostSig = "host_sig"
+        case sasCode = "sas_code"
+        case error
+    }
+}
+
+struct TailLinkPairCompleteRequest: Codable, Sendable {
+    var requestID: String
+    var clientEdPub: String
+    var codeProof: String?   // PBKDF2-HMAC proof when mode == "code"; nil when polling mode == "sas"
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case clientEdPub = "client_ed_pub"
+        case codeProof = "code_proof"
+    }
+}
+
+struct TailLinkPairCompleteResponse: Codable, Sendable {
+    var ok: Bool
+    var status: String       // "approved", "pending", "denied", "expired", "invalid_code"
+    var hostProof: String?
+    var hostName: String?
+    var hostEdPub: String?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, status
+        case hostProof = "host_proof"
+        case hostName = "host_name"
+        case hostEdPub = "host_ed_pub"
+        case error
+    }
+}
+
+/// Lightweight POSIX TCP HTTP/1.1 signaling server for TailLink v5.
+/// Passes BOTH `peerIP` and `localIP` (from `getpeername` / `getsockname`) to handlers.
+final class TailLinkSignalingServer: @unchecked Sendable {
+    typealias ConnectHandler = (TailLinkConnectRequest, String, String) -> TailLinkConnectResponse
+    typealias PairInitHandler = (TailLinkPairInitRequest, String, String) -> TailLinkPairInitResponse
+    typealias PairCompleteHandler = (TailLinkPairCompleteRequest, String, String) -> TailLinkPairCompleteResponse
+    typealias HealthProvider = () -> [String: Any]
+
+    private var listenFD: Int32 = -1
+    private let stopLock = NSLock()
+    private var stopped = false
+    private var acceptThread: Thread?
+    let port: UInt16
+
+    private let onHealth: HealthProvider
+    private let onConnect: ConnectHandler
+    private let onPairInit: PairInitHandler?
+    private let onPairComplete: PairCompleteHandler?
+
+    init(
+        port: UInt16,
+        onHealth: @escaping HealthProvider,
+        onConnect: @escaping ConnectHandler,
+        onPairInit: PairInitHandler? = nil,
+        onPairComplete: PairCompleteHandler? = nil
+    ) throws {
+        self.onHealth = onHealth
+        self.onConnect = onConnect
+        self.onPairInit = onPairInit
+        self.onPairComplete = onPairComplete
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else {
+            throw TailDeskError(message: L10n.t("Failed to create signaling socket", "无法创建信令 Socket"))
+        }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            let err = String(cString: strerror(errno))
+            Darwin.close(fd)
+            throw TailDeskError(message: L10n.t("Failed to bind port \(port): \(err)", "监听端口 \(port) 失败: \(err)"))
+        }
+        guard Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw TailDeskError(message: L10n.t("Failed to listen on port \(port)", "监听端口 \(port) 失败"))
+        }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: addr.sin_port)
+
+        let t = Thread { [weak self] in
+            self?.acceptLoop()
+        }
+        t.name = "com.taildesk.taillink.sig"
+        t.start()
+        self.acceptThread = t
+    }
+
+    deinit {
+        stop()
+    }
+
+    func stop() {
+        stopLock.lock()
+        if stopped {
+            stopLock.unlock()
+            return
+        }
+        stopped = true
+        let fd = listenFD
+        listenFD = -1
+        stopLock.unlock()
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+    }
+
+    private func isStopped() -> Bool {
+        stopLock.lock()
+        defer { stopLock.unlock() }
+        return stopped
+    }
+
+    private static func ipString(from addr: inout sockaddr_in) -> String {
+        var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        inet_ntop(AF_INET, &addr.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+        return String(decoding: ipBuf.prefix(while: { $0 != 0 }).map(UInt8.init), as: UTF8.self)
+    }
+
+    private func acceptLoop() {
+        while !isStopped() {
+            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let pr = Darwin.poll(&pfd, 1, 200)
+            if pr <= 0 { continue }
+
+            var peerAddr = sockaddr_in()
+            var peerLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &peerAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(listenFD, $0, &peerLen)
+                }
+            }
+            if clientFD < 0 { continue }
+
+            var localAddr = sockaddr_in()
+            var localLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &localAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(clientFD, $0, &localLen)
+                }
+            }
+            let peerIP = Self.ipString(from: &peerAddr)
+            let localIP = Self.ipString(from: &localAddr)
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleClient(fd: clientFD, peerIP: peerIP, localIP: localIP)
+            }
+        }
+    }
+
+    private func handleClient(fd: Int32, peerIP: String, localIP: String) {
+        defer { Darwin.close(fd) }
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 4, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var raw = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var headerEnd: Range<Data.Index>?
+        var contentLen = 0
+
+        while raw.count < 65536 {
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { break }
+            raw.append(contentsOf: chunk[0..<n])
+            if headerEnd == nil, let r = raw.range(of: Data("\r\n\r\n".utf8)) {
+                headerEnd = r
+                let hdrStr = String(decoding: raw[..<r.lowerBound], as: UTF8.self)
+                for line in hdrStr.split(separator: "\r\n") {
+                    if line.lowercased().hasPrefix("content-length:") {
+                        let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                        contentLen = Int(val) ?? 0
+                    }
+                }
+            }
+            if let r = headerEnd, raw.count - r.upperBound >= contentLen {
+                break
+            }
+        }
+
+        guard let r = headerEnd else { return }
+        let hdrStr = String(decoding: raw[..<r.lowerBound], as: UTF8.self)
+        let firstLine = hdrStr.split(separator: "\r\n").first ?? ""
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2 else { return }
+        let method = String(parts[0])
+        let target = String(parts[1])
+        let path = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? target
+        let bodyData = Data(raw[r.upperBound..<min(raw.count, r.upperBound + contentLen)])
+
+        if method == "GET" && path == "/health" {
+            let payload = onHealth()
+            if let json = try? JSONSerialization.data(withJSONObject: payload) {
+                sendHTTP(fd: fd, status: "200 OK", body: json)
+            } else {
+                sendHTTP(fd: fd, status: "500 Internal Server Error", body: Data("{}".utf8))
+            }
+            return
+        }
+
+        if method == "POST" && path == "/taillink/connect" {
+            guard let req = try? JSONDecoder().decode(TailLinkConnectRequest.self, from: bodyData) else {
+                sendHTTP(fd: fd, status: "400 Bad Request", body: Data(#"{"ok":false,"error":"Invalid JSON"}"#.utf8))
+                return
+            }
+            let resp = onConnect(req, peerIP, localIP)
+            let code = resp.ok ? "200 OK" : (resp.pairingRequired ? "401 Unauthorized" : "400 Bad Request")
+            let json = (try? JSONEncoder().encode(resp)) ?? Data(#"{"ok":false,"error":"Encode failed"}"#.utf8)
+            sendHTTP(fd: fd, status: code, body: json)
+            return
+        }
+
+        if method == "POST" && path == "/taillink/pair/init", let handler = onPairInit {
+            guard let req = try? JSONDecoder().decode(TailLinkPairInitRequest.self, from: bodyData) else {
+                sendHTTP(fd: fd, status: "400 Bad Request", body: Data(#"{"ok":false,"error":"Invalid JSON"}"#.utf8))
+                return
+            }
+            let resp = handler(req, peerIP, localIP)
+            let json = (try? JSONEncoder().encode(resp)) ?? Data(#"{"ok":false,"error":"Encode failed"}"#.utf8)
+            sendHTTP(fd: fd, status: resp.ok ? "200 OK" : "400 Bad Request", body: json)
+            return
+        }
+
+        if method == "POST" && path == "/taillink/pair/complete", let handler = onPairComplete {
+            guard let req = try? JSONDecoder().decode(TailLinkPairCompleteRequest.self, from: bodyData) else {
+                sendHTTP(fd: fd, status: "400 Bad Request", body: Data(#"{"ok":false,"error":"Invalid JSON"}"#.utf8))
+                return
+            }
+            let resp = handler(req, peerIP, localIP)
+            let json = (try? JSONEncoder().encode(resp)) ?? Data(#"{"ok":false,"error":"Encode failed"}"#.utf8)
+            sendHTTP(fd: fd, status: resp.ok ? "200 OK" : "403 Forbidden", body: json)
+            return
+        }
+
+        sendHTTP(fd: fd, status: "404 Not Found", body: Data(#"{"ok":false,"error":"Not found"}"#.utf8))
+    }
+
+    private func sendHTTP(fd: Int32, status: String, body: Data) {
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var full = Data(header.utf8)
+        full.append(body)
+        full.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+}
+
+enum TailLinkSignalingClient {
+    private final class ResponseBox: @unchecked Sendable {
+        var data: Data?
+        var error: Error?
+        var statusCode: Int = 0
+    }
+
+    private static func postJSON<Req: Encodable, Resp: Decodable>(
+        host: String,
+        port: UInt16,
+        path: String,
+        request: Req,
+        timeout: TimeInterval = 5.0
+    ) -> Result<(Resp, Int), TailDeskError> {
+        guard let url = URL(string: "http://\(host):\(port)\(path)") else {
+            return .failure(TailDeskError(message: L10n.t("Invalid host address", "无效的主机地址")))
+        }
+        var urlReq = URLRequest(url: url, timeoutInterval: timeout)
+        urlReq.httpMethod = "POST"
+        urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlReq.httpBody = try? JSONEncoder().encode(request)
+
+        let sem = DispatchSemaphore(value: 0)
+        let box = ResponseBox()
+
+        URLSession.shared.dataTask(with: urlReq) { data, resp, err in
+            box.data = data
+            box.error = err
+            box.statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeout + 1.0)
+
+        if let err = box.error {
+            return .failure(TailDeskError(message: err.localizedDescription))
+        }
+        guard let data = box.data else {
+            return .failure(TailDeskError(message: L10n.t("No response from host", "被控端无响应")))
+        }
+        if let decoded = try? JSONDecoder().decode(Resp.self, from: data) {
+            return .success((decoded, box.statusCode))
+        }
+        if box.statusCode == 404 {
+            return .failure(TailDeskError(message: "TAILLINK_UNSUPPORTED"))
+        }
+        return .failure(TailDeskError(message: L10n.t("Invalid signaling response (\(box.statusCode))", "信令响应无效 (\(box.statusCode))")))
+    }
+
+    static func connect(host: String, port: UInt16, request: TailLinkConnectRequest) -> Result<TailLinkConnectResponse, TailDeskError> {
+        switch postJSON(host: host, port: port, path: "/taillink/connect", request: request) as Result<(TailLinkConnectResponse, Int), TailDeskError> {
+        case .success(let (decoded, _)):
+            if decoded.ok {
+                return .success(decoded)
+            }
+            if decoded.pairingRequired {
+                return .failure(TailDeskError(message: "PAIRING_REQUIRED"))
+            }
+            return .failure(TailDeskError(message: decoded.error ?? L10n.t("Connection rejected", "连接被拒绝")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    static func pairInit(host: String, port: UInt16, request: TailLinkPairInitRequest) -> Result<TailLinkPairInitResponse, TailDeskError> {
+        switch postJSON(host: host, port: port, path: "/taillink/pair/init", request: request) as Result<(TailLinkPairInitResponse, Int), TailDeskError> {
+        case .success(let (decoded, _)):
+            return decoded.ok ? .success(decoded) : .failure(TailDeskError(message: decoded.error ?? L10n.t("Pairing init failed", "配对初始化失败")))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    static func pairComplete(host: String, port: UInt16, request: TailLinkPairCompleteRequest) -> Result<TailLinkPairCompleteResponse, TailDeskError> {
+        switch postJSON(host: host, port: port, path: "/taillink/pair/complete", request: request, timeout: 8.0) as Result<(TailLinkPairCompleteResponse, Int), TailDeskError> {
+        case .success(let (decoded, _)):
+            return .success(decoded)
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+}

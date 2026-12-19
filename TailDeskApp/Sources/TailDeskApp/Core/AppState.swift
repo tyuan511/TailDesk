@@ -33,6 +33,21 @@ final class AppState {
             savePreferences()
         }
     }
+    var transportMode: TransportMode = .tailLink {
+        didSet {
+            bridge.setPreferredMode(transportMode)
+            savePreferences()
+            if !isRestoringPreferences && isHosting {
+                startHosting()
+            }
+        }
+    }
+    var tailLinkEncrypt: Bool = true {
+        didSet {
+            bridge.setEncryptionEnabled(tailLinkEncrypt)
+            savePreferences()
+        }
+    }
     var muteHostSpeaker: Bool = false {
         didSet {
             savePreferences()
@@ -82,11 +97,13 @@ final class AppState {
     var showHUD: Bool = true
     var transientToast: String?
 
-    // Machine editing & PIN prompt
+    // Machine editing & Pairing A
     var editingMachine: MachineRecord?
     var editingDeviceID: String = ""
-    var pendingPinMachine: MachineRecord?
-    var pinErrorHint: String?
+    var pairingMachine: MachineRecord?
+    var incomingPairingRequest: PendingPairingRequest?
+    var activePairingCode: ActivePairingCode?
+    var trustedPeers: [TrustedPeerRecord] = []
 
     // Quality & encoding
     var qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
@@ -110,7 +127,8 @@ final class AppState {
 
     let frameRelay = FrameRelay()
 
-    private let bridge = TailDeskBridge()
+    private let bridge: TailDeskTransport
+    private let identity: DeviceIdentityManager
     private let capture = ScreenCaptureEngine()
     private let encoder = HEVCEncoder()
     private let decoder = HEVCDecoder()
@@ -140,17 +158,58 @@ final class AppState {
     private var userInitiatedDisconnect = false
     private var isRestoringPreferences = false
     private var desiredRemoteDisplayID: UInt32 = 0
+    private var dynamicScale: Double = 1.0
+    private var lastDynamicScaleNs: UInt64 = 0
+    private var dynamicScaleTask: Task<Void, Never>?
     private let devHostPort: UInt16?
     private let devHostIgnoreInput: Bool
+    private let benchScene: BenchSceneKind?
+    private let benchSceneWindow = BenchSceneWindowController()
+    private var benchWindowID: CGWindowID?
+    private let benchConnectTarget: (host: String, port: UInt16)?
+    private let benchDurationSec: Double
+    private let benchOutPath: String?
 
     init() {
         let args = ProcessInfo.processInfo.arguments
         if let idx = args.firstIndex(of: "--dev-host"), idx + 1 < args.count, let p = UInt16(args[idx + 1]) {
             self.devHostPort = p
             self.devHostIgnoreInput = !args.contains("--allow-input")
+            let ephemID = DeviceIdentityManager(ephemeral: true)
+            self.identity = ephemID
+            self.bridge = TailDeskTransport(identity: ephemID, trustStore: TrustedPeerStore(storageKey: nil))
         } else {
             self.devHostPort = nil
             self.devHostIgnoreInput = false
+            self.identity = DeviceIdentityManager.shared
+            self.bridge = TailDeskTransport(identity: .shared, trustStore: .shared)
+        }
+        if let idx = args.firstIndex(of: "--scene"), idx + 1 < args.count {
+            self.benchScene = BenchSceneKind(rawValue: args[idx + 1].lowercased())
+        } else {
+            self.benchScene = nil
+        }
+        if let idx = args.firstIndex(of: "--bench-connect"), idx + 1 < args.count {
+            let parts = args[idx + 1].split(separator: ":")
+            if parts.count == 2, let p = UInt16(parts[1]) {
+                self.benchConnectTarget = (String(parts[0]), p)
+            } else if let p = UInt16(args[idx + 1]) {
+                self.benchConnectTarget = ("127.0.0.1", p)
+            } else {
+                self.benchConnectTarget = nil
+            }
+        } else {
+            self.benchConnectTarget = nil
+        }
+        if let idx = args.firstIndex(of: "--bench-duration"), idx + 1 < args.count, let d = Double(args[idx + 1]) {
+            self.benchDurationSec = max(3.0, d)
+        } else {
+            self.benchDurationSec = 15.0
+        }
+        if let idx = args.firstIndex(of: "--bench-out"), idx + 1 < args.count {
+            self.benchOutPath = args[idx + 1]
+        } else {
+            self.benchOutPath = nil
         }
 
         let caps = encoder.probedCapabilities
@@ -161,16 +220,18 @@ final class AppState {
         let prefs = PreferencesStore.load()
         isRestoringPreferences = true
         if let devPort = devHostPort {
-            deviceID = "dev-host-\(devPort)"
+            deviceID = identity.deviceID
             hostPort = devPort
             hostPin = ""
             autoStartHost = true
+            bridge.setAllowLoopbackAutoPair(true)
         } else {
-            deviceID = prefs.deviceID
+            deviceID = identity.deviceID
             hostPort = prefs.hostPort
-            hostPin = prefs.hostPin
+            hostPin = ""
             autoStartHost = prefs.autoStartHost
         }
+        trustedPeers = TrustedPeerStore.shared.allPeers()
         preventSleepWhileHosting = prefs.preventSleepWhileHosting
         localCursorEnabled = prefs.localCursorEnabled
         clipboardSyncEnabled = prefs.clipboardSyncEnabled
@@ -179,6 +240,10 @@ final class AppState {
         autoLockOnDisconnect = prefs.autoLockOnDisconnect
         language = prefs.language
         AppLanguageObserver.shared.apply(prefs.language)
+        transportMode = prefs.transportMode
+        tailLinkEncrypt = prefs.tailLinkEncrypt
+        bridge.setPreferredMode(transportMode)
+        bridge.setEncryptionEnabled(tailLinkEncrypt)
         qualityConfig = prefs.qualityConfig
         clipboardSync.enabled = clipboardSyncEnabled
         audioPlayer.setMuted(!audioEnabled)
@@ -201,11 +266,17 @@ final class AppState {
         }
 
         Task {
+            if let scene = self.benchScene {
+                self.benchWindowID = self.benchSceneWindow.open(scene: scene)
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
             await refreshLocalDisplays()
-            if self.autoStartHost && !self.isHosting {
+            if self.benchConnectTarget == nil && self.autoStartHost && !self.isHosting {
                 self.startHosting()
             }
-            if self.devHostPort == nil {
+            if let target = self.benchConnectTarget {
+                self.runAutomatedBenchClient(host: target.host, port: target.port)
+            } else if self.devHostPort == nil {
                 await refreshTailscaleAndProbes()
                 self.startAutoDiscoveryLoop()
             }
@@ -228,6 +299,8 @@ final class AppState {
             muteHostSpeaker: muteHostSpeaker,
             autoLockOnDisconnect: autoLockOnDisconnect,
             language: language,
+            transportMode: transportMode,
+            tailLinkEncrypt: tailLinkEncrypt,
             qualityConfig: qualityConfig
         ))
     }
@@ -283,6 +356,7 @@ final class AppState {
         bridge.onState = { [weak self] state, msg in
             Task { @MainActor in
                 guard let self else { return }
+                let wasConnected = (self.sessionState == "connected")
                 self.sessionState = state
                 self.sessionMessage = msg
                 self.appendLog("[\(state)] \(msg)")
@@ -314,7 +388,7 @@ final class AppState {
                             self.selectRemoteDisplay(self.desiredRemoteDisplayID)
                         }
                     }
-                } else if state == "disconnected" {
+                } else if state == "disconnected" || (state == "listening" && wasConnected) {
                     self.clipboardSync.stop()
                     self.cursorMonitor.stop()
                     self.stopKeepalive()
@@ -327,6 +401,8 @@ final class AppState {
                         self.hostPrivacyActive = false
                         self.injector.releaseAll()
                         self.captureTask?.cancel()
+                        self.resetDynamicScale()
+                        self.encoder.invalidate()
                         await self.capture.stop()
                         if self.autoLockOnDisconnect {
                             PrivacyShield.lockHostScreen()
@@ -345,18 +421,37 @@ final class AppState {
         }
 
         bridge.onKeyframeReq = { [weak self] in
-            self?.encoder.requestKeyframe()
+            self?.encoder.requestLTRRefresh()
+        }
+
+        bridge.onLTRAck = { [weak self] tok in
+            self?.encoder.acknowledgeLTR(token: tok)
+        }
+
+        bridge.onRefreshReq = { [weak self] in
+            self?.encoder.requestLTRRefresh()
+        }
+
+        bridge.onFrameLost = { [weak self] in
+            self?.decoder.enterRecoveryWait()
         }
 
         bridge.onBitrateUpdate = { [weak self] update in
-            self?.encoder.updateBitrate(mbps: update.targetBitrateMbps, fps: update.targetFps)
+            let congested = update.reason == "congestion_drain" || update.reason == "rtt_queue"
+            self?.encoder.updateBitrate(mbps: update.targetBitrateMbps, fps: update.targetFps, congested: congested)
             Task { @MainActor in
-                self?.lastBitrateUpdate = update
+                guard let self else { return }
+                self.lastBitrateUpdate = update
+                self.evaluateDynamicResolution(targetMbps: update.targetBitrateMbps)
             }
         }
 
         bridge.onVideoFrame = { [weak self] data, _, ptsUs in
             self?.decoder.decode(annexB: data, ptsUs: ptsUs)
+        }
+        bridge.onVideoFrameWithMeta = { [weak self] data, isKF, ptsUs, ltrToken, timing in
+            if ltrToken != 0 { self?.bridge.sendLTRAck(token: ltrToken) }
+            self?.decoder.decode(annexB: data, ptsUs: ptsUs, isKeyframe: isKF, ltrToken: ltrToken, timing: timing)
         }
 
         bridge.onControlJSON = { [weak self] json in
@@ -384,8 +479,21 @@ final class AppState {
             }
         }
 
-        capture.onPixelBuffer = { [weak self] pb, pts in
-            self?.encoder.encode(pixelBuffer: pb, pts: pts)
+        bridge.onPairingRequest = { [weak self] req in
+            Task { @MainActor in
+                self?.incomingPairingRequest = req
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+
+        bridge.onTrustedPeersChanged = { [weak self] in
+            Task { @MainActor in
+                self?.refreshTrustedPeers()
+            }
+        }
+
+        capture.onPixelBuffer = { [weak self] pb, pts, dirtyRatio, displayTimeNs in
+            self?.encoder.encode(pixelBuffer: pb, pts: pts, dirtyRatio: dirtyRatio, displayTimeNs: displayTimeNs)
         }
 
         capture.onAudioBuffer = { [weak self] sb in
@@ -403,8 +511,8 @@ final class AppState {
             }
         }
 
-        encoder.onEncodedFrame = { [weak self] data, isKF, ptsUs, encMs in
-            self?.bridge.sendHEVCFrame(data, ptsUs: ptsUs, isKeyframe: isKF)
+        encoder.onEncodedFrame = { [weak self] data, isKF, isDroppable, ltrToken, ptsUs, encMs, timing in
+            self?.bridge.sendHEVCFrame(data, ptsUs: ptsUs, isKeyframe: isKF, isDroppable: isDroppable, ltrToken: ltrToken, timing: timing)
             Task { @MainActor in
                 guard let self else { return }
                 self.encodeMsWindow = self.encodeMsWindow == 0 ? encMs : (self.encodeMsWindow * 0.8 + encMs * 0.2)
@@ -429,8 +537,8 @@ final class AppState {
             }
         }
 
-        decoder.onDecodedFrame = { [weak self] pb, _, decMs in
-            self?.frameRelay.render(pb)
+        decoder.onDecodedFrame = { [weak self] pb, _, decMs, timing in
+            self?.frameRelay.render(pb, timing: timing)
             Task { @MainActor in
                 guard let self else { return }
                 self.decodeMsWindow = self.decodeMsWindow == 0 ? decMs : (self.decodeMsWindow * 0.8 + decMs * 0.2)
@@ -762,6 +870,7 @@ final class AppState {
 
     func stopHosting() {
         captureTask?.cancel()
+        resetDynamicScale()
         cursorMonitor.stop()
         clipboardSync.stop()
         lanDiscovery.stopAdvertising()
@@ -789,6 +898,7 @@ final class AppState {
         guard isHostRoleActive else { return }
         bridge.sendControlJSON("{\"type\":\"bye\"}")
         captureTask?.cancel()
+        resetDynamicScale()
         cursorMonitor.stop()
         clipboardSync.stop()
         privacyShield.hide()
@@ -803,8 +913,58 @@ final class AppState {
         appendLog(L10n.t("Disconnected remote control session", "已主动断开远端控制连接"))
     }
 
+    private func resetDynamicScale() {
+        dynamicScaleTask?.cancel()
+        dynamicScaleTask = nil
+        dynamicScale = 1.0
+        lastDynamicScaleNs = 0
+        AudioAACELDEncoder.shared.reset()
+    }
+
+    private func evaluateDynamicResolution(targetMbps: Double) {
+        guard isHostRoleActive, sessionState == "connected", qualityConfig.preset == .auto else { return }
+        let desiredScale: Double
+        if targetMbps < 7.0 {
+            desiredScale = 0.55
+        } else if targetMbps < 13.5 {
+            desiredScale = 0.75
+        } else if targetMbps >= 16.5 {
+            desiredScale = 1.0
+        } else {
+            return
+        }
+        guard abs(desiredScale - dynamicScale) > 0.01 else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let isDowngrade = desiredScale < dynamicScale
+        let cooldownNs: UInt64 = isDowngrade ? 2_500_000_000 : 4_500_000_000
+        if lastDynamicScaleNs != 0 && nowNs &- lastDynamicScaleNs < cooldownNs {
+            return
+        }
+        dynamicScale = desiredScale
+        lastDynamicScaleNs = nowNs
+
+        var scaledCfg = qualityConfig
+        scaledCfg.scale = min(qualityConfig.scale, desiredScale)
+        let use10 = scaledCfg.prefer10bit && codecStatus.supports10Bit
+        let hideCursor = hostHideCursor
+        dynamicScaleTask?.cancel()
+        dynamicScaleTask = Task { [weak self] in
+            guard let self else { return }
+            if let dims = await self.capture.updateConfig(config: scaledCfg, use10Bit: use10, showsCursor: !hideCursor) {
+                guard !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
+                self.encoder.configure(width: dims.width, height: dims.height, config: scaledCfg)
+                let pct = Int((desiredScale * 100).rounded())
+                self.appendLog(L10n.t(
+                    "Auto resolution ladder -> \(pct)% (\(dims.width)×\(dims.height) @ \(String(format: "%.1f", targetMbps)) Mbps)",
+                    "自适应分辨率档位 -> \(pct)% (\(dims.width)×\(dims.height) @ \(String(format: "%.1f", targetMbps)) Mbps)"
+                ))
+            }
+        }
+    }
+
     private func startHostCaptureIfNeeded() {
         captureTask?.cancel()
+        resetDynamicScale()
         let displayID = hostActiveDisplayID
         let cfg = qualityConfig
         let hideCursor = hostHideCursor
@@ -812,7 +972,18 @@ final class AppState {
             do {
                 await refreshLocalDisplays()
                 let use10 = cfg.prefer10bit && codecStatus.supports10Bit
-                let dims = try await capture.start(displayID: displayID, config: cfg, use10Bit: use10, showsCursor: !hideCursor, capturesAudio: true)
+                let dims = try await capture.start(
+                    displayID: displayID,
+                    config: cfg,
+                    use10Bit: use10,
+                    showsCursor: !hideCursor,
+                    capturesAudio: benchWindowID == nil,
+                    targetWindowID: benchWindowID
+                )
+                guard !Task.isCancelled, isHostRoleActive, sessionState == "connected" else {
+                    await capture.stop()
+                    return
+                }
                 injector.activeDisplayID = displayID
                 encoder.configure(width: dims.width, height: dims.height, config: cfg)
                 encoder.requestKeyframe()
@@ -847,16 +1018,114 @@ final class AppState {
         }
     }
 
+    private func runAutomatedBenchClient(host: String, port: UInt16) {
+        let machine = MachineRecord(
+            id: "bench-\(host)-\(port)",
+            name: "Bench \(host):\(port)",
+            host: host,
+            port: port,
+            pin: "",
+            notes: "local-bench",
+            lastConnectedAt: nil
+        )
+        let sid = "bench-\(port)"
+        openRemoteSession(for: machine, sessionID: sid)
+        let duration = benchDurationSec
+        let outPath = benchOutPath
+        Task { @MainActor [weak self] in
+            // Warmup 2s before resetting metrics so initial handshake/IDR settles
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let freshCollector = BenchMetricsCollector()
+            if let sess = self?.sessions[sid] {
+                sess.frameRelay.onFramePresented = { st in freshCollector.recordPresented(st) }
+            }
+            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+            let summary = freshCollector.summaryDict()
+            if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                if let outPath {
+                    try? str.write(toFile: outPath, atomically: true, encoding: .utf8)
+                } else {
+                    print(str)
+                    fflush(stdout)
+                }
+            }
+            self?.sessions[sid]?.disconnect()
+            self?.sessions.removeValue(forKey: sid)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            exit(0)
+        }
+    }
+
+    // MARK: - Pairing A & Trusted Devices
+
+    func refreshTrustedPeers() {
+        trustedPeers = TrustedPeerStore.shared.allPeers()
+        activePairingCode = bridge.currentPairingCode()
+    }
+
+    func revokeTrustedPeer(_ peer: TrustedPeerRecord) {
+        TrustedPeerStore.shared.revoke(deviceID: peer.deviceID)
+        refreshTrustedPeers()
+        showToast(L10n.t("Removed trusted device \(peer.name)", "已移除受信任设备 \(peer.name)"))
+    }
+
+    func generateHostPairingCode() {
+        activePairingCode = bridge.generatePairingCode()
+    }
+
+    func clearHostPairingCode() {
+        bridge.clearPairingCode()
+        activePairingCode = nil
+    }
+
+    func respondToIncomingPairing(allow: Bool) {
+        guard let req = incomingPairingRequest else { return }
+        incomingPairingRequest = nil
+        bridge.approvePairing(requestID: req.id, allow: allow)
+        refreshTrustedPeers()
+        appendLog(allow
+            ? L10n.t("Approved pairing for \(req.clientName) (\(req.clientDeviceID))", "已批准 \(req.clientName) (\(req.clientDeviceID)) 的配对请求")
+            : L10n.t("Denied pairing for \(req.clientName)", "已拒绝 \(req.clientName) 的配对请求"))
+    }
+
+    func startClientPairing(host: String, port: UInt16, mode: String) async -> Result<(requestID: String, sasCode: String, hostName: String, hostEdPub: String, clientNonce: String, hostNonce: String, transcript: Data), TailDeskError> {
+        let br = bridge
+        return await Task.detached {
+            br.startPairing(host: host, port: port, mode: mode)
+        }.value
+    }
+
+    func completeClientPairing(
+        host: String,
+        port: UInt16,
+        requestID: String,
+        hostName: String,
+        hostEdPub: String,
+        clientNonce: String,
+        hostNonce: String,
+        transcript: Data,
+        pairingCode: String?
+    ) async -> Result<String, TailDeskError> {
+        let br = bridge
+        let res = await Task.detached {
+            br.completePairing(
+                host: host, port: port, requestID: requestID, hostName: hostName,
+                hostEdPub: hostEdPub, clientNonce: clientNonce, hostNonce: hostNonce,
+                transcript: transcript, pairingCode: pairingCode
+            )
+        }.value
+        if case .success("approved") = res {
+            refreshTrustedPeers()
+        }
+        return res
+    }
+
     // MARK: - Client Mode
 
     func requestConnect(to entry: DiscoveredHostEntry) {
         if sessions[entry.id] != nil {
             sessionOpenRequest = SessionOpenRequest(sessionID: entry.id)
-            return
-        }
-        if entry.pinRequired && entry.machine.pin.isEmpty {
-            pinErrorHint = nil
-            pendingPinMachine = entry.machine
             return
         }
         connectingHostKey = entry.id
@@ -869,24 +1138,6 @@ final class AppState {
             sessionOpenRequest = SessionOpenRequest(sessionID: sid)
             return
         }
-        if probeResults[machine.id]?.health?.pinRequired == true && machine.pin.isEmpty {
-            pinErrorHint = nil
-            pendingPinMachine = machine
-            return
-        }
-        connectingHostKey = sid
-        openRemoteSession(for: machine, sessionID: sid)
-    }
-
-    func submitPin(_ pin: String, saveToMachine: Bool) {
-        guard var machine = pendingPinMachine else { return }
-        pendingPinMachine = nil
-        pinErrorHint = nil
-        machine.pin = pin
-        if saveToMachine {
-            updateMachine(machine)
-        }
-        let sid = "\(machine.host):\(machine.port)"
         connectingHostKey = sid
         openRemoteSession(for: machine, sessionID: sid)
     }
@@ -912,7 +1163,9 @@ final class AppState {
             initialQuality: qualityConfig,
             localCursorEnabled: localCursorEnabled,
             clipboardSyncEnabled: clipboardSyncEnabled,
-            audioEnabled: audioEnabled
+            audioEnabled: audioEnabled,
+            transportMode: transportMode,
+            tailLinkEncrypt: tailLinkEncrypt
         )
         session.onLog = { [weak self] line in
             self?.appendLog(line)
@@ -939,11 +1192,8 @@ final class AppState {
             case .failure(let err):
                 self.sessions.removeValue(forKey: sid)
                 self.isViewingRemote = !self.sessions.isEmpty
-                let lower = err.message.lowercased()
-                let isPinError = lower.contains("pin") || lower.contains("401") || lower.contains("unauthorized") || lower.contains("口令") || lower.contains("密码")
-                if isPinError {
-                    self.pinErrorHint = L10n.t("Invalid PIN. Please try again.", "PIN 验证失败，请重新输入")
-                    self.pendingPinMachine = machine
+                if err.message == "PAIRING_REQUIRED" {
+                    self.pairingMachine = machine
                 } else {
                     self.errorBanner = L10n.t("Failed to connect to \(machine.name): \(err)", "连接 \(machine.name) 失败: \(err)")
                 }
@@ -1005,12 +1255,9 @@ final class AppState {
                 appendLog(isReconnect ? L10n.t("Reconnecting WebRTC session to \(machine.name)…", "正在重建与 \(machine.name) 的 WebRTC 会话…") : L10n.t("Starting WebRTC session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 WebRTC 会话"))
             case .failure(let err):
                 connectingHostKey = nil
-                let lower = err.message.lowercased()
-                let isPinError = lower.contains("pin") || lower.contains("401") || lower.contains("unauthorized") || lower.contains("口令") || lower.contains("密码")
-                if isPinError && !isReconnect {
+                if err.message == "PAIRING_REQUIRED" && !isReconnect {
                     isViewingRemote = false
-                    pinErrorHint = L10n.t("Invalid PIN. Please try again.", "PIN 验证失败，请重新输入")
-                    pendingPinMachine = machine
+                    pairingMachine = machine
                     return
                 }
                 if isReconnect && isViewingRemote {
@@ -1125,6 +1372,9 @@ final class AppState {
 
     func applyQualityConfig(_ cfg: QualityConfig) {
         qualityConfig = cfg
+        dynamicScaleTask?.cancel()
+        dynamicScale = 1.0
+        lastDynamicScaleNs = 0
         savePreferences()
         bridge.setQuality(cfg)
         if isHostRoleActive && sessionState == "connected" {

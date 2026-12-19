@@ -58,8 +58,8 @@ struct MainContentView: View {
             }
         }
         .sheet(isPresented: $showAddSheet) {
-            MachineFormSheet(title: L10n.t("Add Device", "手动添加设备")) { name, host, port, pin, notes in
-                state.addMachine(name: name, host: host, port: port, pin: pin, notes: notes)
+            MachineFormSheet(title: L10n.t("Add Device", "手动添加设备")) { name, host, port, notes in
+                state.addMachine(name: name, host: host, port: port, pin: "", notes: notes)
             }
         }
         .sheet(item: $state.editingMachine) { machine in
@@ -68,29 +68,30 @@ struct MainContentView: View {
                 initialName: machine.name,
                 initialHost: machine.host,
                 initialPort: machine.port,
-                initialPin: machine.pin,
                 initialNotes: machine.notes
-            ) { name, host, port, pin, notes in
+            ) { name, host, port, notes in
                 var updated = machine
                 updated.name = name.isEmpty ? host : name
                 updated.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
                 updated.port = port
-                updated.pin = pin
+                updated.pin = ""
                 updated.notes = notes
                 state.updateMachine(updated)
             }
         }
-        .sheet(item: $state.pendingPinMachine) { machine in
-            PinPromptSheet(
-                machineName: machine.name,
-                errorHint: state.pinErrorHint,
-                onCancel: {
-                    state.pendingPinMachine = nil
-                    state.pinErrorHint = nil
-                },
-                onSubmit: { pin, save in
-                    state.submitPin(pin, saveToMachine: save)
-                }
+        .sheet(item: $state.pairingMachine) { machine in
+            ClientPairingSheet(state: state, machine: machine) {
+                state.pairingMachine = nil
+                state.requestConnect(to: machine)
+            } onCancel: {
+                state.pairingMachine = nil
+            }
+        }
+        .sheet(item: $state.incomingPairingRequest) { req in
+            IncomingPairingSheet(
+                request: req,
+                onDeny: { state.respondToIncomingPairing(allow: false) },
+                onAllow: { state.respondToIncomingPairing(allow: true) }
             )
         }
         .overlay(alignment: .bottom) {
@@ -433,11 +434,6 @@ private struct DeviceCard: View {
                             Text(entry.name)
                                 .font(.headline)
                                 .lineLimit(1)
-                            if entry.pinRequired {
-                                HugeIconView(entry.machine.pin.isEmpty ? .lock : .unlock, size: 12)
-                                    .foregroundStyle(entry.machine.pin.isEmpty ? Color.secondary : Color.green)
-                                    .help(entry.machine.pin.isEmpty ? L10n.t("PIN required", "需要 PIN") : L10n.t("PIN saved", "已记住 PIN"))
-                            }
                         }
                         Text("\(entry.host) · \(L10n.sourceLabel(for: entry.source))")
                             .font(.caption)
@@ -500,25 +496,22 @@ private struct MachineFormSheet: View {
     @State private var name: String
     @State private var host: String
     @State private var port: UInt16
-    @State private var pin: String
     @State private var notes: String
 
-    var onSave: (String, String, UInt16, String, String) -> Void
+    var onSave: (String, String, UInt16, String) -> Void
 
     init(
         title: String,
         initialName: String = "",
         initialHost: String = "",
         initialPort: UInt16 = 7788,
-        initialPin: String = "",
         initialNotes: String = "",
-        onSave: @escaping (String, String, UInt16, String, String) -> Void
+        onSave: @escaping (String, String, UInt16, String) -> Void
     ) {
         self.title = title
         self._name = State(initialValue: initialName)
         self._host = State(initialValue: initialHost)
         self._port = State(initialValue: initialPort)
-        self._pin = State(initialValue: initialPin)
         self._notes = State(initialValue: initialNotes)
         self.onSave = onSave
     }
@@ -531,7 +524,6 @@ private struct MachineFormSheet: View {
                 TextField(L10n.t("Name", "名称"), text: $name, prompt: Text(L10n.t("e.g. Mac mini", "例如 Mac mini")))
                 TextField(L10n.t("IP / Hostname", "IP / 主机名"), text: $host, prompt: Text(L10n.t("LAN or Tailscale IP", "192.168.x.x 或 Tailscale IP")))
                 TextField(L10n.t("Port", "端口"), value: $port, format: .number.grouping(.never))
-                SecureField("PIN", text: $pin, prompt: Text(L10n.t("Optional", "可选")))
                 TextField(L10n.t("Notes", "备注"), text: $notes)
             }
             .formStyle(.grouped)
@@ -541,7 +533,7 @@ private struct MachineFormSheet: View {
                 Button(L10n.t("Cancel", "取消")) { dismiss() }
                     .buttonStyle(.glass)
                 Button(L10n.t("Save", "保存")) {
-                    onSave(name, host, port, pin, notes)
+                    onSave(name, host, port, notes)
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)
@@ -553,44 +545,217 @@ private struct MachineFormSheet: View {
     }
 }
 
-private struct PinPromptSheet: View {
-    let machineName: String
-    let errorHint: String?
-    var onCancel: () -> Void
-    var onSubmit: (String, Bool) -> Void
-
-    @State private var pin = ""
-    @State private var saveToMachine = true
+private struct IncomingPairingSheet: View {
+    let request: PendingPairingRequest
+    var onDeny: () -> Void
+    var onAllow: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(L10n.t("Enter Connection PIN", "输入连接 PIN"))
+            Text(L10n.t("Pairing Request", "设备配对请求"))
                 .font(.title2.weight(.bold))
-            Text(L10n.t("\"\(machineName)\" requires a connection PIN.", "「\(machineName)」需要验证连接口令。"))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            if let errorHint {
-                Text(errorHint)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-            SecureField(L10n.t("PIN", "PIN 口令"), text: $pin)
-                .textFieldStyle(.roundedBorder)
-            Toggle(L10n.t("Remember PIN for this device", "记住该设备的 PIN"), isOn: $saveToMachine)
-                .toggleStyle(.checkbox)
+            Text(L10n.t(
+                "\"\(request.clientName)\" (\(request.clientDeviceID)) wants to pair with this Mac. Confirm the 6-digit code matches on both screens:",
+                "「\(request.clientName)」(\(request.clientDeviceID)) 请求与此 Mac 配对。请确认两台设备屏幕上显示的 6 位校验码一致："
+            ))
+            .font(.callout)
+            .foregroundStyle(.secondary)
 
             HStack {
                 Spacer()
-                Button(L10n.t("Cancel", "取消"), action: onCancel)
+                Text(request.sasCode)
+                    .font(.system(size: 32, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                Spacer()
+            }
+
+            HStack {
+                Spacer()
+                Button(L10n.t("Deny", "拒绝"), action: onDeny)
                     .buttonStyle(.glass)
-                Button(L10n.t("Connect", "连接")) {
-                    onSubmit(pin, saveToMachine)
-                }
-                .buttonStyle(.glassProminent)
-                .disabled(pin.isEmpty)
+                Button(L10n.t("Allow & Trust", "允许并信任"), action: onAllow)
+                    .buttonStyle(.glassProminent)
             }
         }
-        .padding(20)
-        .frame(width: 360)
+        .padding(22)
+        .frame(width: 400)
+    }
+}
+
+private struct ClientPairingSheet: View {
+    @Bindable var state: AppState
+    let machine: MachineRecord
+    var onPaired: () -> Void
+    var onCancel: () -> Void
+
+    @State private var mode: String = "sas" // "sas" or "code"
+    @State private var sasCode: String = ""
+    @State private var pairingCodeInput: String = ""
+    @State private var statusText: String = ""
+    @State private var errorText: String?
+    @State private var busy = false
+    @State private var pollTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(L10n.t("Pair with \(machine.name)", "配对设备：\(machine.name)"))
+                .font(.title2.weight(.bold))
+
+            Picker("", selection: $mode) {
+                Text(L10n.t("In-Person (6-Digit Code)", "当面配对 (6 位校验码)")).tag("sas")
+                Text(L10n.t("One-Time Code", "一次性配对码")).tag("code")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if mode == "sas" {
+                Text(L10n.t(
+                    "Confirm this 6-digit code matches the popup on \"\(machine.name)\", then click Allow on the host.",
+                    "请核对下方 6 位校验码与「\(machine.name)」弹窗一致，然后在被控端点击「允许并信任」。"
+                ))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+                HStack {
+                    Spacer()
+                    if sasCode.isEmpty {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text(sasCode)
+                            .font(.system(size: 32, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .background(.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    Spacer()
+                }
+                if !statusText.isEmpty {
+                    Text(statusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(L10n.t(
+                    "Enter the 8-character one-time code generated in Settings on \"\(machine.name)\".",
+                    "请输入在「\(machine.name)」设置中生成的 8 位一次性配对码。"
+                ))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+                TextField("XXXX-XXXX", text: $pairingCodeInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.title3.monospaced())
+            }
+
+            if let errorText {
+                Text(errorText)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack {
+                Spacer()
+                Button(L10n.t("Cancel", "取消")) {
+                    pollTask?.cancel()
+                    onCancel()
+                }
+                .buttonStyle(.glass)
+
+                if mode == "code" {
+                    Button(L10n.t("Pair & Connect", "配对并连接")) {
+                        submitCodePairing()
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(busy || TailLinkSecurity.normalizePairingCode(pairingCodeInput).count < 8)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 420)
+        .onAppear { startSASFlow() }
+        .onChange(of: mode) { _, newMode in
+            errorText = nil
+            if newMode == "sas" {
+                startSASFlow()
+            } else {
+                pollTask?.cancel()
+            }
+        }
+        .onDisappear { pollTask?.cancel() }
+    }
+
+    private func startSASFlow() {
+        pollTask?.cancel()
+        sasCode = ""
+        errorText = nil
+        statusText = L10n.t("Requesting verification code…", "正在请求校验码…")
+        pollTask = Task {
+            let initRes = await state.startClientPairing(host: machine.host, port: machine.port, mode: "sas")
+            guard !Task.isCancelled else { return }
+            switch initRes {
+            case .failure(let err):
+                errorText = err.message
+                statusText = ""
+            case .success(let info):
+                sasCode = info.sasCode
+                statusText = L10n.t("Waiting for approval on host…", "等待被控端确认…")
+                for _ in 0..<60 {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    let pollRes = await state.completeClientPairing(
+                        host: machine.host, port: machine.port, requestID: info.requestID,
+                        hostName: info.hostName, hostEdPub: info.hostEdPub,
+                        clientNonce: info.clientNonce, hostNonce: info.hostNonce,
+                        transcript: info.transcript, pairingCode: nil
+                    )
+                    switch pollRes {
+                    case .success("approved"):
+                        onPaired()
+                        return
+                    case .success("pending"):
+                        continue
+                    case .success(let st):
+                        errorText = L10n.t("Pairing failed (\(st))", "配对未通过 (\(st))")
+                        return
+                    case .failure(let err):
+                        errorText = err.message
+                        return
+                    }
+                }
+                errorText = L10n.t("Pairing timed out", "配对超时，请重试")
+            }
+        }
+    }
+
+    private func submitCodePairing() {
+        busy = true
+        errorText = nil
+        let code = pairingCodeInput
+        Task {
+            defer { busy = false }
+            let initRes = await state.startClientPairing(host: machine.host, port: machine.port, mode: "code")
+            switch initRes {
+            case .failure(let err):
+                errorText = err.message
+            case .success(let info):
+                let compRes = await state.completeClientPairing(
+                    host: machine.host, port: machine.port, requestID: info.requestID,
+                    hostName: info.hostName, hostEdPub: info.hostEdPub,
+                    clientNonce: info.clientNonce, hostNonce: info.hostNonce,
+                    transcript: info.transcript, pairingCode: code
+                )
+                switch compRes {
+                case .success("approved"):
+                    onPaired()
+                case .success(let st):
+                    errorText = L10n.t("Pairing failed (\(st))", "配对未通过 (\(st))")
+                case .failure(let err):
+                    errorText = err.message
+                }
+            }
+        }
     }
 }

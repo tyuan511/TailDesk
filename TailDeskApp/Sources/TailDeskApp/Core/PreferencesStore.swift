@@ -15,13 +15,16 @@ struct AppPreferences: Codable, Sendable {
     var muteHostSpeaker: Bool = false
     var autoLockOnDisconnect: Bool = false
     var language: AppLanguage = .system
+    var transportMode: TransportMode = .tailLink
+    var tailLinkEncrypt: Bool = true
     var qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
 
     enum CodingKeys: String, CodingKey {
         case deviceID, trustedDevices
         case hostPort, hostPin, autoStartHost, preventSleepWhileHosting
         case localCursorEnabled, clipboardSyncEnabled, wifiPacing
-        case audioEnabled, muteHostSpeaker, autoLockOnDisconnect, language, qualityConfig
+        case audioEnabled, muteHostSpeaker, autoLockOnDisconnect, language
+        case transportMode, tailLinkEncrypt, qualityConfig
     }
 
     init(
@@ -38,6 +41,8 @@ struct AppPreferences: Codable, Sendable {
         muteHostSpeaker: Bool = false,
         autoLockOnDisconnect: Bool = false,
         language: AppLanguage = .system,
+        transportMode: TransportMode = .tailLink,
+        tailLinkEncrypt: Bool = true,
         qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
     ) {
         self.deviceID = deviceID
@@ -53,6 +58,8 @@ struct AppPreferences: Codable, Sendable {
         self.muteHostSpeaker = muteHostSpeaker
         self.autoLockOnDisconnect = autoLockOnDisconnect
         self.language = language
+        self.transportMode = transportMode
+        self.tailLinkEncrypt = tailLinkEncrypt
         self.qualityConfig = qualityConfig
     }
 
@@ -71,6 +78,8 @@ struct AppPreferences: Codable, Sendable {
         muteHostSpeaker = try c.decodeIfPresent(Bool.self, forKey: .muteHostSpeaker) ?? false
         autoLockOnDisconnect = try c.decodeIfPresent(Bool.self, forKey: .autoLockOnDisconnect) ?? false
         language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
+        transportMode = try c.decodeIfPresent(TransportMode.self, forKey: .transportMode) ?? .tailLink
+        tailLinkEncrypt = try c.decodeIfPresent(Bool.self, forKey: .tailLinkEncrypt) ?? true
         qualityConfig = try c.decodeIfPresent(QualityConfig.self, forKey: .qualityConfig) ?? QualityPreset.auto.defaultConfig()
     }
 }

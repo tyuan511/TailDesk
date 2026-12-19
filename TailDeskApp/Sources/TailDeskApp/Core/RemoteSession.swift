@@ -12,6 +12,7 @@ final class RemoteSession: Identifiable {
     let id: String
     let machine: MachineRecord
     let frameRelay = FrameRelay()
+    let benchMetrics = BenchMetricsCollector()
 
     var sessionState: String = "connecting"
     var sessionMessage: String = L10n.t("Connecting…", "正在建立连接…")
@@ -44,7 +45,7 @@ final class RemoteSession: Identifiable {
     var onPinRequired: ((MachineRecord, String?) -> Void)?
     var onClosed: ((String) -> Void)?
 
-    private let bridge = TailDeskBridge()
+    private let bridge = TailDeskTransport()
     private let decoder = HEVCDecoder()
     private let audioPlayer = AudioPlayerEngine()
     private let clipboardSync = ClipboardSync()
@@ -69,7 +70,9 @@ final class RemoteSession: Identifiable {
         initialQuality: QualityConfig,
         localCursorEnabled: Bool,
         clipboardSyncEnabled: Bool,
-        audioEnabled: Bool
+        audioEnabled: Bool,
+        transportMode: TransportMode = .tailLink,
+        tailLinkEncrypt: Bool = true
     ) {
         self.id = id
         self.machine = machine
@@ -82,6 +85,8 @@ final class RemoteSession: Identifiable {
 
         clipboardSync.enabled = clipboardSyncEnabled
         audioPlayer.setMuted(!audioEnabled)
+        bridge.setPreferredMode(transportMode)
+        bridge.setEncryptionEnabled(tailLinkEncrypt)
         bridge.setDeviceID(deviceID)
         bridge.setDownloadDir(path: downloadDir)
         bridge.setQuality(initialQuality)
@@ -135,8 +140,23 @@ final class RemoteSession: Identifiable {
             }
         }
 
-        bridge.onVideoFrame = { [weak self] data, _, ptsUs in
-            self?.decoder.decode(annexB: data, ptsUs: ptsUs)
+        bridge.onVideoFrame = { [weak self] data, isKF, ptsUs in
+            self?.decoder.decode(annexB: data, ptsUs: ptsUs, isKeyframe: isKF)
+        }
+        bridge.onVideoFrameWithMeta = { [weak self] data, isKF, ptsUs, ltrToken, timing in
+            if isKF { self?.benchMetrics.recordRecoveryIDR() }
+            if ltrToken != 0 { self?.bridge.sendLTRAck(token: ltrToken) }
+            self?.decoder.decode(annexB: data, ptsUs: ptsUs, isKeyframe: isKF, ltrToken: ltrToken, timing: timing)
+        }
+        bridge.onFrameLost = { [weak self] in
+            self?.decoder.enterRecoveryWait()
+        }
+        decoder.onDecodeError = { [weak self] in
+            self?.decoder.enterRecoveryWait()
+            self?.bridge.requestRefresh()
+        }
+        frameRelay.onFramePresented = { [weak self] st in
+            self?.benchMetrics.recordPresented(st)
         }
 
         bridge.onAudioFrame = { [weak self] pcm in
@@ -163,8 +183,8 @@ final class RemoteSession: Identifiable {
             }
         }
 
-        decoder.onDecodedFrame = { [weak self] pb, _, decMs in
-            self?.frameRelay.render(pb)
+        decoder.onDecodedFrame = { [weak self] pb, _, decMs, timing in
+            self?.frameRelay.render(pb, timing: timing)
             Task { @MainActor in
                 guard let self else { return }
                 self.decodeMsWindow = self.decodeMsWindow == 0 ? decMs : (self.decodeMsWindow * 0.8 + decMs * 0.2)

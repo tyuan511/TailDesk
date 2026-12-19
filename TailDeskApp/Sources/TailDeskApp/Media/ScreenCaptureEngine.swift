@@ -6,19 +6,23 @@ import Foundation
 import ScreenCaptureKit
 
 final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    var onPixelBuffer: ((CVPixelBuffer, CMTime) -> Void)?
+    /// `(pixelBuffer, pts, dirtyRatio, displayTimeNs)`
+    var onPixelBuffer: ((CVPixelBuffer, CMTime, Double, UInt64) -> Void)?
     var onAudioBuffer: ((CMSampleBuffer) -> Void)?
     var onError: ((String) -> Void)?
 
     private var stream: SCStream?
     private var cachedDisplays: [SCDisplay] = []
     private var cachedBackingScales: [CGDirectDisplayID: Double] = [:]
+    private var activeWindowSize: (width: Int, height: Int)?
     private let sampleQueue = DispatchQueue(label: "com.taildesk.capture", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "com.taildesk.capture.audio", qos: .userInteractive)
     private(set) var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private(set) var showsCursor: Bool = true
     private(set) var capturesAudio: Bool = false
     private(set) var lastOutputSize: (width: Int32, height: Int32) = (0, 0)
+    private var staticFrameStreak: Int = 0
+    private var lastEmitNs: UInt64 = 0
 
     static func enumerateDisplays() async -> [DisplayInfo] {
         var result: [DisplayInfo] = []
@@ -82,7 +86,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let (outW, outH) = Self.outputSize(for: display, backingScale: backingScale, config: config)
         streamCfg.width = outW
         streamCfg.height = outH
-        streamCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(120, config.targetFps))))
+        let displayMaxHz = Int((NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
+        })?.maximumFramesPerSecond ?? 60))
+        let effectiveFps = max(15, min(120, min(Int(config.targetFps), max(60, displayMaxHz))))
+        streamCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(effectiveFps))
         // Minimum queue depth cuts worst-case capture latency by 1 full frame (~16.7ms @ 60Hz).
         streamCfg.queueDepth = 2
         streamCfg.showsCursor = showsCursor
@@ -102,7 +110,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         return streamCfg
     }
 
-    func start(displayID: CGDirectDisplayID, config: QualityConfig, use10Bit: Bool = false, showsCursor: Bool = true, capturesAudio: Bool = false) async throws -> (width: Int32, height: Int32) {
+    func start(displayID: CGDirectDisplayID, config: QualityConfig, use10Bit: Bool = false, showsCursor: Bool = true, capturesAudio: Bool = false, targetWindowID: CGWindowID? = nil) async throws -> (width: Int32, height: Int32) {
         await stop()
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -120,8 +128,24 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         self.showsCursor = showsCursor
         self.capturesAudio = capturesAudio
 
-        let filter = SCContentFilter(display: target, excludingWindows: [])
-        let streamCfg = buildStreamConfig(display: target, config: config, use10Bit: use10Bit, showsCursor: showsCursor, capturesAudio: capturesAudio)
+        let filter: SCContentFilter
+        let streamCfg: SCStreamConfiguration
+        if let wid = targetWindowID, let scWin = content.windows.first(where: { $0.windowID == wid }) {
+            // Single-window capture for deterministic local benchmark (eliminates hall-of-mirrors!)
+            filter = SCContentFilter(desktopIndependentWindow: scWin)
+            let backingScale = cachedBackingScales[target.displayID] ?? 2.0
+            let factor = config.hidpi ? max(1.0, backingScale) : 1.0
+            let w = max(640, Int((scWin.frame.width * factor * max(0.5, min(1.0, config.scale))).rounded()) & ~1)
+            let h = max(360, Int((scWin.frame.height * factor * max(0.5, min(1.0, config.scale))).rounded()) & ~1)
+            activeWindowSize = (w, h)
+            streamCfg = buildStreamConfig(display: target, config: config, use10Bit: use10Bit, showsCursor: showsCursor, capturesAudio: capturesAudio)
+            streamCfg.width = w
+            streamCfg.height = h
+        } else {
+            activeWindowSize = nil
+            filter = SCContentFilter(display: target, excludingWindows: [])
+            streamCfg = buildStreamConfig(display: target, config: config, use10Bit: use10Bit, showsCursor: showsCursor, capturesAudio: capturesAudio)
+        }
 
         let sc = SCStream(filter: filter, configuration: streamCfg, delegate: self)
         try sc.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
@@ -152,6 +176,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         guard let sc = stream,
               let target = cachedDisplays.first(where: { $0.displayID == activeDisplayID }) else { return nil }
         let streamCfg = buildStreamConfig(display: target, config: config, use10Bit: use10Bit, showsCursor: self.showsCursor, capturesAudio: self.capturesAudio)
+        if let winSize = activeWindowSize {
+            streamCfg.width = winSize.width
+            streamCfg.height = winSize.height
+        }
         do {
             try await sc.updateConfiguration(streamCfg)
             let size = (Int32(streamCfg.width), Int32(streamCfg.height))
@@ -180,8 +208,49 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             return
         }
         guard type == .screen, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        // Inspect ScreenCaptureKit frame status & dirtyRects to throttle static desktop frames
+        // (saves ~85% bandwidth during reading/coding while keeping instant 60/120fps on motion).
+        var dirtyRatio = 1.0
+        var displayTimeNs: UInt64 = 0
+        if let arr = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let info = arr.first {
+            if let statusRaw = info[.status] as? Int,
+               let status = SCFrameStatus(rawValue: statusRaw),
+               status != .complete {
+                return
+            }
+            if let dtNum = info[.displayTime] as? NSNumber {
+                displayTimeNs = machTicksToNs(dtNum.uint64Value)
+            }
+            if let rects = info[.dirtyRects] as? [Any], !rects.isEmpty {
+                let totalArea = Double(max(1, CVPixelBufferGetWidth(pixelBuffer) * CVPixelBufferGetHeight(pixelBuffer)))
+                var dirtyArea = 0.0
+                for item in rects {
+                    if let dict = item as? NSDictionary, let rect = CGRect(dictionaryRepresentation: dict) {
+                        dirtyArea += Double(max(0, rect.width) * max(0, rect.height))
+                    }
+                }
+                dirtyRatio = min(1.0, max(0.0, dirtyArea / totalArea))
+            }
+        }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if dirtyRatio < 0.005 {
+            staticFrameStreak += 1
+            // Emit first 4 static frames at full rate so final crisp detail settles immediately,
+            // then throttle static desktop heartbeat to ~8fps (125ms).
+            if staticFrameStreak > 4 && (nowNs &- lastEmitNs) < 125_000_000 {
+                return
+            }
+        } else {
+            staticFrameStreak = 0
+        }
+        lastEmitNs = nowNs
+
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        onPixelBuffer?(pixelBuffer, pts)
+        let resolvedDisplayNs = displayTimeNs > 0 ? displayTimeNs : tailDeskUptimeNs()
+        onPixelBuffer?(pixelBuffer, pts, dirtyRatio, resolvedDisplayNs)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {

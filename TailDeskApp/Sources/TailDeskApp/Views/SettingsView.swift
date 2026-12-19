@@ -108,6 +108,24 @@ struct SettingsView: View {
                         }
                     )
                 )
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("Transport Engine", "传输引擎"),
+                    subtitle: state.transportMode == .tailLink
+                        ? L10n.t("Zero-copy Swift UDP with FEC, NACK & ABR (auto-falls back to WebRTC)", "纯 Swift 零拷贝 UDP + FEC / NACK / ABR（兼容回退 WebRTC）")
+                        : L10n.t("Legacy Rust str0m WebRTC (DTLS-SRTP + ICE + SCTP)", "经典 Rust str0m WebRTC（DTLS-SRTP + ICE + SCTP）")
+                ) {
+                    Picker(L10n.t("Transport Engine", "传输引擎"), selection: $state.transportMode) {
+                        ForEach(TransportMode.allCases) { m in
+                            Text(m.displayName).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 176, alignment: .trailing)
+                }
             }
 
             // 2. Interaction & Audio
@@ -135,12 +153,98 @@ struct SettingsView: View {
                 )
             }
 
-            // 3. Host Service
+            // 3. Host Service & Pairing Security
             SettingsGroup(
-                title: L10n.t("Host Service", "本机被控服务"),
-                footer: state.isHosting ? L10n.t("Stop the service to edit the listening port and PIN.", "停止服务后可修改监听端口与连接 PIN。") : nil
+                title: L10n.t("Host Service & Pairing", "被控服务与设备配对"),
+                footer: L10n.t(
+                    "LAN connections require pairing (in-person 6-digit code or one-time pairing code). Verified Tailscale devices under your account pair automatically.",
+                    "局域网陌生设备连接需要强制配对（当面核对 6 位校验码或输入一次性配对码）；同账号下的 Tailscale 设备支持无感自动配对。"
+                )
             ) {
                 hostStatusRow
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("Device Fingerprint", "本机设备指纹"),
+                    subtitle: L10n.t("Ed25519 hardware-backed cryptographic identity", "基于 Ed25519 密钥派生的不可伪造设备身份")
+                ) {
+                    Text(state.deviceID)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("One-Time Pairing Code", "一次性远程配对码"),
+                    subtitle: state.activePairingCode != nil
+                        ? L10n.t("Valid for 10 minutes, single use (5 wrong tries voids it)", "10 分钟内有效、单次使用（连续输错 5 次自动作废）")
+                        : L10n.t("Generate a temporary 8-character code for unattended pairing", "生成 8 位临时配对码，用于无人值守时远程配对")
+                ) {
+                    HStack(spacing: 8) {
+                        if let code = state.activePairingCode {
+                            Text(code.formatted)
+                                .font(.title3.monospaced().weight(.bold))
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                            Button(L10n.t("Clear", "清除")) {
+                                state.clearHostPairingCode()
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                        Button(L10n.t("Generate", "生成配对码")) {
+                            state.generateHostPairingCode()
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+                    }
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("Trusted Devices (\(state.trustedPeers.count))", "已配对受信任设备 (\(state.trustedPeers.count))"),
+                    subtitle: state.trustedPeers.isEmpty
+                        ? L10n.t("No paired devices yet", "暂无已配对设备")
+                        : L10n.t("Pinned Ed25519 keys connect directly without prompting", "已固定 Ed25519 公钥，下次连接免确认直连")
+                ) {
+                    EmptyView()
+                }
+
+                if !state.trustedPeers.isEmpty {
+                    ForEach(state.trustedPeers) { peer in
+                        SettingsDivider()
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(peer.name)
+                                        .font(.callout.weight(.medium))
+                                    Text(peer.viaTailscale ? "Tailscale" : L10n.t("LAN", "局域网"))
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background((peer.viaTailscale ? Color.blue : Color.green).opacity(0.15), in: Capsule())
+                                }
+                                Text(peer.deviceID)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(L10n.t("Revoke", "移除")) {
+                                state.revokeTrustedPeer(peer)
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+                }
 
                 SettingsDivider()
 
@@ -153,18 +257,6 @@ struct SettingsView: View {
                         .multilineTextAlignment(.trailing)
                         .monospacedDigit()
                         .frame(width: 96)
-                        .disabled(state.isHosting)
-                }
-
-                SettingsDivider()
-
-                SettingsRow(
-                    title: L10n.t("Connection PIN", "连接 PIN"),
-                    subtitle: L10n.t("Leave empty to allow passwordless connections", "留空则允许免密连接")
-                ) {
-                    SecureField(L10n.t("Optional", "可选"), text: $state.hostPin)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 156)
                         .disabled(state.isHosting)
                 }
 

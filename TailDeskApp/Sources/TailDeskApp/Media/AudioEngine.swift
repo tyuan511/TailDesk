@@ -55,6 +55,12 @@ final class AudioAACELDEncoder: @unchecked Sendable {
         lock.unlock()
     }
 
+    var isAvailable: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return converter != nil && aacFmt != nil
+    }
+
     func encode(left: [Float32], right: [Float32]) -> [Data] {
         guard !left.isEmpty, left.count == right.count else { return [] }
         lock.lock()
@@ -159,45 +165,52 @@ enum AudioPCMCodec {
 
         var left = [Float32](repeating: 0, count: numFrames)
         var right = [Float32](repeating: 0, count: numFrames)
-        rawABL.withUnsafeBytes { rawPtr in
-            let abl = rawPtr.bindMemory(to: AudioBufferList.self).baseAddress!
-            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
-            guard !buffers.isEmpty else { return }
+        withExtendedLifetime(blockBuffer) {
+            rawABL.withUnsafeBytes { rawPtr in
+                let abl = rawPtr.bindMemory(to: AudioBufferList.self).baseAddress!
+                let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
+                guard !buffers.isEmpty else { return }
 
-            if isFloat && bits == 32 {
-                if isNonInterleaved && buffers.count >= 2,
-                   let lData = buffers[0].mData?.assumingMemoryBound(to: Float32.self),
-                   let rData = buffers[1].mData?.assumingMemoryBound(to: Float32.self) {
-                    for i in 0..<numFrames {
-                        left[i] = max(-1.0, min(1.0, lData[i]))
-                        right[i] = max(-1.0, min(1.0, rData[i]))
+                if isFloat && bits == 32 {
+                    if isNonInterleaved && buffers.count >= 2,
+                       let lData = buffers[0].mData?.assumingMemoryBound(to: Float32.self),
+                       let rData = buffers[1].mData?.assumingMemoryBound(to: Float32.self) {
+                        let maxN = min(numFrames, Int(buffers[0].mDataByteSize) / 4, Int(buffers[1].mDataByteSize) / 4)
+                        for i in 0..<maxN {
+                            left[i] = max(-1.0, min(1.0, lData[i]))
+                            right[i] = max(-1.0, min(1.0, rData[i]))
+                        }
+                    } else if isNonInterleaved, let mData = buffers[0].mData?.assumingMemoryBound(to: Float32.self) {
+                        let maxN = min(numFrames, Int(buffers[0].mDataByteSize) / 4)
+                        for i in 0..<maxN {
+                            let s = max(-1.0, min(1.0, mData[i]))
+                            left[i] = s; right[i] = s
+                        }
+                    } else if let fData = buffers[0].mData?.assumingMemoryBound(to: Float32.self) {
+                        let maxN = min(numFrames, Int(buffers[0].mDataByteSize) / (4 * chCount))
+                        for i in 0..<maxN {
+                            let l = max(-1.0, min(1.0, fData[i * chCount]))
+                            let r = chCount >= 2 ? max(-1.0, min(1.0, fData[i * chCount + 1])) : l
+                            left[i] = l; right[i] = r
+                        }
                     }
-                } else if isNonInterleaved, let mData = buffers[0].mData?.assumingMemoryBound(to: Float32.self) {
-                    for i in 0..<numFrames {
-                        let s = max(-1.0, min(1.0, mData[i]))
-                        left[i] = s; right[i] = s
-                    }
-                } else if let fData = buffers[0].mData?.assumingMemoryBound(to: Float32.self) {
-                    for i in 0..<numFrames {
-                        let l = max(-1.0, min(1.0, fData[i * chCount]))
-                        let r = chCount >= 2 ? max(-1.0, min(1.0, fData[i * chCount + 1])) : l
+                } else if !isFloat && bits == 16, let sData = buffers[0].mData?.assumingMemoryBound(to: Int16.self) {
+                    let maxN = min(numFrames, Int(buffers[0].mDataByteSize) / (2 * chCount))
+                    let inv: Float32 = 1.0 / 32768.0
+                    for i in 0..<maxN {
+                        let l = Float32(sData[i * chCount]) * inv
+                        let r = chCount >= 2 ? Float32(sData[i * chCount + 1]) * inv : l
                         left[i] = l; right[i] = r
                     }
-                }
-            } else if !isFloat && bits == 16, let sData = buffers[0].mData?.assumingMemoryBound(to: Int16.self) {
-                let inv: Float32 = 1.0 / 32768.0
-                for i in 0..<numFrames {
-                    let l = Float32(sData[i * chCount]) * inv
-                    let r = chCount >= 2 ? Float32(sData[i * chCount + 1]) * inv : l
-                    left[i] = l; right[i] = r
                 }
             }
         }
 
-        // Primary path: native hardware AAC-ELD (~80–180 bytes / 10ms = 12×–24× bandwidth reduction)
-        let encoded = AudioAACELDEncoder.shared.encode(left: left, right: right)
-        if !encoded.isEmpty {
-            return encoded
+        // Primary path: native hardware AAC-ELD (~80–180 bytes / 10ms = 12×–24× bandwidth reduction).
+        // When AAC-ELD is active, partial/priming buffers legitimately return [] while buffering;
+        // NEVER fall through to PCM16 or the same samples would be emitted twice!
+        if AudioAACELDEncoder.shared.isAvailable {
+            return AudioAACELDEncoder.shared.encode(left: left, right: right)
         }
 
         // Fallback: MTU-safe 5ms PCM16 packets (960 bytes)
@@ -236,6 +249,8 @@ final class AudioPlayerEngine: @unchecked Sendable {
     private var aacInitialized = false
     private let queue = DispatchQueue(label: "com.taildesk.audio.play", qos: .userInteractive)
     private var started = false
+    private var generation: UInt64 = 0
+    private var configObserver: NSObjectProtocol?
     private var queuedBuffers = 0
     private var prefillQueue: [AVAudioPCMBuffer] = []
     private var isBuffering = true
@@ -247,6 +262,12 @@ final class AudioPlayerEngine: @unchecked Sendable {
     private var muted = false
 
     init() {}
+
+    deinit {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     private func ensureAACDecoderLocked() {
         guard !aacInitialized else { return }
@@ -284,6 +305,10 @@ final class AudioPlayerEngine: @unchecked Sendable {
     func stop() {
         queue.async { [weak self] in
             guard let self, self.started else { return }
+            self.lock.lock()
+            self.generation &+= 1
+            self.queuedBuffers = 0
+            self.lock.unlock()
             self.player.stop()
             self.engine.stop()
             self.engine.detach(self.player)
@@ -293,9 +318,6 @@ final class AudioPlayerEngine: @unchecked Sendable {
             self.lastArrivalNs = 0
             self.jitterMs = 0
             self.aacDecoder?.reset()
-            self.lock.lock()
-            self.queuedBuffers = 0
-            self.lock.unlock()
         }
     }
 
@@ -423,21 +445,34 @@ final class AudioPlayerEngine: @unchecked Sendable {
     }
 
     private func scheduleOneBuffer(_ buffer: AVAudioPCMBuffer) {
+        // Handle macOS audio route changes (headphones/AirPods/BT HFP) where AVAudioEngine auto-stops.
+        if !engine.isRunning {
+            do {
+                try engine.start()
+            } catch {
+                return
+            }
+        }
         lock.lock()
         queuedBuffers += 1
+        let gen = generation
         lock.unlock()
 
         player.scheduleBuffer(buffer) { [weak self] in
             guard let self else { return }
             self.lock.lock()
+            guard self.generation == gen else {
+                self.lock.unlock()
+                return
+            }
             self.queuedBuffers = max(0, self.queuedBuffers - 1)
             let rem = self.queuedBuffers
             self.lock.unlock()
             if rem == 0 {
                 self.queue.async { [weak self] in
-                    guard let self, self.started, !self.isBuffering else { return }
+                    guard let self, self.started, !self.isBuffering, self.engine.isRunning else { return }
                     self.lock.lock()
-                    let stillEmpty = (self.queuedBuffers == 0)
+                    let stillEmpty = (self.generation == gen && self.queuedBuffers == 0)
                     self.lock.unlock()
                     if stillEmpty, let plc = self.makeFadeOutPLC() {
                         self.isBuffering = true
@@ -446,13 +481,37 @@ final class AudioPlayerEngine: @unchecked Sendable {
                 }
             }
         }
-        if !player.isPlaying {
+        if engine.isRunning && !player.isPlaying {
             player.play()
         }
     }
 
     private func startLocked() {
         guard !started else { return }
+        if configObserver == nil {
+            configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: nil
+            ) { [weak self] _ in
+                self?.queue.async { [weak self] in
+                    guard let self, self.started else { return }
+                    self.lock.lock()
+                    self.generation &+= 1
+                    self.queuedBuffers = 0
+                    self.lock.unlock()
+                    self.prefillQueue.removeAll()
+                    self.isBuffering = true
+                    if !self.engine.isRunning {
+                        try? self.engine.start()
+                    }
+                }
+            }
+        }
+        lock.lock()
+        generation &+= 1
+        queuedBuffers = 0
+        lock.unlock()
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
         do {
@@ -471,18 +530,23 @@ final class AudioPlayerEngine: @unchecked Sendable {
 final class SystemAudioMuteController {
     private var didMute = false
     private var previousMuted: UInt32 = 0
+    private var mutedDeviceID: AudioObjectID?
 
     func applyMute(_ shouldMute: Bool) {
         if shouldMute && !didMute {
-            if let cur = getSystemMute() {
+            if let dev = defaultOutputDevice(), let cur = getSystemMute(device: dev) {
                 previousMuted = cur
+                mutedDeviceID = dev
                 if cur == 0 {
-                    setSystemMute(1)
+                    setSystemMute(1, device: dev)
                 }
                 didMute = true
             }
         } else if !shouldMute && didMute {
-            setSystemMute(previousMuted)
+            if let dev = mutedDeviceID ?? defaultOutputDevice() {
+                setSystemMute(previousMuted, device: dev)
+            }
+            mutedDeviceID = nil
             didMute = false
         }
     }
@@ -503,8 +567,7 @@ final class SystemAudioMuteController {
         return rc == noErr && devID != 0 ? devID : nil
     }
 
-    private func getSystemMute() -> UInt32? {
-        guard let dev = defaultOutputDevice() else { return nil }
+    private func getSystemMute(device dev: AudioObjectID) -> UInt32? {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
             mScope: kAudioObjectPropertyScopeOutput,
@@ -516,8 +579,7 @@ final class SystemAudioMuteController {
         return rc == noErr ? val : nil
     }
 
-    private func setSystemMute(_ muted: UInt32) {
-        guard let dev = defaultOutputDevice() else { return }
+    private func setSystemMute(_ muted: UInt32, device dev: AudioObjectID) {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
             mScope: kAudioObjectPropertyScopeOutput,
@@ -600,7 +662,13 @@ final class MicrophoneCaptureEngine: @unchecked Sendable {
         let input = engine.inputNode
         let hwFmt = input.outputFormat(forBus: 0)
         guard hwFmt.sampleRate > 0, hwFmt.channelCount > 0 else { return false }
-        let converter = AVAudioConverter(from: hwFmt, to: targetFormat)
+        let needsConvert = (hwFmt != targetFormat)
+        let converter = needsConvert ? AVAudioConverter(from: hwFmt, to: targetFormat) : nil
+        if needsConvert && converter == nil { return false }
+        if let converter, hwFmt.channelCount == 1 {
+            // Duplicate mono mic into both stereo channels so right channel isn't silent.
+            converter.channelMap = [0, 0]
+        }
         encoder.reset()
 
         input.removeTap(onBus: 0)
@@ -626,8 +694,9 @@ final class MicrophoneCaptureEngine: @unchecked Sendable {
             }
 
             let n = Int(outBuf.frameLength)
-            guard n > 0, let chL = outBuf.floatChannelData?[0] else { return }
-            let chR = outBuf.floatChannelData?[1] ?? chL
+            guard n > 0, let channels = outBuf.floatChannelData else { return }
+            let chL = channels[0]
+            let chR = outBuf.format.channelCount >= 2 ? channels[1] : chL
             var left = [Float32](repeating: 0, count: n)
             var right = [Float32](repeating: 0, count: n)
             for i in 0..<n {

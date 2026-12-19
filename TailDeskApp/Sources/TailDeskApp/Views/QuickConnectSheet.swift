@@ -29,12 +29,15 @@ struct QuickConnectSheet: View {
                     .font(.title3)
                     .focused($searchFocused)
                     .onSubmit {
-                        if let first = matches.first(where: { $0.isOnline }) ?? matches.first {
-                            state.requestConnect(to: first)
+                        if let online = matches.first(where: { $0.isOnline }) {
+                            state.requestConnect(to: online)
+                            dismiss()
+                        } else if let wol = matches.first(where: { !$0.machine.macAddress.isEmpty }) {
+                            state.wakeDevice(wol.machine)
                             dismiss()
                         }
                     }
-                Text("⌘K")
+                Text("⇧⌘K")
                     .font(.caption.monospaced())
                     .foregroundStyle(.tertiary)
                     .padding(.horizontal, 6)

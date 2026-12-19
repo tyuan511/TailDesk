@@ -42,6 +42,7 @@ final class AppState {
         }
     }
     var hostPrivacyActive: Bool = false
+    var hostInputLocked: Bool = false
     var hostAccessPolicy: HostAccessPolicy = .autoAllow {
         didSet {
             savePreferences()
@@ -61,7 +62,36 @@ final class AppState {
             bridge.setHostGovernance(accessPolicy: hostAccessPolicy, confirmTakeover: confirmSessionTakeover)
         }
     }
-    var hostSessionViewOnly: Bool = false
+    var sharpnessLevel: SharpnessLevel = .auto {
+        didSet {
+            savePreferences()
+            for s in sessions.values { s.sharpnessLevel = sharpnessLevel }
+        }
+    }
+    var preferTabbedWindows: Bool = false {
+        didSet {
+            savePreferences()
+            for s in sessions.values { s.preferTabbedWindows = preferTabbedWindows }
+        }
+    }
+    var modifierRemap: ModifierRemapMode = .none {
+        didSet {
+            savePreferences()
+            for s in sessions.values { s.modifierRemap = modifierRemap }
+        }
+    }
+    var customMacros: [CustomShortcutMacro] = CustomShortcutMacro.defaults {
+        didSet {
+            savePreferences()
+            for s in sessions.values { s.customMacros = customMacros }
+        }
+    }
+    var thumbnailRevision: Int = 0
+    var auditRecords: [ConnectionAuditRecord] = ConnectionAuditStore.shared.allRecords()
+    var hostChatMessages: [ChatMessageItem] = []
+    var hostSessionViewOnly: Bool = false {
+        didSet { hostGate.set(viewOnly: hostSessionViewOnly) }
+    }
     var connectedHostPeerName: String = ""
     var incomingSessionApproval: PendingSessionApproval?
     var showQuickConnect: Bool = false
@@ -87,10 +117,13 @@ final class AppState {
     // Client / Multi-session viewer state
     var sessions: [String: RemoteSession] = [:]
     var sessionOpenRequest: SessionOpenRequest?
-    var sessionState: String = "idle"
+    var sessionState: String = "idle" {
+        didSet { hostGate.set(connected: sessionState == "connected") }
+    }
     var sessionMessage: String = L10n.t("Ready", "就绪")
     var isViewingRemote: Bool = false
     var connectingHostKey: String?
+    var connectingHostKeys: Set<String> = []
 
     struct SessionOpenRequest: Identifiable, Equatable {
         let id = UUID()
@@ -103,14 +136,28 @@ final class AppState {
     var remoteDisplays: [DisplayInfo] = []
     var activeRemoteDisplayID: UInt32 = 0
     var inputControlEnabled: Bool = true
-    var localCursorEnabled: Bool = true { didSet { savePreferences() } }
+    var localCursorEnabled: Bool = true {
+        didSet {
+            savePreferences()
+            for s in sessions.values { s.applyGlobalPreferenceUpdate(localCursorEnabled: localCursorEnabled) }
+        }
+    }
     var remoteCursorShape: RemoteCursorShape = .arrow
     var captureShortcuts: Bool = false
-    var clipboardSyncEnabled: Bool = true { didSet { savePreferences() } }
+    var clipboardSyncEnabled: Bool = true {
+        didSet {
+            savePreferences()
+            clipboardSync.enabled = clipboardSyncEnabled
+            if isHostRoleActive && sessionState == "connected" {
+                if clipboardSyncEnabled { clipboardSync.start() } else { clipboardSync.stop() }
+            }
+            for s in sessions.values { s.applyGlobalPreferenceUpdate(clipboardSyncEnabled: clipboardSyncEnabled) }
+        }
+    }
     var audioEnabled: Bool = true {
         didSet {
             savePreferences()
-            audioPlayer.setMuted(!audioEnabled)
+            for s in sessions.values { s.applyGlobalPreferenceUpdate(audioEnabled: audioEnabled) }
         }
     }
     var remotePrivacyActive: Bool = false
@@ -161,8 +208,11 @@ final class AppState {
     private let audioPlayer = AudioPlayerEngine()
     private let speakerMute = SystemAudioMuteController()
     private let privacyShield = PrivacyShield()
+    private let hostInputBlocker = HostInputBlocker()
+    private let annotationOverlay = RemoteAnnotationOverlay()
     private let virtualDisplay = VirtualDisplayManager()
     private let hostControlBar = HostControlBarController()
+    private var hostConnectedAtEpoch: UInt64 = 0
     private var pendingApprovalReply: (@Sendable (String) -> Void)?
     private let inputDecoder = JSONDecoder()
     private var pendingSourcePaths: [String: String] = [:]
@@ -174,7 +224,37 @@ final class AppState {
     private var discoveryLoopTask: Task<Void, Never>?
     private let encodeMeter = VideoMeter()
     private let decodeMeter = VideoMeter()
-    private var isHostRoleActive = false
+    private final class HostGateState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hostActive = false
+        private var connected = false
+        private var viewOnly = false
+
+        func set(hostActive: Bool? = nil, connected: Bool? = nil, viewOnly: Bool? = nil) {
+            lock.lock()
+            if let hostActive { self.hostActive = hostActive }
+            if let connected { self.connected = connected }
+            if let viewOnly { self.viewOnly = viewOnly }
+            lock.unlock()
+        }
+
+        func canAcceptInput() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return hostActive && !viewOnly
+        }
+
+        func canPlayIncomingAudio() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return hostActive && connected && !viewOnly
+        }
+    }
+
+    private let hostGate = HostGateState()
+    private var isHostRoleActive = false {
+        didSet { hostGate.set(hostActive: isHostRoleActive) }
+    }
+    private var matchResolutionTask: Task<Void, Never>?
+    private var pendingSessionOpenQueue: [SessionOpenRequest] = []
     private var hostHideCursor = true
     private var activeMachine: MachineRecord?
     private var userInitiatedDisconnect = false
@@ -267,6 +347,10 @@ final class AppState {
         headlessVirtualDisplay = prefs.headlessVirtualDisplay
         showHostControlBar = prefs.showHostControlBar
         confirmSessionTakeover = prefs.confirmSessionTakeover
+        sharpnessLevel = prefs.sharpnessLevel
+        preferTabbedWindows = prefs.preferTabbedWindows
+        modifierRemap = prefs.modifierRemap
+        customMacros = prefs.customMacros
         language = prefs.language
         AppLanguageObserver.shared.apply(prefs.language)
         qualityConfig = prefs.qualityConfig
@@ -276,7 +360,7 @@ final class AppState {
             qualityConfig.targetFps = fps
         }
         clipboardSync.enabled = clipboardSyncEnabled
-        audioPlayer.setMuted(!audioEnabled)
+        hostSessionViewOnly = (hostAccessPolicy == .viewOnly)
         isRestoringPreferences = false
 
         machines = HostEnvironment.loadMachines()
@@ -335,7 +419,11 @@ final class AppState {
             hostAccessPolicy: hostAccessPolicy,
             headlessVirtualDisplay: headlessVirtualDisplay,
             showHostControlBar: showHostControlBar,
-            confirmSessionTakeover: confirmSessionTakeover
+            confirmSessionTakeover: confirmSessionTakeover,
+            sharpnessLevel: sharpnessLevel,
+            preferTabbedWindows: preferTabbedWindows,
+            modifierRemap: modifierRemap,
+            customMacros: customMacros
         ))
     }
 
@@ -388,15 +476,31 @@ final class AppState {
         hostControlBar.onTogglePrivacy = { [weak self] in
             self?.toggleHostPrivacyShield()
         }
+        hostControlBar.onToggleInputLock = { [weak self] in
+            self?.toggleHostInputLock()
+        }
         hostControlBar.onDisconnect = { [weak self] in
             self?.disconnectHostPeer()
         }
 
+        hostInputBlocker.onUnlockedLocally = { [weak self] in
+            guard let self else { return }
+            self.hostInputLocked = false
+            self.syncHostControlBar()
+            self.appendLog(L10n.t("Host physical keyboard & mouse unlocked locally", "已在本地紧急解锁物理键鼠"))
+            if let json = self.encodeControlJSON(["type": "host_input_lock_state", "enabled": false]) {
+                self.bridge.sendControlJSON(json)
+            }
+        }
+
         bridge.onHostPeerConnected = { [weak self] peerName, _, viewOnly in
+            self?.hostGate.set(hostActive: true, viewOnly: viewOnly)
             Task { @MainActor in
                 guard let self else { return }
                 self.connectedHostPeerName = peerName
                 self.hostSessionViewOnly = viewOnly
+                self.hostConnectedAtEpoch = UInt64(Date().timeIntervalSince1970)
+                self.hostChatMessages.removeAll()
                 self.powerAssertions.wakeDisplay()
                 self.syncHostControlBar()
                 if self.devHostPort == nil && self.benchScene == nil {
@@ -408,16 +512,30 @@ final class AppState {
         bridge.onSessionApprovalRequest = { [weak self] reqID, name, devID, viaTS, reply in
             Task { @MainActor in
                 guard let self else { reply("deny"); return }
+                // Never orphan an earlier signaling thread blocked on DispatchSemaphore.
+                if let previous = self.pendingApprovalReply {
+                    previous("deny")
+                }
                 self.pendingApprovalReply = reply
                 self.incomingSessionApproval = PendingSessionApproval(
                     id: reqID, clientName: name, clientDeviceID: devID, viaTailscale: viaTS
                 )
-                NSApp.activate(ignoringOtherApps: true)
+                self.bringMainWindowToFront()
+            }
+        }
+
+        bridge.onSessionApprovalTimeout = { [weak self] reqID in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.incomingSessionApproval?.id == reqID {
+                    self.incomingSessionApproval = nil
+                    self.pendingApprovalReply = nil
+                }
             }
         }
 
         bridge.onAudioFrame = { [weak self] pcm in
-            guard let self, self.isHostRoleActive, self.sessionState == "connected" else { return }
+            guard let self, self.hostGate.canPlayIncomingAudio() else { return }
             self.audioPlayer.playPCM16(pcm)
         }
 
@@ -457,9 +575,26 @@ final class AppState {
                     self.speakerMute.restore()
                     self.updatePowerAssertions()
                     if self.isHostRoleActive {
+                        if self.hostConnectedAtEpoch > 0 {
+                            let now = UInt64(Date().timeIntervalSince1970)
+                            let dur = now >= self.hostConnectedAtEpoch ? (now - self.hostConnectedAtEpoch) : 0
+                            ConnectionAuditStore.shared.append(ConnectionAuditRecord(
+                                peerName: self.connectedHostPeerName.isEmpty ? "Remote Mac" : self.connectedHostPeerName,
+                                direction: "incoming",
+                                pathType: "TailLink",
+                                startedAt: self.hostConnectedAtEpoch,
+                                durationSeconds: dur
+                            ))
+                            self.auditRecords = ConnectionAuditStore.shared.allRecords()
+                            self.hostConnectedAtEpoch = 0
+                        }
                         self.sessionState = self.isHosting ? "listening" : "idle"
                         self.privacyShield.hide()
                         self.hostPrivacyActive = false
+                        self.hostInputBlocker.stop()
+                        self.hostInputLocked = false
+                        self.annotationOverlay.hide()
+                        self.capture.setBackgroundIdle(false)
                         self.hostControlBar.hide()
                         self.connectedHostPeerName = ""
                         self.hostSessionViewOnly = (self.hostAccessPolicy == .viewOnly)
@@ -530,7 +665,7 @@ final class AppState {
         }
 
         bridge.onInputJSON = { [weak self] json in
-            guard let self, self.isHostRoleActive, !self.devHostIgnoreInput, !self.hostSessionViewOnly else { return }
+            guard let self, !self.devHostIgnoreInput, self.hostGate.canAcceptInput() else { return }
             guard let data = json.data(using: .utf8),
                   let ev = try? self.inputDecoder.decode(RemoteInputEvent.self, from: data) else { return }
             self.injector.inject(ev)
@@ -551,7 +686,7 @@ final class AppState {
         bridge.onPairingRequest = { [weak self] req in
             Task { @MainActor in
                 self?.incomingPairingRequest = req
-                NSApp.activate(ignoringOtherApps: true)
+                self?.bringMainWindowToFront()
             }
         }
 
@@ -889,6 +1024,15 @@ final class AppState {
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
 
+        // Prevent trapping the user on an empty filter view after unfavoriting or deleting the last device in a group.
+        if selectedDeviceGroup == "__favorites__" {
+            if !discoveredDevices.contains(where: { $0.machine.isFavorite }) {
+                selectedDeviceGroup = ""
+            }
+        } else if !selectedDeviceGroup.isEmpty && !availableDeviceGroups.contains(selectedDeviceGroup) {
+            selectedDeviceGroup = ""
+        }
+
         // Opportunistically learn LAN MAC addresses via ARP for Wake-on-LAN later.
         let lanIPsToLearn = discoveredDevices.filter { $0.isOnline && $0.source == "lan" && $0.machine.macAddress.isEmpty }.map { ($0.host, $0.port, $0.name) }
         if !lanIPsToLearn.isEmpty {
@@ -993,6 +1137,7 @@ final class AppState {
         machines.removeAll { $0.id == rec.id }
         probeResults.removeValue(forKey: rec.id)
         HostEnvironment.saveMachines(machines)
+        rebuildDiscoveredList()
     }
 
     // MARK: - Host Mode
@@ -1033,16 +1178,43 @@ final class AppState {
 
     func stopHosting() {
         captureTask?.cancel()
+        matchResolutionTask?.cancel()
+        matchResolutionTask = nil
         resetDynamicScale()
+        if let pending = pendingApprovalReply {
+            pendingApprovalReply = nil
+            incomingSessionApproval = nil
+            pending("deny")
+        }
+        if hostConnectedAtEpoch > 0 {
+            let now = UInt64(Date().timeIntervalSince1970)
+            let dur = now >= hostConnectedAtEpoch ? (now - hostConnectedAtEpoch) : 0
+            ConnectionAuditStore.shared.append(ConnectionAuditRecord(
+                peerName: connectedHostPeerName.isEmpty ? "Remote Mac" : connectedHostPeerName,
+                direction: "incoming",
+                pathType: "TailLink",
+                startedAt: hostConnectedAtEpoch,
+                durationSeconds: dur
+            ))
+            auditRecords = ConnectionAuditStore.shared.allRecords()
+            hostConnectedAtEpoch = 0
+        }
         cursorMonitor.stop()
         clipboardSync.stop()
+        audioPlayer.stop()
         lanDiscovery.stopAdvertising()
         privacyShield.hide()
         hostPrivacyActive = false
+        hostInputBlocker.stop()
+        hostInputLocked = false
+        annotationOverlay.hide()
+        capture.setBackgroundIdle(false)
         hostControlBar.hide()
         connectedHostPeerName = ""
+        hostSessionViewOnly = (hostAccessPolicy == .viewOnly)
         if virtualDisplay.isActive {
             virtualDisplay.destroy()
+            Task { await refreshLocalDisplays() }
         }
         speakerMute.restore()
         injector.releaseAll()
@@ -1051,6 +1223,7 @@ final class AppState {
         bridge.stopHost()
         isHosting = false
         isHostRoleActive = false
+        sessionState = "idle"
         updatePowerAssertions()
     }
 
@@ -1088,13 +1261,53 @@ final class AppState {
         }
     }
 
+    func toggleHostInputLock() {
+        let next = !hostInputLocked
+        if hostInputBlocker.setBlocking(next) {
+            hostInputLocked = next
+            syncHostControlBar()
+            if let json = encodeControlJSON(["type": "host_input_lock_state", "enabled": next]) {
+                bridge.sendControlJSON(json)
+            }
+            appendLog(next
+                ? L10n.t("Locked local physical keyboard & mouse (double-Esc unlocks)", "已锁定本机物理键鼠（双击 Esc 可紧急解锁）")
+                : L10n.t("Unlocked local physical keyboard & mouse", "已解锁本机物理键鼠"))
+        } else {
+            errorBanner = L10n.t("Accessibility permission required to lock local input", "锁定物理键鼠需要辅助功能权限")
+        }
+    }
+
+    func sendHostChatReply(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isHosting, sessionState == "connected" else { return }
+        let sender = localInfo.hostname
+        hostChatMessages.append(ChatMessageItem(sender: sender, text: trimmed, isLocal: true, timestamp: Date()))
+        if let json = encodeControlJSON(["type": "chat_msg", "sender": sender, "text": trimmed]) {
+            bridge.sendControlJSON(json)
+        }
+    }
+
+    func clearAuditRecords() {
+        ConnectionAuditStore.shared.clear()
+        auditRecords = []
+    }
+
+    func addCustomMacro(title: String, keyCode: UInt16, modifiersRaw: UInt, displayCombo: String) {
+        let m = CustomShortcutMacro(title: title, keyCode: keyCode, modifiersRaw: modifiersRaw, displayCombo: displayCombo)
+        customMacros.append(m)
+    }
+
+    func removeCustomMacro(_ macro: CustomShortcutMacro) {
+        customMacros.removeAll { $0.id == macro.id }
+    }
+
     private func syncHostControlBar() {
         guard isHosting && sessionState == "connected" && showHostControlBar && devHostPort == nil && benchScene == nil else {
             hostControlBar.hide()
             return
         }
         let name = connectedHostPeerName.isEmpty ? L10n.t("Remote Mac", "远端 Mac") : connectedHostPeerName
-        hostControlBar.show(peerName: name, viewOnly: hostSessionViewOnly, privacyActive: hostPrivacyActive)
+        hostControlBar.show(peerName: name, viewOnly: hostSessionViewOnly, privacyActive: hostPrivacyActive, inputLocked: hostInputLocked)
     }
 
     func checkForUpdates() {
@@ -1133,15 +1346,37 @@ final class AppState {
         guard isHostRoleActive else { return }
         bridge.sendControlJSON("{\"type\":\"bye\"}")
         captureTask?.cancel()
+        matchResolutionTask?.cancel()
+        matchResolutionTask = nil
         resetDynamicScale()
+        if hostConnectedAtEpoch > 0 {
+            let now = UInt64(Date().timeIntervalSince1970)
+            let dur = now >= hostConnectedAtEpoch ? (now - hostConnectedAtEpoch) : 0
+            ConnectionAuditStore.shared.append(ConnectionAuditRecord(
+                peerName: connectedHostPeerName.isEmpty ? "Remote Mac" : connectedHostPeerName,
+                direction: "incoming",
+                pathType: "TailLink",
+                startedAt: hostConnectedAtEpoch,
+                durationSeconds: dur
+            ))
+            auditRecords = ConnectionAuditStore.shared.allRecords()
+            hostConnectedAtEpoch = 0
+        }
         cursorMonitor.stop()
         clipboardSync.stop()
+        audioPlayer.stop()
         privacyShield.hide()
         hostPrivacyActive = false
+        hostInputBlocker.stop()
+        hostInputLocked = false
+        annotationOverlay.hide()
+        capture.setBackgroundIdle(false)
         hostControlBar.hide()
         connectedHostPeerName = ""
+        hostSessionViewOnly = (hostAccessPolicy == .viewOnly)
         if virtualDisplay.isActive {
             virtualDisplay.destroy()
+            Task { await refreshLocalDisplays() }
         }
         speakerMute.restore()
         injector.releaseAll()
@@ -1150,6 +1385,7 @@ final class AppState {
         bridge.disconnect()
         sessionState = isHosting ? "listening" : "idle"
         sessionMessage = L10n.t("Disconnected", "已断开远端连接")
+        updatePowerAssertions()
         appendLog(L10n.t("Disconnected remote control session", "已主动断开远端控制连接"))
     }
 
@@ -1220,7 +1456,6 @@ final class AppState {
     private func startHostCaptureIfNeeded() {
         captureTask?.cancel()
         resetDynamicScale()
-        let displayID = hostActiveDisplayID
         let cfg = qualityConfig
         let hideCursor = hostHideCursor
         let tConnect = tailDeskUptimeNs()
@@ -1237,7 +1472,9 @@ final class AppState {
                         appendLog(L10n.t("Created headless virtual display (\(vid))", "无头模式已自动创建虚拟显示器 (\(vid))"))
                     }
                 }
-                let targetDisplayID = hostDisplays.contains(where: { $0.id == displayID }) ? displayID : (hostDisplays.first?.id ?? displayID)
+                let currentDisplayID = hostActiveDisplayID
+                let targetDisplayID = hostDisplays.contains(where: { $0.id == currentDisplayID }) ? currentDisplayID : (hostDisplays.first?.id ?? currentDisplayID)
+                hostActiveDisplayID = targetDisplayID
                 let use10 = cfg.prefer10bit && codecStatus.supports10Bit
                 encoder.requestKeyframe()
                 let dims = try await capture.start(
@@ -1252,7 +1489,7 @@ final class AppState {
                     await capture.stop()
                     return
                 }
-                injector.activeDisplayID = displayID
+                injector.activeDisplayID = targetDisplayID
                 let recreated = encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
                 if recreated {
                     encoder.requestKeyframe()
@@ -1262,7 +1499,7 @@ final class AppState {
                     FileHandle.standardError.write(Data(String(format: "[startup] host_capture_ready=%.1fms (recreated=%@)\n", ms, recreated ? "yes" : "no").utf8))
                 }
                 let modeLabel = cfg.hidpi ? "HiDPI" : "1x"
-                appendLog(L10n.t("Capturing display \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), stereo audio)", "开始采集显示器 \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), 立体声音频)"))
+                appendLog(L10n.t("Capturing display \(targetDisplayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), stereo audio)", "开始采集显示器 \(targetDisplayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), 立体声音频)"))
                 sendDisplaysToClient()
             } catch {
                 let msg = L10n.t("Failed to start capture: \(error.localizedDescription)", "屏幕采集启动失败: \(error.localizedDescription)")
@@ -1424,11 +1661,39 @@ final class AppState {
 
     // MARK: - Client Mode
 
+    func bringMainWindowToFront() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let mainWin = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" || $0.title == "TailDesk" }) {
+            mainWin.makeKeyAndOrderFront(nil)
+        } else {
+            NotificationCenter.default.post(name: .tailDeskOpenMainWindow, object: nil)
+        }
+    }
+
+    func enqueueSessionOpen(_ sessionID: String) {
+        let req = SessionOpenRequest(sessionID: sessionID)
+        if sessionOpenRequest == nil {
+            sessionOpenRequest = req
+        } else {
+            pendingSessionOpenQueue.append(req)
+        }
+    }
+
+    func consumeSessionOpenRequest() {
+        if let next = pendingSessionOpenQueue.first {
+            pendingSessionOpenQueue.removeFirst()
+            sessionOpenRequest = next
+        } else {
+            sessionOpenRequest = nil
+        }
+    }
+
     func requestConnect(to entry: DiscoveredHostEntry) {
         if sessions[entry.id] != nil {
-            sessionOpenRequest = SessionOpenRequest(sessionID: entry.id)
+            enqueueSessionOpen(entry.id)
             return
         }
+        connectingHostKeys.insert(entry.id)
         connectingHostKey = entry.id
         openRemoteSession(for: entry.machine, sessionID: entry.id)
     }
@@ -1436,9 +1701,10 @@ final class AppState {
     func requestConnect(to machine: MachineRecord) {
         let sid = "\(machine.host):\(machine.port)"
         if sessions[sid] != nil {
-            sessionOpenRequest = SessionOpenRequest(sessionID: sid)
+            enqueueSessionOpen(sid)
             return
         }
+        connectingHostKeys.insert(sid)
         connectingHostKey = sid
         openRemoteSession(for: machine, sessionID: sid)
     }
@@ -1451,10 +1717,13 @@ final class AppState {
     ) {
         let sid = sessionID ?? "\(machine.host):\(machine.port)"
         if sessions[sid] != nil {
-            connectingHostKey = nil
-            sessionOpenRequest = SessionOpenRequest(sessionID: sid)
+            connectingHostKeys.remove(sid)
+            connectingHostKey = connectingHostKeys.first
+            enqueueSessionOpen(sid)
             return
         }
+        connectingHostKeys.insert(sid)
+        connectingHostKey = sid
         errorBanner = nil
         if let idx = machines.firstIndex(where: { $0.id == machine.id }) {
             machines[idx].lastConnectedAt = UInt64(Date().timeIntervalSince1970)
@@ -1470,6 +1739,10 @@ final class AppState {
             localCursorEnabled: localCursorEnabled,
             clipboardSyncEnabled: clipboardSyncEnabled,
             audioEnabled: audioEnabled,
+            sharpnessLevel: sharpnessLevel,
+            modifierRemap: modifierRemap,
+            preferTabbedWindows: preferTabbedWindows,
+            customMacros: customMacros,
             initialDisplayID: initialDisplayID
         )
         session.onLog = { [weak self] line in
@@ -1481,14 +1754,20 @@ final class AppState {
         session.onPersistDevicePrefs = { [weak self] updated in
             self?.persistPerDevicePreferences(updated)
         }
-        session.onOpenDisplayInNewWindow = { [weak self] targetMachine, dispID in
-            let extraSID = "\(targetMachine.host):\(targetMachine.port)#display-\(dispID)"
-            self?.openRemoteSession(for: targetMachine, sessionID: extraSID, forceTakeover: false, initialDisplayID: dispID)
+        session.onThumbnailUpdated = { [weak self] in
+            self?.thumbnailRevision += 1
+        }
+        session.onOpenDisplayInNewWindow = { [weak session] _, dispID in
+            // Host transport currently serves one display stream per client identity; switch display cleanly in-place.
+            session?.selectRemoteDisplay(dispID)
         }
         session.onClosed = { [weak self] closedID in
             guard let self else { return }
             self.sessions.removeValue(forKey: closedID)
+            self.connectingHostKeys.remove(closedID)
+            self.connectingHostKey = self.connectingHostKeys.first
             self.isViewingRemote = !self.sessions.isEmpty
+            self.auditRecords = ConnectionAuditStore.shared.allRecords()
         }
 
         sessions[sid] = session
@@ -1497,11 +1776,13 @@ final class AppState {
         Task { @MainActor [weak self] in
             let res = await session.connect(forceTakeover: forceTakeover)
             guard let self else { return }
-            self.connectingHostKey = nil
+            self.connectingHostKeys.remove(sid)
+            self.connectingHostKey = self.connectingHostKeys.first
             switch res {
             case .success:
+                guard self.sessions[sid] === session, !session.isClosed else { return }
                 if self.benchConnectTarget == nil {
-                    self.sessionOpenRequest = SessionOpenRequest(sessionID: sid)
+                    self.enqueueSessionOpen(sid)
                 }
             case .failure(let err):
                 self.sessions.removeValue(forKey: sid)
@@ -1511,7 +1792,7 @@ final class AppState {
                 } else if err.message.hasPrefix("SESSION_BUSY:") {
                     let peer = String(err.message.dropFirst("SESSION_BUSY:".count))
                     self.takeoverPrompt = TakeoverPrompt(machine: machine, sessionID: sid, activePeerName: peer)
-                } else {
+                } else if !session.isClosed {
                     self.errorBanner = L10n.t("Failed to connect to \(machine.name): \(err)", "连接 \(machine.name) 失败: \(err)")
                 }
             }
@@ -1586,6 +1867,23 @@ final class AppState {
     func applyQualityPreset(_ preset: QualityPreset) {
         let cfg = preset.defaultConfig()
         applyQualityConfig(cfg)
+    }
+
+    /// Applies an incoming client's `quality_config` strictly to the host's active stream
+    /// without mutating local UserDefaults or cascading into outgoing viewer sessions.
+    private func applyIncomingHostQualityConfig(_ cfg: QualityConfig) {
+        dynamicScaleTask?.cancel()
+        dynamicScale = 1.0
+        lastDynamicScaleNs = 0
+        bridge.setQuality(cfg)
+        if isHostRoleActive && sessionState == "connected" {
+            Task {
+                let use10 = cfg.prefer10bit && codecStatus.supports10Bit
+                if let dims = await capture.updateConfig(config: cfg, use10Bit: use10, showsCursor: !hostHideCursor) {
+                    encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
+                }
+            }
+        }
     }
 
     func applyQualityConfig(_ cfg: QualityConfig) {
@@ -1822,7 +2120,11 @@ final class AppState {
     }
 
     func cancelFileTransfer(_ item: FileTransferItem) {
-        if let sid = item.sessionID, let session = sessions[sid] {
+        if let sid = item.sessionID {
+            guard let session = sessions[sid] else {
+                errorBanner = L10n.t("Target session is disconnected.", "目标会话已断开，无法取消传输。")
+                return
+            }
             session.cancelFileTransfer(item.transferID)
         } else {
             bridge.cancelFile(transferID: item.transferID)
@@ -1840,20 +2142,18 @@ final class AppState {
             errorBanner = L10n.t("Original file not found. Please drag and drop again.", "找不到原文件，请重新拖拽发送")
             return
         }
-        let resumeOffset = (item.transferredBytes > 0 && item.transferredBytes < item.totalBytes) ? item.transferredBytes : 0
-        if let sid = item.sessionID, let session = sessions[sid] {
-            if resumeOffset > 0 {
-                session.sendFileWithResume(path: src, offset: resumeOffset)
-            } else {
-                session.sendFiles([URL(fileURLWithPath: src)])
+        if let sid = item.sessionID {
+            guard let session = sessions[sid], session.isConnected else {
+                errorBanner = L10n.t("Target session is disconnected. Reconnect before retrying.", "目标会话已断开，请先重新连接后再重试传输。")
+                return
             }
+            session.sendFiles([URL(fileURLWithPath: src)])
         } else {
-            if resumeOffset > 0 {
-                pendingSourcePaths[URL(fileURLWithPath: src).lastPathComponent] = src
-                bridge.sendFile(path: src, resumeOffset: resumeOffset)
-            } else {
-                sendFiles([URL(fileURLWithPath: src)])
+            guard isHostRoleActive && sessionState == "connected" else {
+                errorBanner = L10n.t("No active host connection to retry file transfer.", "当前没有活跃的被控连接，无法重试传输。")
+                return
             }
+            sendFiles([URL(fileURLWithPath: src)])
         }
     }
 
@@ -1900,7 +2200,7 @@ final class AppState {
                let cfgObj = obj["config"],
                let cfgData = try? JSONSerialization.data(withJSONObject: cfgObj),
                let cfg = try? JSONDecoder().decode(QualityConfig.self, from: cfgData) {
-                applyQualityConfig(cfg)
+                applyIncomingHostQualityConfig(cfg)
             }
         case "codec_info":
             if let c = obj["codec"] as? String { codecStatus.codec = c }
@@ -1934,7 +2234,7 @@ final class AppState {
                 }
             }
         case "privacy_screen":
-            if isHostRoleActive, let en = obj["enabled"] as? Bool {
+            if isHostRoleActive && !hostSessionViewOnly, let en = obj["enabled"] as? Bool {
                 hostPrivacyActive = en
                 privacyShield.setActive(en)
                 syncHostControlBar()
@@ -1942,17 +2242,45 @@ final class AppState {
                     bridge.sendControlJSON(json)
                 }
             }
+        case "host_input_lock":
+            if isHostRoleActive && !hostSessionViewOnly, let en = obj["enabled"] as? Bool {
+                if hostInputBlocker.setBlocking(en) {
+                    hostInputLocked = en
+                    syncHostControlBar()
+                    if let json = encodeControlJSON(["type": "host_input_lock_state", "enabled": en]) {
+                        bridge.sendControlJSON(json)
+                    }
+                }
+            }
+        case "viewer_idle":
+            if isHostRoleActive, let idle = obj["idle"] as? Bool {
+                capture.setBackgroundIdle(idle)
+            }
+        case "annotate":
+            if isHostRoleActive && !hostSessionViewOnly, let action = obj["action"] as? String {
+                let x = (obj["x"] as? NSNumber)?.doubleValue ?? 0
+                let y = (obj["y"] as? NSNumber)?.doubleValue ?? 0
+                annotationOverlay.handleAnnotation(action: action, x: x, y: y, displayID: hostActiveDisplayID)
+            }
+        case "chat_msg":
+            if isHostRoleActive, let text = obj["text"] as? String, !text.isEmpty {
+                let sender = (obj["sender"] as? String) ?? connectedHostPeerName
+                hostChatMessages.append(ChatMessageItem(sender: sender, text: text, isLocal: false, timestamp: Date()))
+                showToast("💬 \(sender): \(text)")
+                appendLog("💬 [\(sender)] \(text)")
+            }
         case "match_resolution":
-            if isHostRoleActive, let enabled = obj["enabled"] as? Bool {
+            if isHostRoleActive && !hostSessionViewOnly, let enabled = obj["enabled"] as? Bool {
+                matchResolutionTask?.cancel()
                 if enabled && VirtualDisplayManager.isSupported {
                     let w = (obj["width"] as? NSNumber)?.uint32Value ?? 1920
                     let h = (obj["height"] as? NSNumber)?.uint32Value ?? 1200
                     let hiDPI = (obj["hidpi"] as? Bool) ?? true
                     let hz = (obj["refresh_rate"] as? NSNumber)?.doubleValue ?? 60.0
                     if let vid = virtualDisplay.createOrUpdate(logicalWidth: w, logicalHeight: h, hiDPI: hiDPI, refreshRate: hz) {
-                        Task { @MainActor [weak self] in
+                        matchResolutionTask = Task { @MainActor [weak self] in
                             try? await Task.sleep(nanoseconds: 250_000_000)
-                            guard let self else { return }
+                            guard let self, !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected", self.virtualDisplay.isActive, self.virtualDisplay.displayID == vid else { return }
                             await self.refreshLocalDisplays()
                             self.switchHostDisplay(to: vid)
                             self.sendDisplaysToClient()
@@ -1961,9 +2289,9 @@ final class AppState {
                     }
                 } else if !enabled && virtualDisplay.isActive {
                     virtualDisplay.destroy()
-                    Task { @MainActor [weak self] in
+                    matchResolutionTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(nanoseconds: 200_000_000)
-                        guard let self else { return }
+                        guard let self, !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
                         await self.refreshLocalDisplays()
                         if let primary = self.hostDisplays.first(where: { $0.isPrimary }) ?? self.hostDisplays.first {
                             self.switchHostDisplay(to: primary.id)
@@ -2002,6 +2330,17 @@ final class AppState {
             }
         case "fs_list":
             if isHostRoleActive {
+                guard !hostSessionViewOnly else {
+                    if let json = encodeControlJSON([
+                        "type": "fs_list_resp",
+                        "path": "~",
+                        "entries": [],
+                        "error": L10n.t("Blocked in View-Only mode", "被控端当前为只读模式，禁止浏览文件"),
+                    ]) {
+                        bridge.sendControlJSON(json)
+                    }
+                    return
+                }
                 let reqPath = (obj["path"] as? String) ?? "~"
                 Task.detached(priority: .userInitiated) { [weak self] in
                     let res = RemoteFileBrowserHost.listDirectory(path: reqPath)
@@ -2023,18 +2362,42 @@ final class AppState {
             }
         case "fs_pull":
             if isHostRoleActive, let reqPath = obj["path"] as? String {
-                let url = RemoteFileBrowserHost.resolvePath(reqPath)
-                sendFiles([url])
+                guard !hostSessionViewOnly else {
+                    if let json = encodeControlJSON(["type": "fs_op_resp", "error": L10n.t("Blocked in View-Only mode", "被控端当前为只读模式")]) {
+                        bridge.sendControlJSON(json)
+                    }
+                    return
+                }
+                switch RemoteFileBrowserHost.resolveSafePath(reqPath) {
+                case .success(let url):
+                    sendFiles([url])
+                case .failure(let err):
+                    if let json = encodeControlJSON(["type": "fs_op_resp", "error": err.localizedDescription]) {
+                        bridge.sendControlJSON(json)
+                    }
+                }
             }
         case "fs_mkdir":
-            if isHostRoleActive && !hostSessionViewOnly, let reqPath = obj["path"] as? String {
+            if isHostRoleActive, let reqPath = obj["path"] as? String {
+                guard !hostSessionViewOnly else {
+                    if let json = encodeControlJSON(["type": "fs_op_resp", "error": L10n.t("Blocked in View-Only mode", "被控端当前为只读模式")]) {
+                        bridge.sendControlJSON(json)
+                    }
+                    return
+                }
                 let err = RemoteFileBrowserHost.makeDirectory(at: reqPath)
                 var payload: [String: Any] = ["type": "fs_op_resp"]
                 if let err { payload["error"] = err }
                 if let json = encodeControlJSON(payload) { bridge.sendControlJSON(json) }
             }
         case "fs_delete":
-            if isHostRoleActive && !hostSessionViewOnly, let reqPath = obj["path"] as? String {
+            if isHostRoleActive, let reqPath = obj["path"] as? String {
+                guard !hostSessionViewOnly else {
+                    if let json = encodeControlJSON(["type": "fs_op_resp", "error": L10n.t("Blocked in View-Only mode", "被控端当前为只读模式")]) {
+                        bridge.sendControlJSON(json)
+                    }
+                    return
+                }
                 let err = RemoteFileBrowserHost.trashItem(at: reqPath)
                 var payload: [String: Any] = ["type": "fs_op_resp"]
                 if let err { payload["error"] = err }
@@ -2045,6 +2408,7 @@ final class AppState {
                 remotePrivacyActive = en
             }
         case "clipboard_text", "clipboard_begin", "clipboard_chunk", "clipboard_end":
+            if isHostRoleActive && hostSessionViewOnly { return }
             clipboardSync.handleControlMessage(type: type, obj: obj)
         default:
             break
@@ -2138,4 +2502,8 @@ final class AppState {
             }
         }
     }
+}
+
+extension Notification.Name {
+    static let tailDeskOpenMainWindow = Notification.Name("com.taildesk.openMainWindow")
 }

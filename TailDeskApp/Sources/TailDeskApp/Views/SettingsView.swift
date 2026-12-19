@@ -22,6 +22,25 @@ struct SettingsView: View {
             // 1. Video & Network
             SettingsGroup(title: L10n.t("Video & Network", "画面与网络")) {
                 SettingsRow(
+                    title: L10n.t("Scene Preset", "场景画质预设"),
+                    subtitle: state.qualityConfig.preset.subtitle
+                ) {
+                    Picker(L10n.t("Scene Preset", "场景画质预设"), selection: Binding(
+                        get: { state.qualityConfig.preset },
+                        set: { state.applyQualityPreset($0) }
+                    )) {
+                        ForEach(QualityPreset.allCases) { p in
+                            Text(p.title).tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 156, alignment: .trailing)
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
                     title: L10n.t("Target Bitrate", "目标码率"),
                     subtitle: state.currentBitrateChoice == 0
                         ? L10n.t("Dynamically adapts to network bandwidth (up to 40 Mbps)", "根据网络带宽自动动态调节（最高 40 Mbps）")
@@ -96,6 +115,22 @@ struct SettingsView: View {
 
                 SettingsDivider()
 
+                SettingsRow(
+                    title: L10n.t("Text Sharpness (CAS)", "画面锐化增强 (CAS)"),
+                    subtitle: L10n.t("Contrast-adaptive luma sharpening for crisp code & UI text", "自适应对比度亮度锐化，让代码与小字体更锐利")
+                ) {
+                    Picker(L10n.t("Text Sharpness (CAS)", "画面锐化增强 (CAS)"), selection: $state.sharpnessLevel) {
+                        ForEach(SharpnessLevel.allCases) { s in
+                            Text(s.title).tag(s)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 175, alignment: .trailing)
+                }
+
+                SettingsDivider()
+
                 SettingsToggleRow(
                     title: L10n.t("Wi-Fi Burst Pacing", "Wi-Fi 突发平滑"),
                     subtitle: L10n.t("Smooth UDP packet bursts to reduce Wi-Fi jitter", "平滑无线网络数据包发送，减少画面卡顿与抖动"),
@@ -132,6 +167,30 @@ struct SettingsView: View {
                     title: L10n.t("Local Zero-Latency Cursor", "本地零延迟光标"),
                     subtitle: L10n.t("Render native pointer locally for crisp responsiveness", "优先在本地绘制鼠标指针，提升操作跟手度"),
                     isOn: $state.localCursorEnabled
+                )
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("Modifier Key Remap", "修饰键映射"),
+                    subtitle: L10n.t("Swap Command / Control / Option keys when controlling remote Macs", "跨键盘或跨习惯操作时互换 ⌘ / ⌃ / ⌥ 修饰键")
+                ) {
+                    Picker(L10n.t("Modifier Key Remap", "修饰键映射"), selection: $state.modifierRemap) {
+                        ForEach(ModifierRemapMode.allCases) { m in
+                            Text(m.title).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 210, alignment: .trailing)
+                }
+
+                SettingsDivider()
+
+                SettingsToggleRow(
+                    title: L10n.t("Merge Viewer Windows into Tabs", "多会话合并为标签页窗口"),
+                    subtitle: L10n.t("Open multiple remote Macs as native macOS window tabs instead of separate windows", "同时连接多台 Mac 时合并为原生标签页，减少桌面窗口杂乱"),
+                    isOn: $state.preferTabbedWindows
                 )
             }
 
@@ -473,6 +532,56 @@ struct SettingsView: View {
                         DiagnosticMetricTile(label: L10n.t("BWE", "带宽估计"), value: String(format: "%.1f Mbps", state.diagnosticStats.bweMbps))
                         DiagnosticMetricTile(label: L10n.t("Loss", "丢包率"), value: String(format: "%.1f%%", state.diagnosticStats.lossPct))
                         DiagnosticMetricTile(label: L10n.t("Enc / Dec", "编 / 解码"), value: String(format: "%.1f / %.1f ms", state.encodeMs, state.diagnosticDecodeMs))
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(L10n.t("Connection Audit Log (\(state.auditRecords.count))", "连接历史与审计日志 (\(state.auditRecords.count))"))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(L10n.t("Clear", "清空")) {
+                                state.clearAuditRecords()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .disabled(state.auditRecords.isEmpty)
+                        }
+
+                        if state.auditRecords.isEmpty {
+                            Text(L10n.t("No completed sessions recorded yet", "暂无连接审计记录"))
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 8)
+                        } else {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(state.auditRecords.prefix(15)) { rec in
+                                        HStack {
+                                            Text(rec.direction == "incoming" ? "↓" : "↑")
+                                                .foregroundStyle(rec.direction == "incoming" ? .green : .cyan)
+                                            Text(rec.peerName)
+                                                .font(.caption2.weight(.medium))
+                                            Text("(\(rec.pathType))")
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                            Spacer()
+                                            Text("\(rec.durationSeconds)s")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .padding(10)
+                            }
+                            .frame(maxHeight: 110)
+                            .background(
+                                Color.primary.opacity(0.04),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: 8) {

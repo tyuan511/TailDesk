@@ -33,12 +33,25 @@ enum InputModifierSanitizer {
 }
 
 final class InputInjector: @unchecked Sendable {
-    var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
-
     private let lock = NSLock()
+    private var _activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    var activeDisplayID: CGDirectDisplayID {
+        get { lock.withLock { _activeDisplayID } }
+        set {
+            lock.withLock {
+                if _activeDisplayID != newValue {
+                    _activeDisplayID = newValue
+                    hasCursorPoint = false
+                }
+            }
+        }
+    }
+
     private var pressedKeys: Set<UInt16> = []
+    private var pressedModifierKeys: Set<UInt16> = []
     private var pressedMouseButtons: Set<Int> = []
     private var lastCursorPoint: CGPoint = .zero
+    private var hasCursorPoint = false
     private var scrollRemX: Double = 0
     private var scrollRemY: Double = 0
     private var lastScrollNs: UInt64 = 0
@@ -48,8 +61,15 @@ final class InputInjector: @unchecked Sendable {
         return AXIsProcessTrustedWithOptions(opts)
     }
 
+    private func postEvent(_ ev: CGEvent?) {
+        guard let ev else { return }
+        ev.setIntegerValueField(.eventSourceUserData, value: kTailDeskInjectedEventTag)
+        ev.post(tap: .cghidEventTap)
+    }
+
     func inject(_ event: RemoteInputEvent) {
-        let bounds = CGDisplayBounds(activeDisplayID)
+        let did = activeDisplayID
+        let bounds = CGDisplayBounds(did)
         guard bounds.width > 0 && bounds.height > 0 else { return }
 
         switch event {
@@ -57,6 +77,7 @@ final class InputInjector: @unchecked Sendable {
             let pt = mapPoint(x: x, y: y, bounds: bounds)
             lock.lock()
             lastCursorPoint = pt
+            hasCursorPoint = true
             let activeBtn = activeDragButtonLocked()
             lock.unlock()
 
@@ -65,18 +86,16 @@ final class InputInjector: @unchecked Sendable {
                 if let b = activeBtn, b >= 2 {
                     ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(b))
                 }
-                ev.post(tap: .cghidEventTap)
+                postEvent(ev)
             }
 
         case let .mouseMoveDelta(dx, dy):
             lock.lock()
-            var pt = lastCursorPoint
-            if pt == .zero {
-                pt = CGPoint(x: bounds.midX, y: bounds.midY)
-            }
+            var pt = hasCursorPoint ? lastCursorPoint : CGPoint(x: bounds.midX, y: bounds.midY)
             pt.x = max(bounds.minX, min(bounds.maxX - 1, pt.x + dx))
             pt.y = max(bounds.minY, min(bounds.maxY - 1, pt.y + dy))
             lastCursorPoint = pt
+            hasCursorPoint = true
             let activeBtn = activeDragButtonLocked()
             lock.unlock()
 
@@ -87,13 +106,14 @@ final class InputInjector: @unchecked Sendable {
                 if let b = activeBtn, b >= 2 {
                     ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(b))
                 }
-                ev.post(tap: .cghidEventTap)
+                postEvent(ev)
             }
 
         case let .mouseDrag(button, x, y):
             let pt = mapPoint(x: x, y: y, bounds: bounds)
             lock.lock()
             lastCursorPoint = pt
+            hasCursorPoint = true
             pressedMouseButtons.insert(button)
             lock.unlock()
 
@@ -102,13 +122,19 @@ final class InputInjector: @unchecked Sendable {
                 if button >= 2 {
                     ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
                 }
-                ev.post(tap: .cghidEventTap)
+                postEvent(ev)
             }
 
-        case let .mouseDown(button, x, y, clickCount):
-            let pt = mapPoint(x: x, y: y, bounds: bounds)
+        case let .mouseDown(button, x, y, clickCount, relative):
+            let pt: CGPoint
             lock.lock()
+            if relative {
+                pt = hasCursorPoint ? lastCursorPoint : CGPoint(x: bounds.midX, y: bounds.midY)
+            } else {
+                pt = mapPoint(x: x, y: y, bounds: bounds)
+            }
             lastCursorPoint = pt
+            hasCursorPoint = true
             pressedMouseButtons.insert(button)
             lock.unlock()
 
@@ -118,13 +144,19 @@ final class InputInjector: @unchecked Sendable {
                 if button >= 2 {
                     ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
                 }
-                ev.post(tap: .cghidEventTap)
+                postEvent(ev)
             }
 
-        case let .mouseUp(button, x, y, clickCount):
-            let pt = mapPoint(x: x, y: y, bounds: bounds)
+        case let .mouseUp(button, x, y, clickCount, relative):
+            let pt: CGPoint
             lock.lock()
+            if relative {
+                pt = hasCursorPoint ? lastCursorPoint : CGPoint(x: bounds.midX, y: bounds.midY)
+            } else {
+                pt = mapPoint(x: x, y: y, bounds: bounds)
+            }
             lastCursorPoint = pt
+            hasCursorPoint = true
             pressedMouseButtons.remove(button)
             lock.unlock()
 
@@ -134,7 +166,7 @@ final class InputInjector: @unchecked Sendable {
                 if button >= 2 {
                     ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
                 }
-                ev.post(tap: .cghidEventTap)
+                postEvent(ev)
             }
 
         case let .scroll(dx, dy, continuous, phase, momentumPhase):
@@ -185,7 +217,7 @@ final class InputInjector: @unchecked Sendable {
                 if momentumPhase != 0 {
                     ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentumPhase))
                 }
-                ev.post(tap: .cghidEventTap)
+                postEvent(ev)
             }
 
         case let .keyDown(keyCode, flags):
@@ -195,7 +227,7 @@ final class InputInjector: @unchecked Sendable {
 
             if let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: true) {
                 ev.flags = InputModifierSanitizer.sanitizeCGFlags(flags)
-                ev.post(tap: .cghidEventTap)
+                postEvent(ev)
             }
 
         case let .keyUp(keyCode, flags):
@@ -205,14 +237,26 @@ final class InputInjector: @unchecked Sendable {
 
             if let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: false) {
                 ev.flags = InputModifierSanitizer.sanitizeCGFlags(flags)
-                ev.post(tap: .cghidEventTap)
+                postEvent(ev)
             }
 
         case let .flagsChanged(keyCode, flags):
+            let clean = InputModifierSanitizer.sanitizeCGFlags(flags)
+            lock.lock()
+            if clean.isEmpty {
+                pressedModifierKeys.removeAll()
+            } else if keyCode != 0 {
+                if Self.isModifierActive(keyCode: keyCode, flags: clean) {
+                    pressedModifierKeys.insert(keyCode)
+                } else {
+                    pressedModifierKeys.remove(keyCode)
+                }
+            }
+            lock.unlock()
             if let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: false) {
                 ev.type = .flagsChanged
-                ev.flags = InputModifierSanitizer.sanitizeCGFlags(flags)
-                ev.post(tap: .cghidEventTap)
+                ev.flags = clean
+                postEvent(ev)
             }
 
         case .releaseAll:
@@ -223,29 +267,49 @@ final class InputInjector: @unchecked Sendable {
     func releaseAll() {
         lock.lock()
         let keys = pressedKeys
+        let modKeys = pressedModifierKeys
         let buttons = pressedMouseButtons
         let pt = lastCursorPoint
         pressedKeys.removeAll()
+        pressedModifierKeys.removeAll()
         pressedMouseButtons.removeAll()
         lock.unlock()
 
         for keyCode in keys {
             if let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: false) {
                 ev.flags = []
-                ev.post(tap: .cghidEventTap)
+                postEvent(ev)
             }
         }
         for button in buttons {
             let (type, btn) = mouseButtonUp(button)
             if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
                 ev.setIntegerValueField(.mouseEventClickState, value: 1)
-                ev.post(tap: .cghidEventTap)
+                if button >= 2 {
+                    ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+                }
+                postEvent(ev)
             }
         }
-        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
-            ev.type = .flagsChanged
-            ev.flags = []
-            ev.post(tap: .cghidEventTap)
+        let modsToRelease: [UInt16] = modKeys.isEmpty ? [55, 56, 58, 59] : Array(modKeys)
+        for modKey in modsToRelease {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(modKey), keyDown: false) {
+                ev.type = .flagsChanged
+                ev.flags = []
+                postEvent(ev)
+            }
+        }
+    }
+
+    private static func isModifierActive(keyCode: UInt16, flags: CGEventFlags) -> Bool {
+        switch keyCode {
+        case 54, 55: return flags.contains(.maskCommand)
+        case 56, 60: return flags.contains(.maskShift)
+        case 58, 61: return flags.contains(.maskAlternate)
+        case 59, 62: return flags.contains(.maskControl)
+        case 57: return flags.contains(.maskAlphaShift)
+        case 63: return flags.contains(.maskSecondaryFn)
+        default: return !flags.isEmpty
         }
     }
 

@@ -275,8 +275,111 @@ struct QualityConfig: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+enum ModifierRemapMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none = "none"
+    case swapCmdCtrl = "swap_cmd_ctrl"
+    case swapCmdOpt = "swap_cmd_opt"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: L10n.t("Default (No Remap)", "默认键位（不映射）")
+        case .swapCmdCtrl: L10n.t("Swap ⌘ Command ↔ ⌃ Control", "互换 ⌘ Command ↔ ⌃ Control")
+        case .swapCmdOpt: L10n.t("Swap ⌘ Command ↔ ⌥ Option", "互换 ⌘ Command ↔ ⌥ Option")
+        }
+    }
+}
+
+enum SharpnessLevel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off = "off"
+    case auto = "auto"
+    case crisp = "crisp"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: L10n.t("Off", "关闭")
+        case .auto: L10n.t("Auto (Subtle)", "自动（柔和锐化）")
+        case .crisp: L10n.t("Crisp Text (CAS+)", "文字增强（高清锐利）")
+        }
+    }
+}
+
+struct CustomShortcutMacro: Codable, Identifiable, Hashable, Sendable {
+    var id: String = UUID().uuidString
+    var title: String
+    var keyCode: UInt16
+    var modifiersRaw: UInt
+    var displayCombo: String
+
+    static let defaults: [CustomShortcutMacro] = [
+        CustomShortcutMacro(title: "Screenshot Area", keyCode: 21 /* 4 */, modifiersRaw: (1 << 17) | (1 << 20), displayCombo: "⇧⌘4"),
+        CustomShortcutMacro(title: "Hide Window", keyCode: 4 /* H */, modifiersRaw: (1 << 20), displayCombo: "⌘H"),
+        CustomShortcutMacro(title: "Toggle Dock", keyCode: 2 /* D */, modifiersRaw: (1 << 19) | (1 << 20), displayCombo: "⌥⌘D"),
+    ]
+}
+
+struct ChatMessageItem: Identifiable, Sendable {
+    let id = UUID()
+    let sender: String
+    let text: String
+    let isLocal: Bool
+    let timestamp: Date
+}
+
+struct ClipboardHistoryItem: Identifiable, Sendable {
+    let id = UUID()
+    let kind: String // "text" | "rtf" | "image"
+    let preview: String
+    let fullText: String?
+    let direction: String // "local" | "remote"
+    let timestamp: Date
+}
+
+struct ConnectionAuditRecord: Codable, Identifiable, Sendable {
+    var id: String = UUID().uuidString
+    var peerName: String
+    var direction: String // "incoming" | "outgoing"
+    var pathType: String  // "LAN" | "Tailscale" | "Direct"
+    var startedAt: UInt64
+    var durationSeconds: UInt64
+}
+
+enum VirtualDisplayPreset: String, CaseIterable, Identifiable, Sendable {
+    case matchLocal = "match_local"
+    case fhd1080 = "1920x1080"
+    case qhd1440 = "2560x1440"
+    case retina1600 = "2560x1600"
+    case uhd4k = "3840x2160"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .matchLocal: L10n.t("Match Local Screen (Auto)", "自动匹配本机屏幕比例")
+        case .fhd1080: "1920×1080 (16:9 FHD)"
+        case .qhd1440: "2560×1440 (16:9 HiDPI)"
+        case .retina1600: "2560×1600 (16:10 HiDPI)"
+        case .uhd4k: "3840×2160 (4K HiDPI)"
+        }
+    }
+
+    var dimensions: (width: UInt32, height: UInt32, hiDPI: Bool)? {
+        switch self {
+        case .matchLocal: nil
+        case .fhd1080: (1920, 1080, false)
+        case .qhd1440: (2560, 1440, true)
+        case .retina1600: (2560, 1600, true)
+        case .uhd4k: (1920, 1080, true) // 1920x1080 logical @2x = 3840x2160 native pixels
+        }
+    }
+}
+
 enum VideoScaleMode: String, CaseIterable, Identifiable, Sendable {
     case fit
+    case fill
     case actual
 
     var id: String { rawValue }
@@ -284,6 +387,7 @@ enum VideoScaleMode: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .fit: L10n.t("Fit Window", "自适应窗口")
+        case .fill: L10n.t("Stretch to Fill", "拉伸铺满窗口")
         case .actual: L10n.t("1:1 Native Pixels", "1:1 原生像素")
         }
     }
@@ -291,6 +395,7 @@ enum VideoScaleMode: String, CaseIterable, Identifiable, Sendable {
     var icon: HugeIcon {
         switch self {
         case .fit: .aspectRatio
+        case .fill: .expand
         case .actual: .oneSquare
         }
     }
@@ -495,8 +600,8 @@ enum RemoteInputEvent: Codable, Sendable {
     case mouseMove(x: Double, y: Double)
     case mouseMoveDelta(dx: Double, dy: Double)
     case mouseDrag(button: Int, x: Double, y: Double)
-    case mouseDown(button: Int, x: Double, y: Double, clickCount: Int)
-    case mouseUp(button: Int, x: Double, y: Double, clickCount: Int)
+    case mouseDown(button: Int, x: Double, y: Double, clickCount: Int, relative: Bool = false)
+    case mouseUp(button: Int, x: Double, y: Double, clickCount: Int, relative: Bool = false)
     case scroll(dx: Double, dy: Double, continuous: Bool, phase: UInt32 = 0, momentumPhase: UInt32 = 0)
     case keyDown(keyCode: UInt16, flags: UInt64)
     case keyUp(keyCode: UInt16, flags: UInt64)
@@ -504,7 +609,7 @@ enum RemoteInputEvent: Codable, Sendable {
     case releaseAll
 
     enum CodingKeys: String, CodingKey {
-        case type, x, y, button, clickCount, dx, dy, continuous, phase, momentumPhase, keyCode, flags
+        case type, x, y, button, clickCount, relative, dx, dy, continuous, phase, momentumPhase, keyCode, flags
     }
 
     init(from decoder: Decoder) throws {
@@ -518,9 +623,21 @@ enum RemoteInputEvent: Codable, Sendable {
         case "mouse_drag":
             self = .mouseDrag(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y))
         case "mouse_down":
-            self = .mouseDown(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y), clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount) ?? 1)
+            self = .mouseDown(
+                button: try c.decode(Int.self, forKey: .button),
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount) ?? 1,
+                relative: try c.decodeIfPresent(Bool.self, forKey: .relative) ?? false
+            )
         case "mouse_up":
-            self = .mouseUp(button: try c.decode(Int.self, forKey: .button), x: try c.decode(Double.self, forKey: .x), y: try c.decode(Double.self, forKey: .y), clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount) ?? 1)
+            self = .mouseUp(
+                button: try c.decode(Int.self, forKey: .button),
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount) ?? 1,
+                relative: try c.decodeIfPresent(Bool.self, forKey: .relative) ?? false
+            )
         case "scroll":
             self = .scroll(
                 dx: try c.decode(Double.self, forKey: .dx),
@@ -558,18 +675,20 @@ enum RemoteInputEvent: Codable, Sendable {
             try c.encode(button, forKey: .button)
             try c.encode(x, forKey: .x)
             try c.encode(y, forKey: .y)
-        case let .mouseDown(button, x, y, clickCount):
+        case let .mouseDown(button, x, y, clickCount, relative):
             try c.encode("mouse_down", forKey: .type)
             try c.encode(button, forKey: .button)
             try c.encode(x, forKey: .x)
             try c.encode(y, forKey: .y)
             try c.encode(clickCount, forKey: .clickCount)
-        case let .mouseUp(button, x, y, clickCount):
+            if relative { try c.encode(true, forKey: .relative) }
+        case let .mouseUp(button, x, y, clickCount, relative):
             try c.encode("mouse_up", forKey: .type)
             try c.encode(button, forKey: .button)
             try c.encode(x, forKey: .x)
             try c.encode(y, forKey: .y)
             try c.encode(clickCount, forKey: .clickCount)
+            if relative { try c.encode(true, forKey: .relative) }
         case let .scroll(dx, dy, continuous, phase, momentumPhase):
             try c.encode("scroll", forKey: .type)
             try c.encode(dx, forKey: .dx)

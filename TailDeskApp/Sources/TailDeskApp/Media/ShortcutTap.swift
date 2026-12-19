@@ -16,6 +16,7 @@ final class GlobalShortcutTap {
     private nonisolated(unsafe) var eventTap: CFMachPort?
     private nonisolated(unsafe) var runLoopSource: CFRunLoopSource?
     private var isRunning = false
+    private var swallowedKeyCodes: Set<UInt16> = []
 
     /// Attempts to start a `CGEventTap`. Returns `true` if the system tap succeeded
     /// (Accessibility permission granted), or `false` if caller should fall back to local monitor.
@@ -57,6 +58,7 @@ final class GlobalShortcutTap {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        swallowedKeyCodes.removeAll()
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
@@ -134,11 +136,19 @@ final class GlobalShortcutTap {
             return false
         }()
 
+        if type == .keyUp && swallowedKeyCodes.remove(keyCode) != nil {
+            let cleanFlags = InputModifierSanitizer.sanitizeCGFlags(flags.rawValue).rawValue
+            onForwardInput?(.keyUp(keyCode: keyCode, flags: cleanFlags))
+            return nil
+        }
+
         if isGlobalSystemCombo && (type == .keyDown || type == .keyUp) {
             let cleanFlags = InputModifierSanitizer.sanitizeCGFlags(flags.rawValue).rawValue
             if type == .keyDown {
+                swallowedKeyCodes.insert(keyCode)
                 onForwardInput?(.keyDown(keyCode: keyCode, flags: cleanFlags))
             } else {
+                swallowedKeyCodes.remove(keyCode)
                 onForwardInput?(.keyUp(keyCode: keyCode, flags: cleanFlags))
             }
             return nil

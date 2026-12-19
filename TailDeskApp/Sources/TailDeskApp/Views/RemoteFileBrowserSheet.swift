@@ -31,11 +31,12 @@ struct RemoteFileBrowserSheet: View {
                         .truncationMode(.head)
                 }
                 Spacer()
-                Button(L10n.t("Upload", "上传文件")) {
+                Button(L10n.t("Upload to Downloads", "上传到远端下载目录")) {
                     session.pickAndSendFiles()
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.small)
+                .disabled(!session.isConnected || session.hostEnforcedViewOnly)
 
                 Button(L10n.t("New Folder", "新建文件夹")) {
                     newFolderName = ""
@@ -43,6 +44,7 @@ struct RemoteFileBrowserSheet: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
+                .disabled(!session.isConnected || session.hostEnforcedViewOnly)
 
                 Button(L10n.t("Close", "关闭")) {
                     dismiss()
@@ -163,6 +165,7 @@ struct RemoteFileBrowserSheet: View {
                         }
                         .buttonStyle(.glassProminent)
                         .controlSize(.mini)
+                        .disabled(!session.isConnected || session.hostEnforcedViewOnly)
 
                         Button(role: .destructive) {
                             session.deleteRemoteFile(path: entry.path)
@@ -172,6 +175,7 @@ struct RemoteFileBrowserSheet: View {
                         }
                         .buttonStyle(.glass)
                         .controlSize(.mini)
+                        .disabled(!session.isConnected || session.hostEnforcedViewOnly)
                         .help(L10n.t("Move to Trash", "移到废纸篓"))
                     }
                     .contentShape(Rectangle())
@@ -187,6 +191,17 @@ struct RemoteFileBrowserSheet: View {
             }
         }
         .frame(width: 680, height: 480)
+        .overlay(alignment: .bottom) {
+            if let toast = session.transientToast {
+                Text(toast)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .glassEffect(.regular, in: Capsule())
+                    .padding(.bottom, 12)
+                    .allowsHitTesting(false)
+            }
+        }
         .onAppear {
             session.browseRemoteDirectory(session.remoteBrowsePath.isEmpty ? "~" : session.remoteBrowsePath)
         }

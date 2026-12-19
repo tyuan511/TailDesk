@@ -11,6 +11,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     var onAudioBuffer: ((CMSampleBuffer) -> Void)?
     var onError: ((String) -> Void)?
 
+    private let cacheLock = NSLock()
     private var stream: SCStream?
     private var cachedContent: SCShareableContent?
     private var cachedDisplays: [SCDisplay] = []
@@ -26,6 +27,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var nativeRefreshPassthrough = false
     private var cadence = FrameCadence()
     private var nextFrameNs: UInt64 = 0
+    private var lastSubmittedPts: CMTime = .invalid
     private var pending: (buffer: CVPixelBuffer, pts: CMTime, dirty: Double, displayNs: UInt64, arrivalNs: UInt64)?
     private var lastEmittedFrame: (buffer: CVPixelBuffer, pts: CMTime, dirty: Double)?
     private var sampleStreamID: ObjectIdentifier?
@@ -36,7 +38,18 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var ticks = 0
     private var submitted = 0
     private var staticFrameStreak = 0
+    private var backgroundIdleThrottle = false
     private var screenObserver: NSObjectProtocol?
+
+    func setBackgroundIdle(_ idle: Bool) {
+        sampleQueue.async { [self] in
+            backgroundIdleThrottle = idle
+            if !idle {
+                nextFrameNs = 0
+                cadence = FrameCadence()
+            }
+        }
+    }
 
     override init() {
         super.init()
@@ -56,9 +69,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func invalidateContentCache() {
-        cachedContent = nil
+        cacheLock.withLock { cachedContent = nil }
     }
 
+    @MainActor
     static func enumerateDisplays() async -> [DisplayInfo] {
         var result: [DisplayInfo] = []
         let screens = NSScreen.screens
@@ -87,13 +101,19 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     static func backingScale(for displayID: CGDirectDisplayID) -> Double {
-        for screen in NSScreen.screens {
-            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-               num.uint32Value == displayID {
-                return max(1.0, Double(screen.backingScaleFactor))
-            }
+        // Thread-safe CoreGraphics query (avoids reading AppKit NSScreen.screens off MainActor).
+        if let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0 {
+            let scale = Double(mode.pixelWidth) / Double(mode.width)
+            if scale >= 1.0 && scale <= 4.0 { return scale }
         }
         return 1.0
+    }
+
+    private static func displayRefreshHz(for displayID: CGDirectDisplayID) -> Int {
+        if let mode = CGDisplayCopyDisplayMode(displayID), mode.refreshRate > 1.0 {
+            return Int(mode.refreshRate.rounded())
+        }
+        return 60
     }
 
     static func outputSize(for display: SCDisplay, backingScale: Double, config: QualityConfig) -> (width: Int, height: Int) {
@@ -121,9 +141,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let (outW, outH) = Self.outputSize(for: display, backingScale: backingScale, config: config)
         streamCfg.width = outW
         streamCfg.height = outH
-        let displayMaxHz = Int((NSScreen.screens.first(where: {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
-        })?.maximumFramesPerSecond ?? 60))
+        let displayMaxHz = Self.displayRefreshHz(for: display.displayID)
         let limit = displayMaxHz > 0 ? displayMaxHz : 60
         let effectiveFps = max(15, min(120, Int(config.targetFps), limit))
         let isNativeRefresh = (effectiveFps == limit)
@@ -134,8 +152,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             ? CMTimeScale(max(15, Int((Double(effectiveFps) * 1.15).rounded())))
             : CMTimeScale(effectiveFps)
         streamCfg.minimumFrameInterval = CMTime(value: 1, timescale: intervalScale)
-        // One surface each for capture, the pending sample and VideoToolbox.
-        streamCfg.queueDepth = 3
+        // Headroom for capture, pending slot, VideoToolbox, and optional 180ms settle reference.
+        streamCfg.queueDepth = 4
         if diagnostics {
             FileHandle.standardError.write(Data("[capture] requested=\(config.targetFps) display=\(displayMaxHz) effective=\(effectiveFps) native=\(isNativeRefresh) depth=\(streamCfg.queueDepth)\n".utf8))
         }
@@ -164,7 +182,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
             return nil
         }
-        cachedContent = content
+        cacheLock.withLock { cachedContent = content }
         cachedDisplays = content.displays
         var scales: [CGDirectDisplayID: Double] = [:]
         for d in content.displays {
@@ -212,14 +230,15 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
         var content: SCShareableContent
         var usedCache = false
-        if let cached = cachedContent,
+        let existingCache = cacheLock.withLock { cachedContent }
+        if let cached = existingCache,
            cached.displays.contains(where: { $0.displayID == displayID }) || !cached.displays.isEmpty,
            (targetWindowID == nil || cached.windows.contains(where: { $0.windowID == targetWindowID })) {
             content = cached
             usedCache = true
         } else {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            cachedContent = content
+            cacheLock.withLock { cachedContent = content }
         }
         let tContent = tailDeskUptimeNs()
         cachedDisplays = content.displays
@@ -338,6 +357,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             periodNs = fps == 0 ? 0 : 1_000_000_000 / UInt64(fps)
             nativeRefreshPassthrough = nativeRefresh
             nextFrameNs = 0
+            lastSubmittedPts = .invalid
             cadence = FrameCadence()
             pending = nil
             lastEmittedFrame = nil
@@ -439,7 +459,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         pending = nil
         trailingTimer?.cancel()
         trailingTimer = nil
-        if staticFrameStreak > 4 {
+        if backgroundIdleThrottle {
+            // Viewer window minimized/occluded: drop capture rate to ~2 FPS to save 95% CPU/GPU/bandwidth.
+            nextFrameNs = now + 500_000_000
+        } else if staticFrameStreak > 4 {
             nextFrameNs = now + 125_000_000
         } else if nativeRefreshPassthrough {
             // Native refresh: never hold real VSync ticks behind a full-period timer;
@@ -449,7 +472,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             nextFrameNs = cadence.afterEmission(at: now, period: periodNs)
         }
         if diagnostics { submitted += 1 }
-        onPixelBuffer?(frame.buffer, frame.pts, frame.dirty, frame.displayNs, frame.arrivalNs)
+        let safePts = monotonicPts(frame.pts)
+        onPixelBuffer?(frame.buffer, safePts, frame.dirty, frame.displayNs, frame.arrivalNs)
 
         // Post-scroll crisp refinement: when motion stops, macOS stops delivering .complete
         // frames, leaving the softer motion-QP frame on screen. Arm a single 180ms settle pass
@@ -457,14 +481,14 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         crispSettleTimer?.cancel()
         crispSettleTimer = nil
         if frame.dirty > 0.05 {
-            lastEmittedFrame = (frame.buffer, frame.pts, frame.dirty)
+            lastEmittedFrame = (frame.buffer, safePts, frame.dirty)
             let timer = DispatchSource.makeTimerSource(flags: [], queue: sampleQueue)
             timer.setEventHandler { [weak self] in
                 guard let self, let settled = self.lastEmittedFrame else { return }
                 self.lastEmittedFrame = nil
                 self.crispSettleTimer?.cancel()
                 self.crispSettleTimer = nil
-                let crispPts = CMTimeAdd(settled.pts, CMTime(value: 180, timescale: 1000))
+                let crispPts = self.monotonicPts(CMTimeAdd(settled.pts, CMTime(value: 180, timescale: 1000)))
                 self.onPixelBuffer?(settled.buffer, crispPts, 0.0, 0, tailDeskUptimeNs())
             }
             timer.schedule(deadline: .now() + .milliseconds(180))
@@ -473,6 +497,16 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         } else {
             lastEmittedFrame = nil
         }
+    }
+
+    private func monotonicPts(_ candidate: CMTime) -> CMTime {
+        if lastSubmittedPts.isValid && CMTimeCompare(candidate, lastSubmittedPts) <= 0 {
+            let bumped = CMTimeAdd(lastSubmittedPts, CMTime(value: 1, timescale: 1000))
+            lastSubmittedPts = bumped
+            return bumped
+        }
+        lastSubmittedPts = candidate
+        return candidate
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {

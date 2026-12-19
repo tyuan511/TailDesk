@@ -27,11 +27,15 @@ struct RemoteViewerView: View {
 
                 MetalVideoView(
                     frameRelay: session.frameRelay,
-                    inputEnabled: session.inputControlEnabled,
+                    inputEnabled: session.inputControlEnabled && !session.hostEnforcedViewOnly,
                     localCursorEnabled: session.localCursorEnabled,
                     remoteCursorShape: session.remoteCursorShape,
                     captureShortcuts: session.captureShortcuts,
                     relativeMouseMode: session.relativeMouseMode,
+                    laserAnnotateMode: session.laserAnnotateMode,
+                    modifierRemap: session.modifierRemap,
+                    mouseSensitivity: session.mouseSensitivity,
+                    sharpnessLevel: session.sharpnessLevel,
                     scaleMode: session.videoScaleMode,
                     zoomScale: session.zoomScale,
                     onInputEvent: { session.sendInput($0) },
@@ -60,6 +64,9 @@ struct RemoteViewerView: View {
                             session.relativeMouseMode = false
                             session.showToast(L10n.t("Relative mouse released (⌃⌥Esc)", "已释放相对鼠标锁定（⌃⌥Esc）"))
                         }
+                    },
+                    onLaserAnnotate: { action, x, y in
+                        session.sendLaserAnnotate(action: action, x: x, y: y)
                     }
                 )
 
@@ -137,7 +144,23 @@ struct RemoteViewerView: View {
                         }
                         Spacer()
                     }
+                    .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
+                }
+
+                if session.showCollabDrawer {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            CollaborationDrawerView(session: session) {
+                                session.showCollabDrawer = false
+                            }
+                            .padding(.top, isFullScreen && (fullScreenBarVisible || fullScreenBarPinned) ? 58 : 14)
+                            .padding(.trailing, 14)
+                        }
+                        Spacer()
+                    }
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
 
                 if let toast = session.transientToast {
@@ -150,6 +173,7 @@ struct RemoteViewerView: View {
                             .padding(.top, isFullScreen && (fullScreenBarVisible || fullScreenBarPinned) ? 56 : 12)
                         Spacer()
                     }
+                    .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
@@ -161,10 +185,18 @@ struct RemoteViewerView: View {
         .background(WindowAccessor { win in
             if hostedWindow !== win {
                 hostedWindow = win
+                win.tabbingIdentifier = "TailDeskViewer"
+                win.tabbingMode = session.preferTabbedWindows ? .preferred : .disallowed
                 syncTrafficLightMetrics(for: win)
                 applyInitialWindowSizeIfReady(for: win)
             }
         })
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+            if let win = note.object as? NSWindow, win === hostedWindow {
+                let visible = win.occlusionState.contains(.visible)
+                session.setViewerIdle(!visible)
+            }
+        }
         .onChange(of: session.codecStatus.width) { _, newW in
             if newW > 0 {
                 applyInitialWindowSizeIfReady(for: hostedWindow)
@@ -280,6 +312,12 @@ struct RemoteViewerView: View {
                     Text(session.machine.name)
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
+                    Text(session.connectionPathLabel)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
                     if session.hostEnforcedViewOnly {
                         Text(L10n.t("View-Only", "仅限观看"))
                             .font(.caption2.weight(.semibold))
@@ -333,21 +371,33 @@ struct RemoteViewerView: View {
                             }
                         }
                         Divider()
-                        if session.remoteDisplays.count > 1 {
-                            Menu(L10n.t("Open Display in New Window", "在新窗口打开显示器")) {
-                                ForEach(Array(session.remoteDisplays.enumerated()), id: \.element.id) { idx, d in
-                                    Button("\(idx + 1). \(d.name) (\(d.resolutionLabel))") {
-                                        session.onOpenDisplayInNewWindow?(session.machine, d.id)
-                                    }
-                                }
+                    }
+                    Menu(L10n.t("Virtual Display Studio", "虚拟显示器预设")) {
+                        ForEach(VirtualDisplayPreset.allCases) { preset in
+                            Button(preset.title) {
+                                session.applyVirtualDisplayPreset(preset, window: hostedWindow)
                             }
+                        }
+                        if session.matchClientResolution {
                             Divider()
+                            Button(L10n.t("Restore Host Physical Display", "还原被控端物理显示器")) {
+                                session.toggleMatchClientResolution(for: hostedWindow)
+                            }
                         }
                     }
-                    Toggle(L10n.t("Match Local Screen (Virtual Display)", "自适应匹配本机分辨率（虚拟屏）"), isOn: Binding(
-                        get: { session.matchClientResolution },
-                        set: { _ in session.toggleMatchClientResolution(for: hostedWindow) }
-                    ))
+                    Divider()
+                    Menu(L10n.t("Quality Preset", "画质场景预设")) {
+                        ForEach(QualityPreset.allCases) { preset in
+                            Button("\(preset.title) — \(preset.subtitle)") {
+                                session.applyQualityPreset(preset)
+                            }
+                        }
+                    }
+                    Picker(L10n.t("Text Sharpness (CAS)", "画面锐化 (CAS)"), selection: $session.sharpnessLevel) {
+                        ForEach(SharpnessLevel.allCases) { s in
+                            Text(s.title).tag(s)
+                        }
+                    }
                     Divider()
                     Section(L10n.t("Bitrate", "码率")) {
                         Picker(L10n.t("Bitrate", "码率"), selection: Binding(
@@ -426,13 +476,17 @@ struct RemoteViewerView: View {
                 Button {
                     session.toggleInputControl()
                 } label: {
+                    let effectiveInput = session.inputControlEnabled && !session.hostEnforcedViewOnly
                     titleBarIcon(
-                        session.inputControlEnabled ? .cursor : .unavailable,
-                        active: session.inputControlEnabled
+                        effectiveInput ? .cursor : .unavailable,
+                        active: effectiveInput
                     )
                 }
                 .buttonStyle(.plain)
-                .help(session.inputControlEnabled ? L10n.t("Input control enabled", "键鼠控制已开启") : L10n.t("Input control paused", "键鼠控制已暂停"))
+                .disabled(session.hostEnforcedViewOnly)
+                .help(session.hostEnforcedViewOnly
+                    ? L10n.t("Host enforced View-Only mode", "被控端已锁定为仅限观看（只读）")
+                    : (session.inputControlEnabled ? L10n.t("Input control enabled", "键鼠控制已开启") : L10n.t("Input control paused", "键鼠控制已暂停")))
 
                 Button {
                     session.toggleAudio()
@@ -446,11 +500,46 @@ struct RemoteViewerView: View {
                 .help(session.audioEnabled ? L10n.t("Audio enabled", "声音已开启") : L10n.t("Audio muted", "声音已静音"))
 
                 Button {
+                    session.toggleLaserAnnotate()
+                } label: {
+                    Image(systemName: session.laserAnnotateMode ? "laser.burst" : "pencil.tip")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(session.laserAnnotateMode ? Color.red : Color.secondary)
+                        .frame(width: 28, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(session.hostEnforcedViewOnly)
+                .help(session.laserAnnotateMode ? L10n.t("Laser Annotation ON", "激光笔批注已开启") : L10n.t("Laser Pointer & Annotation", "激光笔 / 屏幕批注"))
+
+                Button {
+                    session.showCollabDrawer.toggle()
+                    if session.showCollabDrawer { session.unreadChatCount = 0 }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(session.showCollabDrawer ? Color.cyan : Color.secondary)
+                            .frame(width: 28, height: 24)
+                        if session.unreadChatCount > 0 {
+                            Circle()
+                                .fill(.red)
+                                .frame(width: 7, height: 7)
+                                .offset(x: -2, y: 2)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("Quick Chat & Clipboard History", "远程对话与剪贴板历史"))
+
+                Button {
                     showFileBrowser = true
                 } label: {
                     titleBarIcon(.fileUpload)
                 }
                 .buttonStyle(.plain)
+                .disabled(!session.isConnected || session.hostEnforcedViewOnly)
                 .help(L10n.t("Remote File Browser", "远端文件浏览器"))
 
                 Button {
@@ -463,6 +552,7 @@ struct RemoteViewerView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!session.isConnected || session.hostEnforcedViewOnly)
                 .help(session.micPassthroughEnabled ? L10n.t("Microphone passthrough ON", "麦克风透传已开启") : L10n.t("Microphone passthrough OFF", "开启双向麦克风透传"))
 
                 Menu {
@@ -475,6 +565,46 @@ struct RemoteViewerView: View {
                         Button(L10n.t("⌘ Q  Quit App", "⌘ Q  退出应用")) { session.sendShortcut(keyCode: 12, flags: [.command], label: "⌘ Q") }
                         Button(L10n.t("⌘ ⌥ Esc  Force Quit", "⌘ ⌥ Esc  强制退出")) { session.sendShortcut(keyCode: 53, flags: [.command, .option], label: "⌘ ⌥ Esc") }
                         Button(L10n.t("⌃ ⌘ Q  Lock Screen", "⌃ ⌘ Q  锁屏")) { session.sendShortcut(keyCode: 12, flags: [.control, .command], label: "⌃ ⌘ Q") }
+                        if !session.customMacros.isEmpty {
+                            Divider()
+                            ForEach(session.customMacros) { macro in
+                                Button("\(macro.displayCombo)  \(macro.title)") {
+                                    session.sendCustomMacro(macro)
+                                }
+                            }
+                        }
+                    }
+                    .disabled(session.hostEnforcedViewOnly)
+                    Menu(L10n.t("Input & Gamepad", "操控映射与游戏手柄")) {
+                        Picker(L10n.t("Modifier Remap", "修饰键映射"), selection: $session.modifierRemap) {
+                            ForEach(ModifierRemapMode.allCases) { m in
+                                Text(m.title).tag(m)
+                            }
+                        }
+                        Menu(L10n.t("Relative Mouse Sensitivity", "相对鼠标灵敏度")) {
+                            ForEach([0.5, 0.75, 1.0, 1.5, 2.0], id: \.self) { sens in
+                                Button(String(format: "%.2gx%@", sens, abs(session.mouseSensitivity - sens) < 0.05 ? "  ✓" : "")) {
+                                    session.mouseSensitivity = sens
+                                }
+                            }
+                        }
+                        Divider()
+                        Toggle(L10n.t("Gamepad Passthrough", "游戏手柄透传"), isOn: Binding(
+                            get: { session.gamepadEnabled },
+                            set: { _ in session.toggleGamepadPassthrough() }
+                        ))
+                        Picker(L10n.t("Gamepad Profile", "手柄映射方案"), selection: Binding(
+                            get: { session.gamepadProfile },
+                            set: { session.setGamepadProfile($0) }
+                        )) {
+                            ForEach(GamepadMappingProfile.allCases) { p in
+                                Text(p.title).tag(p)
+                            }
+                        }
+                        if !session.connectedGamepads.isEmpty {
+                            Divider()
+                            Text(L10n.t("Connected: \(session.connectedGamepads.joined(separator: ", "))", "已连接手柄：\(session.connectedGamepads.joined(separator: ", "))"))
+                        }
                     }
                     Toggle(L10n.t("Capture Shortcuts (⌃⌥Esc exit)", "快捷键透传（⌃⌥Esc 退出）"), isOn: Binding(
                         get: { session.captureShortcuts },
@@ -499,6 +629,10 @@ struct RemoteViewerView: View {
                     Toggle(L10n.t("Remote Privacy Screen", "远端防窥黑屏"), isOn: Binding(
                         get: { session.remotePrivacyActive },
                         set: { _ in session.toggleRemotePrivacyScreen() }
+                    ))
+                    Toggle(L10n.t("Lock Host Physical Input", "锁定被控端物理键鼠"), isOn: Binding(
+                        get: { session.remoteInputLocked },
+                        set: { _ in session.toggleRemoteInputLock() }
                     ))
                     Divider()
                     Button {

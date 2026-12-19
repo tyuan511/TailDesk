@@ -1,10 +1,18 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    var onWillTerminate: (() -> Void)?
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // Keep app & host service alive in the MenuBarExtra when the main window is closed.
         false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Always restore physical speaker mute, input blocker, and finalize recordings on ⌘Q / Dock Quit / logout.
+        onWillTerminate?()
     }
 }
 
@@ -17,15 +25,19 @@ struct TailDeskApp: App {
         Window("TailDesk", id: "main") {
             MainContentView(state: appState)
                 .frame(minWidth: 920, minHeight: 620)
+                .onAppear {
+                    let stateRef = appState
+                    appDelegate.onWillTerminate = { [weak stateRef] in
+                        stateRef?.stopHosting()
+                        stateRef?.disconnectAllSessions()
+                    }
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button(L10n.t("Quick Connect…", "快速连接设备…")) {
-                    appState.showQuickConnect = true
-                }
-                .keyboardShortcut("k", modifiers: .command)
+                QuickConnectMenuCommand(state: appState)
             }
         }
 
@@ -40,9 +52,7 @@ struct TailDeskApp: App {
                 .frame(minWidth: 800, minHeight: 520)
                 .navigationTitle(session.machine.name)
             } else {
-                Text(L10n.t("Session ended", "会话已结束"))
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 420, minHeight: 280)
+                EndedSessionDismissView(sessionID: sessionID)
             }
         }
         .windowStyle(.hiddenTitleBar)
@@ -52,7 +62,7 @@ struct TailDeskApp: App {
         MenuBarExtra {
             TailDeskMenuBarContent(state: appState)
         } label: {
-            Image(nsImage: menuBarIcon.nsImage(size: 16))
+            TailDeskMenuBarLabel(icon: menuBarIcon)
         }
     }
 
@@ -67,6 +77,52 @@ struct TailDeskApp: App {
             return .display
         }
         return .macMini
+    }
+}
+
+private struct TailDeskMenuBarLabel: View {
+    let icon: HugeIcon
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Image(nsImage: icon.nsImage(size: 16))
+            .onReceive(NotificationCenter.default.publisher(for: .tailDeskOpenMainWindow)) { _ in
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "main")
+            }
+    }
+}
+
+private struct QuickConnectMenuCommand: View {
+    @Bindable var state: AppState
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button(L10n.t("Quick Connect…", "快速连接设备…")) {
+            NSApp.activate(ignoringOtherApps: true)
+            openWindow(id: "main")
+            state.showQuickConnect = true
+        }
+        // Use ⇧⌘K instead of ⌘K so remote desktop apps (VS Code, Cursor, Slack, Notion) never lose ⌘K.
+        .keyboardShortcut("k", modifiers: [.command, .shift])
+    }
+}
+
+private struct EndedSessionDismissView: View {
+    let sessionID: String?
+    @Environment(\.dismissWindow) private var dismissWindow
+
+    var body: some View {
+        Text(L10n.t("Session ended", "会话已结束"))
+            .foregroundStyle(.secondary)
+            .frame(minWidth: 420, minHeight: 280)
+            .onAppear {
+                if let sid = sessionID {
+                    dismissWindow(id: "viewer", value: sid)
+                } else {
+                    dismissWindow()
+                }
+            }
     }
 }
 

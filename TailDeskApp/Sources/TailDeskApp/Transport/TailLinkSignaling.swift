@@ -390,42 +390,40 @@ final class TailLinkSignalingServer: @unchecked Sendable {
         }
     }
 
-    private func isStopped() -> Bool {
+    private func activeListenFD() -> Int32 {
         stopLock.lock()
         defer { stopLock.unlock() }
-        return stopped
+        return stopped ? -1 : listenFD
     }
 
-    private static func ipString(from storage: inout sockaddr_storage) -> String {
+    static func ipString(from storage: inout sockaddr_storage) -> String {
+        let len: socklen_t
         if storage.ss_family == sa_family_t(AF_INET) {
-            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            withUnsafePointer(to: &storage) {
-                $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
-                    var a = sin.pointee.sin_addr
-                    inet_ntop(AF_INET, &a, &ipBuf, socklen_t(INET_ADDRSTRLEN))
-                }
-            }
-            return String(decoding: ipBuf.prefix(while: { $0 != 0 }).map(UInt8.init), as: UTF8.self)
+            len = socklen_t(MemoryLayout<sockaddr_in>.size)
         } else if storage.ss_family == sa_family_t(AF_INET6) {
-            var ipBuf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-            withUnsafePointer(to: &storage) {
-                $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
-                    var a = sin6.pointee.sin6_addr
-                    inet_ntop(AF_INET6, &a, &ipBuf, socklen_t(INET6_ADDRSTRLEN))
-                }
-            }
-            let s = String(decoding: ipBuf.prefix(while: { $0 != 0 }).map(UInt8.init), as: UTF8.self)
-            if s.lowercased().hasPrefix("::ffff:") {
-                return String(s.dropFirst(7))
-            }
-            return s
+            len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        } else {
+            return ""
         }
-        return ""
+        var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let rc = withUnsafePointer(to: &storage) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getnameinfo(sa, len, &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST)
+            }
+        }
+        guard rc == 0 else { return "" }
+        let s = String(decoding: hostBuf.prefix(while: { $0 != 0 }).map(UInt8.init), as: UTF8.self)
+        if s.lowercased().hasPrefix("::ffff:") {
+            return String(s.dropFirst(7))
+        }
+        return s
     }
 
     private func acceptLoop() {
-        while !isStopped() {
-            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+        while true {
+            let lfd = activeListenFD()
+            guard lfd >= 0 else { break }
+            var pfd = pollfd(fd: lfd, events: Int16(POLLIN), revents: 0)
             let pr = Darwin.poll(&pfd, 1, 200)
             if pr <= 0 { continue }
 
@@ -433,7 +431,7 @@ final class TailLinkSignalingServer: @unchecked Sendable {
             var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let clientFD = withUnsafeMutablePointer(to: &peerAddr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.accept(listenFD, $0, &peerLen)
+                    Darwin.accept(lfd, $0, &peerLen)
                 }
             }
             if clientFD < 0 { continue }
@@ -465,8 +463,10 @@ final class TailLinkSignalingServer: @unchecked Sendable {
         var chunk = [UInt8](repeating: 0, count: 4096)
         var headerEnd: Range<Data.Index>?
         var contentLen = 0
+        let maxServerBodyBytes = 65536
+        var invalidContentLength = false
 
-        while raw.count < 65536 {
+        while raw.count < maxServerBodyBytes + 8192 {
             let n = Darwin.recv(fd, &chunk, chunk.count, 0)
             if n <= 0 { break }
             raw.append(contentsOf: chunk[0..<n])
@@ -476,15 +476,24 @@ final class TailLinkSignalingServer: @unchecked Sendable {
                 for line in hdrStr.split(separator: "\r\n") {
                     if line.lowercased().hasPrefix("content-length:") {
                         let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                        contentLen = Int(val) ?? 0
+                        guard let parsed = Int(val), parsed >= 0, parsed <= maxServerBodyBytes else {
+                            invalidContentLength = true
+                            break
+                        }
+                        contentLen = parsed
                     }
                 }
+                if invalidContentLength { break }
             }
             if let r = headerEnd, raw.count - r.upperBound >= contentLen {
                 break
             }
         }
 
+        if invalidContentLength {
+            sendHTTP(fd: fd, status: "400 Bad Request", body: Data(#"{"ok":false,"error":"Invalid Content-Length"}"#.utf8))
+            return
+        }
         guard let r = headerEnd else { return }
         let hdrStr = String(decoding: raw[..<r.lowerBound], as: UTF8.self)
         let firstLine = hdrStr.split(separator: "\r\n").first ?? ""
@@ -493,7 +502,9 @@ final class TailLinkSignalingServer: @unchecked Sendable {
         let method = String(parts[0])
         let target = String(parts[1])
         let path = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? target
-        let bodyData = Data(raw[r.upperBound..<min(raw.count, r.upperBound + contentLen)])
+        let availBody = max(0, raw.count - r.upperBound)
+        let bodyLen = min(availBody, contentLen)
+        let bodyData = Data(raw[r.upperBound..<(r.upperBound + bodyLen)])
 
         if method == "GET" && path == "/health" {
             let payload = onHealth()
@@ -558,6 +569,12 @@ final class TailLinkSignalingServer: @unchecked Sendable {
     }
 }
 
+struct TailLinkSignalingEndpoint: Sendable {
+    let peerIP: String
+    let localIP: String
+    let isIPv6: Bool
+}
+
 enum TailLinkSignalingClient {
     /// Direct POSIX TCP HTTP/1.1 POST with `TCP_NODELAY` and `AI_NUMERICHOST` fast path.
     /// Avoids cold `URLSession.shared` CFNetwork/XPC bootstrap overhead (~50-80ms on first connect).
@@ -567,7 +584,7 @@ enum TailLinkSignalingClient {
         path: String,
         request: Req,
         timeout: TimeInterval = 5.0
-    ) -> Result<(Resp, Int), TailDeskError> {
+    ) -> Result<(Resp, Int, TailLinkSignalingEndpoint), TailDeskError> {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty, let bodyData = try? JSONEncoder().encode(request) else {
             return .failure(TailDeskError(message: L10n.t("Invalid signaling request", "无效的信令请求")))
@@ -612,6 +629,28 @@ enum TailLinkSignalingClient {
         }
         defer { Darwin.close(fd) }
 
+        var peerAddr = sockaddr_storage()
+        var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        _ = withUnsafeMutablePointer(to: &peerAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getpeername(fd, $0, &peerLen)
+            }
+        }
+        var localAddr = sockaddr_storage()
+        var localLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        _ = withUnsafeMutablePointer(to: &localAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &localLen)
+            }
+        }
+        let resolvedPeerIP = TailLinkSignalingServer.ipString(from: &peerAddr)
+        let resolvedLocalIP = TailLinkSignalingServer.ipString(from: &localAddr)
+        let endpoint = TailLinkSignalingEndpoint(
+            peerIP: resolvedPeerIP.isEmpty ? trimmedHost : resolvedPeerIP,
+            localIP: resolvedLocalIP,
+            isIPv6: resolvedPeerIP.contains(":")
+        )
+
         var one: Int32 = 1
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -646,8 +685,9 @@ enum TailLinkSignalingClient {
         var tmp = [UInt8](repeating: 0, count: 4096)
         var headerEnd: Int? = nil
         var contentLength: Int? = nil
+        let maxClientBodyBytes = 512 * 1024
 
-        while respBuf.count < 512 * 1024 {
+        while respBuf.count < maxClientBodyBytes + 8192 {
             let n = Darwin.recv(fd, &tmp, tmp.count, 0)
             if n > 0 {
                 respBuf.append(contentsOf: tmp[0..<n])
@@ -657,12 +697,15 @@ enum TailLinkSignalingClient {
                         for line in hdrStr.split(separator: "\r\n") {
                             if line.lowercased().hasPrefix("content-length:") {
                                 let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                                contentLength = Int(val)
+                                guard let parsed = Int(val), parsed >= 0, parsed <= maxClientBodyBytes else {
+                                    return .failure(TailDeskError(message: L10n.t("Invalid signaling response header", "信令响应头无效")))
+                                }
+                                contentLength = parsed
                             }
                         }
                     }
                 }
-                if let he = headerEnd, let cl = contentLength, respBuf.count >= he + cl {
+                if let he = headerEnd, let cl = contentLength, respBuf.count - he >= cl {
                     break
                 }
             } else if n == 0 {
@@ -681,11 +724,12 @@ enum TailLinkSignalingClient {
 
         let statusParts = statusLine.split(separator: " ")
         let statusCode = statusParts.count >= 2 ? (Int(statusParts[1]) ?? 0) : 0
-        let bodyEnd = contentLength.map { min(respBuf.count, he + $0) } ?? respBuf.count
-        let data = respBuf.subdata(in: he..<bodyEnd)
+        let availBody = max(0, respBuf.count - he)
+        let bodyLen = contentLength.map { min(availBody, $0) } ?? availBody
+        let data = respBuf.subdata(in: he..<(he + bodyLen))
 
         if let decoded = try? JSONDecoder().decode(Resp.self, from: data) {
-            return .success((decoded, statusCode))
+            return .success((decoded, statusCode, endpoint))
         }
         if statusCode == 404 {
             return .failure(TailDeskError(message: "TAILLINK_UNSUPPORTED"))
@@ -723,11 +767,11 @@ enum TailLinkSignalingClient {
         return fd
     }
 
-    static func connect(host: String, port: UInt16, request: TailLinkConnectRequest) -> Result<TailLinkConnectResponse, TailDeskError> {
-        switch postJSON(host: host, port: port, path: "/taillink/connect", request: request, timeout: 28.0) as Result<(TailLinkConnectResponse, Int), TailDeskError> {
-        case .success(let (decoded, _)):
+    static func connectWithEndpoint(host: String, port: UInt16, request: TailLinkConnectRequest) -> Result<(TailLinkConnectResponse, TailLinkSignalingEndpoint), TailDeskError> {
+        switch postJSON(host: host, port: port, path: "/taillink/connect", request: request, timeout: 28.0) as Result<(TailLinkConnectResponse, Int, TailLinkSignalingEndpoint), TailDeskError> {
+        case .success(let (decoded, _, ep)):
             if decoded.ok {
-                return .success(decoded)
+                return .success((decoded, ep))
             }
             if decoded.pairingRequired {
                 return .failure(TailDeskError(message: "PAIRING_REQUIRED"))
@@ -741,9 +785,13 @@ enum TailLinkSignalingClient {
         }
     }
 
+    static func connect(host: String, port: UInt16, request: TailLinkConnectRequest) -> Result<TailLinkConnectResponse, TailDeskError> {
+        connectWithEndpoint(host: host, port: port, request: request).map { $0.0 }
+    }
+
     static func pairInit(host: String, port: UInt16, request: TailLinkPairInitRequest) -> Result<TailLinkPairInitResponse, TailDeskError> {
-        switch postJSON(host: host, port: port, path: "/taillink/pair/init", request: request) as Result<(TailLinkPairInitResponse, Int), TailDeskError> {
-        case .success(let (decoded, _)):
+        switch postJSON(host: host, port: port, path: "/taillink/pair/init", request: request) as Result<(TailLinkPairInitResponse, Int, TailLinkSignalingEndpoint), TailDeskError> {
+        case .success(let (decoded, _, _)):
             return decoded.ok ? .success(decoded) : .failure(TailDeskError(message: decoded.error ?? L10n.t("Pairing init failed", "配对初始化失败")))
         case .failure(let err):
             return .failure(err)
@@ -751,8 +799,8 @@ enum TailLinkSignalingClient {
     }
 
     static func pairComplete(host: String, port: UInt16, request: TailLinkPairCompleteRequest) -> Result<TailLinkPairCompleteResponse, TailDeskError> {
-        switch postJSON(host: host, port: port, path: "/taillink/pair/complete", request: request, timeout: 8.0) as Result<(TailLinkPairCompleteResponse, Int), TailDeskError> {
-        case .success(let (decoded, _)):
+        switch postJSON(host: host, port: port, path: "/taillink/pair/complete", request: request, timeout: 8.0) as Result<(TailLinkPairCompleteResponse, Int, TailLinkSignalingEndpoint), TailDeskError> {
+        case .success(let (decoded, _, _)):
             return .success(decoded)
         case .failure(let err):
             return .failure(err)

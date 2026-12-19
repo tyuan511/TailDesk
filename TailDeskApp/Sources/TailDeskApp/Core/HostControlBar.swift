@@ -12,15 +12,18 @@ final class HostControlBarController {
 
     var onToggleViewOnly: (() -> Void)?
     var onTogglePrivacy: (() -> Void)?
+    var onToggleInputLock: (() -> Void)?
     var onDisconnect: (() -> Void)?
 
-    func show(peerName: String, viewOnly: Bool, privacyActive: Bool) {
+    func show(peerName: String, viewOnly: Bool, privacyActive: Bool, inputLocked: Bool = false) {
         let view = HostControlBarView(
             peerName: peerName,
             viewOnly: viewOnly,
             privacyActive: privacyActive,
+            inputLocked: inputLocked,
             onToggleViewOnly: { [weak self] in self?.onToggleViewOnly?() },
             onTogglePrivacy: { [weak self] in self?.onTogglePrivacy?() },
+            onToggleInputLock: { [weak self] in self?.onToggleInputLock?() },
             onDisconnect: { [weak self] in self?.onDisconnect?() }
         )
 
@@ -31,7 +34,7 @@ final class HostControlBarController {
         }
 
         let hv = NSHostingView(rootView: view)
-        let size = NSSize(width: 470, height: 42)
+        let size = NSSize(width: 540, height: 42)
         let screen = NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(
@@ -86,12 +89,14 @@ private struct HostControlBarView: View {
     let peerName: String
     let viewOnly: Bool
     let privacyActive: Bool
+    let inputLocked: Bool
     let onToggleViewOnly: () -> Void
     let onTogglePrivacy: () -> Void
+    let onToggleInputLock: () -> Void
     let onDisconnect: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Circle()
                 .fill(viewOnly ? Color.orange : Color.green)
                 .frame(width: 8, height: 8)
@@ -102,7 +107,14 @@ private struct HostControlBarView: View {
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
+
+            Button(action: onToggleInputLock) {
+                Text(inputLocked ? L10n.t("Unlock Keys", "解锁键鼠") : L10n.t("Lock Keys", "锁本地键鼠"))
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
 
             Button(action: onToggleViewOnly) {
                 Text(viewOnly ? L10n.t("Allow Input", "允许操控") : L10n.t("View Only", "切只读"))
@@ -130,7 +142,7 @@ private struct HostControlBarView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .frame(width: 470, height: 42)
+        .frame(width: 540, height: 42)
         .glassEffect(.regular, in: Capsule())
     }
 }

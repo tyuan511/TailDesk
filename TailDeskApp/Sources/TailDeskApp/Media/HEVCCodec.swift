@@ -484,27 +484,53 @@ final class HEVCEncoder: @unchecked Sendable {
             }
         }
 
+        var lengthAtOffset = 0
         var totalLen = 0
         var rawPtr: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(dataBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr) == noErr,
-              let base = rawPtr else {
+        guard CMBlockBufferGetDataPointer(
+            dataBuf,
+            atOffset: 0,
+            lengthAtOffsetOut: &lengthAtOffset,
+            totalLengthOut: &totalLen,
+            dataPointerOut: &rawPtr
+        ) == noErr, totalLen > 0 else {
             outputLock.unlock()
             return
         }
 
-        var offset = 0
-        while offset + 4 <= totalLen {
-            let naluLen =
-                (Int(UInt8(bitPattern: base[offset])) << 24) |
-                (Int(UInt8(bitPattern: base[offset + 1])) << 16) |
-                (Int(UInt8(bitPattern: base[offset + 2])) << 8) |
-                Int(UInt8(bitPattern: base[offset + 3]))
-            offset += 4
-            guard naluLen > 0, offset + naluLen <= totalLen else { break }
-            annexBBuffer.append(contentsOf: startCode)
-            let bytes = UnsafeRawPointer(base.advanced(by: offset)).assumingMemoryBound(to: UInt8.self)
-            annexBBuffer.append(bytes, count: naluLen)
-            offset += naluLen
+        func appendNALUs(from base: UnsafePointer<UInt8>, count: Int) {
+            var offset = 0
+            while offset + 4 <= count {
+                let naluLen =
+                    (Int(base[offset]) << 24) |
+                    (Int(base[offset + 1]) << 16) |
+                    (Int(base[offset + 2]) << 8) |
+                    Int(base[offset + 3])
+                offset += 4
+                guard naluLen > 0, offset + naluLen <= count else { break }
+                annexBBuffer.append(contentsOf: startCode)
+                annexBBuffer.append(base.advanced(by: offset), count: naluLen)
+                offset += naluLen
+            }
+        }
+
+        if lengthAtOffset >= totalLen, let base = rawPtr {
+            let u8 = UnsafeRawPointer(base).assumingMemoryBound(to: UInt8.self)
+            appendNALUs(from: u8, count: totalLen)
+        } else {
+            // Multi-block CMBlockBuffer (possible on large HiDPI keyframes): copy to contiguous storage first.
+            var contig = Data(count: totalLen)
+            let copyRC = contig.withUnsafeMutableBytes { dst -> OSStatus in
+                guard let addr = dst.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+                return CMBlockBufferCopyDataBytes(dataBuf, atOffset: 0, dataLength: totalLen, destination: addr)
+            }
+            if copyRC == noErr {
+                contig.withUnsafeBytes { raw in
+                    if let base = raw.bindMemory(to: UInt8.self).baseAddress {
+                        appendNALUs(from: base, count: totalLen)
+                    }
+                }
+            }
         }
 
         let payload = annexBBuffer.isEmpty ? nil : Data(annexBBuffer)

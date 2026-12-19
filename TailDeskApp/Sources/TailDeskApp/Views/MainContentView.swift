@@ -7,6 +7,7 @@ struct MainContentView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var showAddSheet = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var hostChatDraft = ""
 
     var body: some View {
         let _ = AppLanguageObserver.shared.language
@@ -74,8 +75,11 @@ struct MainContentView: View {
         .onChange(of: state.sessionOpenRequest, initial: true) { _, req in
             if let req {
                 openWindow(id: "viewer", value: req.sessionID)
-                state.sessionOpenRequest = nil
+                state.consumeSessionOpenRequest()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            state.refreshPermissions()
         }
         .sheet(isPresented: $showAddSheet) {
             MachineFormSheet(title: L10n.t("Add Device", "手动添加设备")) { name, host, port, notes, mac, group, alts, fav in
@@ -110,13 +114,16 @@ struct MainContentView: View {
         .sheet(isPresented: $state.showQuickConnect) {
             QuickConnectSheet(state: state)
         }
-        .sheet(item: $state.incomingSessionApproval) { req in
+        .sheet(item: $state.incomingSessionApproval, onDismiss: {
+            state.respondToIncomingSessionApproval(.deny)
+        }) { req in
             IncomingSessionApprovalSheet(
                 request: req,
                 onDeny: { state.respondToIncomingSessionApproval(.deny) },
                 onAllowViewOnly: { state.respondToIncomingSessionApproval(.allowViewOnly) },
                 onAllowFull: { state.respondToIncomingSessionApproval(.allowFull) }
             )
+            .interactiveDismissDisabled(true)
         }
         .alert(
             L10n.t("Session Already Active", "该设备正在被远程控制"),
@@ -146,12 +153,17 @@ struct MainContentView: View {
                 state.pairingMachine = nil
             }
         }
-        .sheet(item: $state.incomingPairingRequest) { req in
+        .sheet(item: $state.incomingPairingRequest, onDismiss: {
+            if state.incomingPairingRequest != nil {
+                state.respondToIncomingPairing(allow: false)
+            }
+        }) { req in
             IncomingPairingSheet(
                 request: req,
                 onDeny: { state.respondToIncomingPairing(allow: false) },
                 onAllow: { state.respondToIncomingPairing(allow: true) }
             )
+            .interactiveDismissDisabled(true)
         }
         .overlay(alignment: .bottom) {
             if let err = state.errorBanner {
@@ -229,50 +241,90 @@ struct MainContentView: View {
         VStack(alignment: .leading, spacing: 18) {
             if state.isHosting && state.sessionState == "connected" {
                 GlassCard(cornerRadius: 20, padding: 18) {
-                    HStack(spacing: 14) {
-                        ZStack {
-                            Circle()
-                                .fill(.green.opacity(0.16))
-                                .frame(width: 44, height: 44)
-                            HugeIconView(.monitorDot, size: 22)
-                                .foregroundStyle(.green)
-                        }
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 8) {
-                                StatusDot(active: true, color: .green)
-                                Text(L10n.t("This Mac is being remotely controlled", "本机正在被远程控制中"))
-                                    .font(.headline)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 14) {
+                            ZStack {
+                                Circle()
+                                    .fill(.green.opacity(0.16))
+                                    .frame(width: 44, height: 44)
+                                HugeIconView(.monitorDot, size: 22)
+                                    .foregroundStyle(.green)
                             }
-                            Text(hostActiveDetail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            state.toggleHostViewOnly()
-                        } label: {
-                            Text(state.hostSessionViewOnly ? L10n.t("Allow Control", "允许操控") : L10n.t("View-Only", "切只读"))
-                        }
-                        .buttonStyle(.glass)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    StatusDot(active: true, color: .green)
+                                    Text(L10n.t("This Mac is being remotely controlled", "本机正在被远程控制中"))
+                                        .font(.headline)
+                                }
+                                Text(hostActiveDetail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                state.toggleHostInputLock()
+                            } label: {
+                                Text(state.hostInputLocked ? L10n.t("Unlock Keys", "解锁键鼠") : L10n.t("Lock Keys", "锁键鼠"))
+                            }
+                            .buttonStyle(.glass)
 
-                        Button {
-                            state.toggleHostPrivacyShield()
-                        } label: {
-                            HugeLabel(
-                                state.hostPrivacyActive ? L10n.t("Exit Privacy", "退出黑屏") : L10n.t("Privacy Screen", "防窥黑屏"),
-                                icon: state.hostPrivacyActive ? .eye : .eyeOff,
-                                size: 14
-                            )
-                        }
-                        .buttonStyle(.glass)
+                            Button {
+                                state.toggleHostViewOnly()
+                            } label: {
+                                Text(state.hostSessionViewOnly ? L10n.t("Allow Control", "允许操控") : L10n.t("View-Only", "切只读"))
+                            }
+                            .buttonStyle(.glass)
 
-                        Button(role: .destructive) {
-                            state.disconnectHostPeer()
-                        } label: {
-                            Text(L10n.t("Disconnect", "断开"))
+                            Button {
+                                state.toggleHostPrivacyShield()
+                            } label: {
+                                HugeLabel(
+                                    state.hostPrivacyActive ? L10n.t("Exit Privacy", "退出黑屏") : L10n.t("Privacy Screen", "防窥黑屏"),
+                                    icon: state.hostPrivacyActive ? .eye : .eyeOff,
+                                    size: 14
+                                )
+                            }
+                            .buttonStyle(.glass)
+
+                            Button(role: .destructive) {
+                                state.disconnectHostPeer()
+                            } label: {
+                                Text(L10n.t("Disconnect", "断开"))
+                            }
+                            .buttonStyle(.glassProminent)
+                            .tint(.red)
                         }
-                        .buttonStyle(.glassProminent)
-                        .tint(.red)
+
+                        if !state.hostChatMessages.isEmpty {
+                            Divider().opacity(0.25)
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(state.hostChatMessages.suffix(3)) { msg in
+                                    HStack(spacing: 6) {
+                                        Text("\(msg.sender):")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(msg.isLocal ? .cyan : .green)
+                                        Text(msg.text)
+                                            .font(.caption)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                HStack(spacing: 8) {
+                                    TextField(L10n.t("Reply to remote controller…", "回复远端控制者…"), text: $hostChatDraft)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit {
+                                            state.sendHostChatReply(hostChatDraft)
+                                            hostChatDraft = ""
+                                        }
+                                    Button(L10n.t("Reply", "回复")) {
+                                        state.sendHostChatReply(hostChatDraft)
+                                        hostChatDraft = ""
+                                    }
+                                    .buttonStyle(.glassProminent)
+                                    .controlSize(.small)
+                                    .disabled(hostChatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -289,6 +341,86 @@ struct MainContentView: View {
                 }
                 .padding(12)
                 .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            // UU-style Quick Local Host / Assist Banner right on the Devices home page
+            if state.isHosting {
+                GlassCard(cornerRadius: 18, padding: 14) {
+                    HStack(spacing: 14) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.cyan.opacity(0.14))
+                                .frame(width: 40, height: 40)
+                            HugeIconView(.macMini, size: 20)
+                                .foregroundStyle(.cyan)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(L10n.t("This Mac · Ready for Remote Control", "本机被控就绪"))
+                                    .font(.subheadline.weight(.semibold))
+                                Text(state.hostAccessPolicy.title)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                            }
+                            if let ip = state.localInfo.ips.first {
+                                HStack(spacing: 8) {
+                                    Text("\(ip):\(String(state.hostPort))")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                    Text("·")
+                                        .foregroundStyle(.tertiary)
+                                    Text(state.deviceID)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+
+                        Spacer()
+
+                        if let code = state.activePairingCode {
+                            HStack(spacing: 6) {
+                                Text(code.formatted)
+                                    .font(.callout.monospaced().weight(.bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(code.formatted, forType: .string)
+                                    state.showToast(L10n.t("Copied pairing code", "已复制配对码"))
+                                } label: {
+                                    HugeIconView(.copy, size: 13)
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                            }
+                        } else {
+                            Button(L10n.t("Assist Code", "生成协助码")) {
+                                state.generateHostPairingCode()
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+
+                        if let ip = state.localInfo.ips.first {
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString("\(ip):\(state.hostPort)", forType: .string)
+                                state.showToast(L10n.t("Copied local address", "已复制本机地址"))
+                            } label: {
+                                HugeLabel(L10n.t("Copy Address", "复制地址"), icon: .copy, size: 13)
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                    }
+                }
             }
 
             if !state.hasScreenPermission || !state.hasAccessibilityPermission {
@@ -347,11 +479,13 @@ struct MainContentView: View {
                     }
                 }
 
+                let _ = state.thumbnailRevision
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], spacing: 16) {
                     ForEach(state.filteredDiscoveredDevices) { entry in
                         DeviceCard(
                             entry: entry,
-                            isConnecting: state.connectingHostKey == entry.id,
+                            thumbnail: DeviceThumbnailStore.shared.thumbnail(for: entry.id),
+                            isConnecting: state.connectingHostKeys.contains(entry.id),
                             isSessionOpen: state.sessions[entry.id] != nil,
                             onConnect: { state.requestConnect(to: entry) },
                             onDisconnect: { state.closeSession(id: entry.id) },
@@ -548,6 +682,7 @@ struct MainContentView: View {
 
 private struct DeviceCard: View {
     var entry: DiscoveredHostEntry
+    var thumbnail: NSImage? = nil
     var isConnecting: Bool
     var isSessionOpen: Bool
     var onConnect: () -> Void
@@ -558,8 +693,49 @@ private struct DeviceCard: View {
     var onDelete: (() -> Void)?
 
     var body: some View {
-        GlassCard(cornerRadius: 20, padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
+        GlassCard(cornerRadius: 20, padding: 14) {
+            VStack(alignment: .leading, spacing: 11) {
+                // Recent desktop thumbnail preview (UU Remote style)
+                ZStack(alignment: .bottomLeading) {
+                    if let thumbnail {
+                        Image(nsImage: thumbnail)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(height: 112)
+                            .frame(maxWidth: .infinity)
+                            .clipped()
+                    } else {
+                        LinearGradient(
+                            colors: [
+                                (entry.isOnline ? Color.cyan : Color.gray).opacity(0.14),
+                                Color.indigo.opacity(0.08),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        .frame(height: 82)
+                        .overlay {
+                            HugeIconView(.computer, size: 28)
+                                .foregroundStyle(.secondary.opacity(0.45))
+                        }
+                    }
+
+                    if isSessionOpen {
+                        Text(L10n.t("Live", "连接中"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(.green.opacity(0.85), in: Capsule())
+                            .padding(8)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 7) {

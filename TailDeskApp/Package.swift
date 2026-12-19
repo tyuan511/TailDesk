@@ -35,6 +35,7 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("UserNotifications"),
+                .linkedFramework("GameController"),
             ]
         )
     ]

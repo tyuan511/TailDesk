@@ -168,16 +168,27 @@ private final class TLIncomingFile {
         }
         self.saveURL = target
         let safeSha = sha256.filter { $0.isHexDigit }
-        let partName = safeSha.isEmpty ? ".\(target.lastPathComponent).taildesk-\(id).part" : "\(safeSha.prefix(32)).part"
+        let partName: String
+        if resumeOffset > 0 && !safeSha.isEmpty {
+            partName = "\(safeSha.prefix(32)).part"
+        } else if !safeSha.isEmpty {
+            partName = "\(safeSha.prefix(24))-\(id).part"
+        } else {
+            partName = ".\(target.lastPathComponent).taildesk-\(id).part"
+        }
         let partURL = partialDir.appendingPathComponent(partName)
         self.tempURL = partURL
         if writeError == nil {
             let fm = FileManager.default
-            if resumeOffset > 0, fm.fileExists(atPath: partURL.path),
-               let attrs = try? fm.attributesOfItem(atPath: partURL.path),
-               let existingSize = (attrs[.size] as? NSNumber)?.uint64Value,
-               existingSize >= resumeOffset,
-               let fh = try? FileHandle(forUpdating: partURL) {
+            if resumeOffset > 0 {
+                guard fm.fileExists(atPath: partURL.path),
+                      let attrs = try? fm.attributesOfItem(atPath: partURL.path),
+                      let existingSize = (attrs[.size] as? NSNumber)?.uint64Value,
+                      existingSize >= resumeOffset,
+                      let fh = try? FileHandle(forUpdating: partURL) else {
+                    self.writeError = L10n.t("Resume partial data missing or shorter than offset; restart transfer from beginning", "断点续传临时数据不存在或长度不足，请重新传输")
+                    return
+                }
                 do {
                     try fh.truncate(atOffset: resumeOffset)
                     try fh.seek(toOffset: 0)
@@ -560,6 +571,8 @@ final class TailLinkEngine: @unchecked Sendable {
     var onHostPeerConnected: ((String, String, Bool) -> Void)?
     /// Called on host when `hostAccessPolicyRaw == "ask_every_time"`. Reply with `"allow"`, `"view_only"`, or `"deny"`.
     var onSessionApprovalRequest: ((String, String, String, Bool, @escaping @Sendable (String) -> Void) -> Void)?
+    /// Called on host if a pending approval request expires after 25s so UI can dismiss stale sheets.
+    var onSessionApprovalTimeout: ((String) -> Void)?
 
     private struct PendingPairSession {
         let requestID: String
@@ -575,6 +588,8 @@ final class TailLinkEngine: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let sessionLifecycleLock = NSLock()
+    private let pairCodeVerifyLock = NSLock()
     private let identity: DeviceIdentityManager
     private let trustStore: TrustedPeerStore
     private var allowLoopbackAutoPair: Bool = false
@@ -592,6 +607,7 @@ final class TailLinkEngine: @unchecked Sendable {
     private var displays: [DisplayInfo] = []
     private var quality: QualityConfig = QualityPreset.auto.defaultConfig()
     private var toggles: TLFeatureToggles = TLFeatureToggles.load()
+    private var activeToggles: TLFeatureToggles = TLFeatureToggles.load()
     private var maxPayload: Int = 1172
 
     init(
@@ -1018,7 +1034,18 @@ final class TailLinkEngine: @unchecked Sendable {
             )
         }
 
-        // Mode == "code": verify PBKDF2-HMAC proof against active 8-char Crockford Base32 one-time pairing code
+        // Mode == "code": release `lock` before acquiring `pairCodeVerifyLock` (strict lock order: pairCodeVerifyLock -> lock).
+        lock.unlock()
+        pairCodeVerifyLock.lock()
+        defer { pairCodeVerifyLock.unlock() }
+
+        lock.lock()
+        guard let curSess = pendingPairSessions[req.requestID],
+              curSess.clientEdPub == req.clientEdPub,
+              Date().timeIntervalSince(curSess.createdAt) <= 120 else {
+            lock.unlock()
+            return TailLinkPairCompleteResponse(ok: false, status: "expired", hostProof: nil, hostName: nil, hostEdPub: nil, error: L10n.t("Pairing request expired", "配对请求已过期"))
+        }
         guard let code = activePairingCode, code.expiresAt > Date(), code.failedAttempts < 5 else {
             activePairingCode = nil
             lock.unlock()
@@ -1029,11 +1056,11 @@ final class TailLinkEngine: @unchecked Sendable {
             return TailLinkPairCompleteResponse(ok: false, status: "invalid_code", hostProof: nil, hostName: nil, hostEdPub: nil, error: L10n.t("Missing pairing proof", "缺少配对校验"))
         }
         let codeVal = code.normalized
-        let salt = Data("\(sess.clientNonce):\(sess.hostNonce)".utf8)
-        let transcript = sess.transcript
+        let salt = Data("\(curSess.clientNonce):\(curSess.hostNonce)".utf8)
+        let transcript = curSess.transcript
         lock.unlock()
 
-        // Run slow PBKDF2 outside lock!
+        // Run slow PBKDF2 outside `lock` (still serialized by `pairCodeVerifyLock`).
         let expectedClientProof = TailLinkSecurity.pairingProof(code: codeVal, salt: salt, label: "client-code-proof", transcript: transcript)
         if !TailLinkSecurity.constantTimeEqual(clientProof, expectedClientProof) {
             lock.lock()
@@ -1051,12 +1078,16 @@ final class TailLinkEngine: @unchecked Sendable {
 
         let hostProof = TailLinkSecurity.pairingProof(code: codeVal, salt: salt, label: "host-code-proof", transcript: transcript)
         lock.lock()
-        // Single-use: invalidate immediately on success!
+        // Atomically verify & consume the one-time code and session under lock.
+        guard let activeNow = activePairingCode, activeNow.normalized == codeVal, activeNow.expiresAt > Date(),
+              pendingPairSessions.removeValue(forKey: req.requestID) != nil else {
+            lock.unlock()
+            return TailLinkPairCompleteResponse(ok: false, status: "expired", hostProof: nil, hostName: nil, hostEdPub: nil, error: L10n.t("Pairing code already used or expired", "配对码已使用或已过期"))
+        }
         activePairingCode = nil
-        pendingPairSessions.removeValue(forKey: req.requestID)
         lock.unlock()
 
-        _ = trustStore.trust(name: sess.clientName, pubKeyB64: sess.clientEdPub, viaTailscale: false)
+        _ = trustStore.trust(name: curSess.clientName, pubKeyB64: curSess.clientEdPub, viaTailscale: false)
         onTrustedPeersChanged?()
         return TailLinkPairCompleteResponse(
             ok: true,
@@ -1099,7 +1130,6 @@ final class TailLinkEngine: @unchecked Sendable {
         }
 
         lock.lock()
-        let dList = displays
         let allowLoopback = allowLoopbackAutoPair
         let policyRaw = hostAccessPolicyRaw
         let guardTakeover = confirmSessionTakeover
@@ -1146,6 +1176,22 @@ final class TailLinkEngine: @unchecked Sendable {
         }
 
         let resolvedPeerName = req.clientName.isEmpty ? clientFP : req.clientName
+        guard req.clientUDPPort > 0 else {
+            return TailLinkConnectResponse(
+                ok: false,
+                protoVersion: TailLinkSecurity.protocolVersion,
+                pairingRequired: false,
+                sessionID: "",
+                hostName: HostEnvironment.localInfo().hostname,
+                hostEdPub: identity.publicKeyBase64,
+                hostPubKey: "",
+                hostUDPPort: 0,
+                maxPayload: 1172,
+                displays: [],
+                encrypt: true,
+                error: L10n.t("Invalid client UDP port", "无效的客户端 UDP 端口")
+            )
+        }
 
         // Multi-client takeover guard: avoid silently kicking another active controller unless explicitly confirmed.
         if guardTakeover && currentlyActive && !req.forceTakeover && !currentPeerPub.isEmpty && currentPeerPub != req.clientEdPub {
@@ -1171,17 +1217,36 @@ final class TailLinkEngine: @unchecked Sendable {
         var sessionViewOnly = (policyRaw == "view_only")
         if policyRaw == "ask_every_time", !isLoopbackPeer, let askCB = onSessionApprovalRequest {
             final class DecisionBox: @unchecked Sendable {
-                var value: String = "deny"
+                private let lock = NSLock()
+                private var resolved = false
+                private var value: String = "deny"
+                func setOnce(_ v: String) -> Bool {
+                    lock.lock(); defer { lock.unlock() }
+                    guard !resolved else { return false }
+                    resolved = true
+                    value = v
+                    return true
+                }
+                func get() -> String {
+                    lock.lock(); defer { lock.unlock() }
+                    return value
+                }
             }
             let box = DecisionBox()
             let sem = DispatchSemaphore(value: 0)
             let reqID = UUID().uuidString
             askCB(reqID, resolvedPeerName, clientFP, viaTailscale) { decision in
-                box.value = decision
-                sem.signal()
+                if box.setOnce(decision) {
+                    sem.signal()
+                }
             }
             let waited = sem.wait(timeout: .now() + 25.0)
-            if waited != .success || box.value == "deny" {
+            if waited != .success {
+                _ = box.setOnce("deny")
+                onSessionApprovalTimeout?(reqID)
+            }
+            let finalDecision = box.get()
+            if waited != .success || finalDecision == "deny" {
                 return TailLinkConnectResponse(
                     ok: false,
                     protoVersion: TailLinkSecurity.protocolVersion,
@@ -1199,12 +1264,51 @@ final class TailLinkEngine: @unchecked Sendable {
                         : L10n.t("Host approval timed out", "等待被控端确认超时")
                 )
             }
-            if box.value == "view_only" {
+            if finalDecision == "view_only" {
                 sessionViewOnly = true
             }
         }
 
-        stopSession()
+        // Serialize session teardown + startup so concurrent /taillink/connect calls can never leak UDP FDs or spawn dual ioLoops.
+        sessionLifecycleLock.lock()
+        defer { sessionLifecycleLock.unlock() }
+
+        lock.lock()
+        let hostStillRunning = (signalingServer != nil)
+        let activeNow = sessionActive
+        let peerPubNow = activePeerEdPub
+        let peerNameNow = activePeerName
+        let guardNow = confirmSessionTakeover
+        let dListNow = displays
+        lock.unlock()
+
+        guard hostStillRunning else {
+            return TailLinkConnectResponse(
+                ok: false, sessionID: "", hostPubKey: "", hostUDPPort: 0, maxPayload: 1172,
+                displays: [], encrypt: true,
+                error: L10n.t("Host service stopped", "被控服务已停止")
+            )
+        }
+        if guardNow && activeNow && !req.forceTakeover && !peerPubNow.isEmpty && peerPubNow != req.clientEdPub {
+            return TailLinkConnectResponse(
+                ok: false,
+                protoVersion: TailLinkSecurity.protocolVersion,
+                pairingRequired: false,
+                sessionID: "",
+                hostName: HostEnvironment.localInfo().hostname,
+                hostEdPub: identity.publicKeyBase64,
+                hostPubKey: "",
+                hostUDPPort: 0,
+                maxPayload: 1172,
+                displays: [],
+                encrypt: true,
+                sessionBusy: true,
+                activePeerName: peerNameNow.isEmpty ? L10n.t("another device", "另一台设备") : peerNameNow,
+                error: "SESSION_BUSY"
+            )
+        }
+
+        stopSessionUnlocked()
 
         let (priv, pubB64) = TailLinkSessionCipher.generateKeyPair()
         let sessionID = UUID().uuidString
@@ -1251,8 +1355,8 @@ final class TailLinkEngine: @unchecked Sendable {
         activePeerName = resolvedPeerName
         lock.unlock()
 
-        startSession(fd: fd, cipher: derivedCipher, tag: tag, ctrlKey: cKey, payloadMTU: mtuPayload, isHost: true, peerLabel: "\(peerIP):\(req.clientUDPPort)")
         onHostPeerConnected?(resolvedPeerName, clientFP, sessionViewOnly)
+        startSession(fd: fd, cipher: derivedCipher, tag: tag, ctrlKey: cKey, payloadMTU: mtuPayload, isHost: true, peerLabel: "\(peerIP):\(req.clientUDPPort)")
         return TailLinkConnectResponse(
             ok: true,
             protoVersion: TailLinkSecurity.protocolVersion,
@@ -1265,7 +1369,7 @@ final class TailLinkEngine: @unchecked Sendable {
             hostSig: hostSig,
             hostUDPPort: localUDPPort,
             maxPayload: mtuPayload,
-            displays: dList,
+            displays: dListNow,
             encrypt: true,
             viaTailscale: viaTailscale,
             viewOnly: sessionViewOnly,
@@ -1287,11 +1391,17 @@ final class TailLinkEngine: @unchecked Sendable {
         lock.lock()
         role = "client"
         state = "connecting"
+        let allowLoopback = allowLoopbackAutoPair
         lock.unlock()
         onState?("connecting", L10n.t("Connecting to \(host):\(port) (TailLink)…", "正在连接 \(host):\(port) (TailLink)…"))
 
-        let preferIPv6 = host.contains(":")
-        guard let (fd, localUDPPort) = Self.openUDPSocket(connectHost: nil, connectPort: 0, preferIPv6: preferIPv6) else {
+        // Use an IPv4 socket for literal IPv4 addresses, and a dual-stack AF_INET6 socket
+        // (IPV6_V6ONLY=0) for IPv6 literals and hostnames (.local / MagicDNS) so the same
+        // local UDP port works regardless of whether TCP signaling connected over IPv4 or IPv6.
+        var sin4Check = in_addr()
+        let isLiteralIPv4 = host.withCString { inet_pton(AF_INET, $0, &sin4Check) == 1 }
+        let useDualStackV6 = !isLiteralIPv4
+        guard let (fd, localUDPPort) = Self.openUDPSocket(connectHost: nil, connectPort: 0, preferIPv6: useDualStackV6) else {
             return .failure(TailDeskError(message: L10n.t("Failed to create UDP socket", "无法创建 UDP Socket")))
         }
 
@@ -1313,15 +1423,19 @@ final class TailLinkEngine: @unchecked Sendable {
             forceTakeover: forceTakeover
         )
 
-        switch TailLinkSignalingClient.connect(host: host, port: port, request: req) {
+        switch TailLinkSignalingClient.connectWithEndpoint(host: host, port: port, request: req) {
         case .failure(let err):
             Darwin.close(fd)
             return .failure(err)
-        case .success(let resp):
+        case .success(let (resp, ep)):
             guard resp.protoVersion == TailLinkSecurity.protocolVersion else {
                 Darwin.close(fd)
                 return .failure(TailDeskError(message: L10n.t("Host version mismatch (v\(resp.protoVersion) != v\(TailLinkSecurity.protocolVersion)); please update host.",
                                                               "被控端版本不兼容 (v\(resp.protoVersion))，请升级被控端。")))
+            }
+            guard resp.hostUDPPort > 0 else {
+                Darwin.close(fd)
+                return .failure(TailDeskError(message: L10n.t("Host returned invalid UDP port", "被控端返回无效的 UDP 端口")))
             }
             let transcript = TailLinkSecurity.transcriptHash(
                 clientEdPubB64: clientEdPub,
@@ -1336,11 +1450,16 @@ final class TailLinkEngine: @unchecked Sendable {
                 Darwin.close(fd)
                 return .failure(TailDeskError(message: L10n.t("Host identity signature verification failed (possible MITM)", "被控端身份签名校验失败（疑似中间人劫持）")))
             }
-            // Pin host identity on Tailscale seamless pair (or touch if already pinned)
-            if resp.viaTailscale && !trustStore.isTrusted(pubKeyB64: resp.hostEdPub) {
-                _ = trustStore.trust(name: resp.hostName.isEmpty ? host : resp.hostName, pubKeyB64: resp.hostEdPub, viaTailscale: true)
-            } else if trustStore.isTrusted(pubKeyB64: resp.hostEdPub) {
+            // Verify host trust locally: NEVER trust the unauthenticated `resp.viaTailscale` wire flag!
+            let isLoopback = (ep.peerIP == "127.0.0.1" || ep.peerIP == "::1")
+            let locallyVerifiedTailscale = !isLoopback && TailscalePeerVerifier.shared.verifyOwnTailscalePeer(peerIP: ep.peerIP, localIP: ep.localIP).verified
+            if trustStore.isTrusted(pubKeyB64: resp.hostEdPub) {
                 trustStore.touch(pubKeyB64: resp.hostEdPub)
+            } else if locallyVerifiedTailscale {
+                _ = trustStore.trust(name: resp.hostName.isEmpty ? host : resp.hostName, pubKeyB64: resp.hostEdPub, viaTailscale: true)
+            } else if !(allowLoopback && isLoopback) {
+                Darwin.close(fd)
+                return .failure(TailDeskError(message: "PAIRING_REQUIRED"))
             }
             guard let derived = TailLinkSessionCipher.derive(
                 localPrivateKey: priv,
@@ -1354,11 +1473,16 @@ final class TailLinkEngine: @unchecked Sendable {
             }
             let tag = derived.sessionTag
             let cKey = (derived.ctrlKey0, derived.ctrlKey1)
-            guard Self.connectUDPSocket(fd: fd, host: host, port: resp.hostUDPPort) else {
+            let udpTargetHost = (useDualStackV6 && !ep.isIPv6) ? "::ffff:\(ep.peerIP)" : ep.peerIP
+            let udpFamily: Int32 = useDualStackV6 ? AF_INET6 : AF_INET
+            guard Self.connectUDPSocket(fd: fd, host: udpTargetHost, port: resp.hostUDPPort, family: udpFamily) else {
                 Darwin.close(fd)
                 return .failure(TailDeskError(message: L10n.t("Failed to connect UDP peer", "无法建立 UDP 直连")))
             }
-            startSession(fd: fd, cipher: derived, tag: tag, ctrlKey: cKey, payloadMTU: resp.maxPayload, isHost: false, peerLabel: "\(host):\(resp.hostUDPPort)")
+            sessionLifecycleLock.lock()
+            stopSessionUnlocked()
+            startSession(fd: fd, cipher: derived, tag: tag, ctrlKey: cKey, payloadMTU: resp.maxPayload, isHost: false, peerLabel: "\(ep.peerIP):\(resp.hostUDPPort)")
+            sessionLifecycleLock.unlock()
             return .success(resp)
         }
     }
@@ -1420,13 +1544,17 @@ final class TailLinkEngine: @unchecked Sendable {
             return .failure(err)
         case .success(let resp):
             if resp.ok && resp.status == "approved" {
+                if let respKey = resp.hostEdPub, !respKey.isEmpty, respKey != hostEdPub {
+                    return .failure(TailDeskError(message: L10n.t("Host identity changed during pairing (possible MITM)", "配对过程中被控端身份发生变化（疑似中间人）")))
+                }
                 if let code = pairingCode {
                     let expectedHostProof = TailLinkSecurity.pairingProof(code: code, salt: salt, label: "host-code-proof", transcript: transcript)
                     guard let hp = resp.hostProof, TailLinkSecurity.constantTimeEqual(hp, expectedHostProof) else {
                         return .failure(TailDeskError(message: L10n.t("Host pairing code proof mismatch (possible MITM)", "被控端配对证明不匹配（疑似中间人）")))
                     }
                 }
-                _ = trustStore.trust(name: resp.hostName ?? hostName, pubKeyB64: resp.hostEdPub ?? hostEdPub, viaTailscale: false)
+                // Always pin the transcript-verified `hostEdPub` from `startPairing`, never an unauthenticated key from `resp`.
+                _ = trustStore.trust(name: resp.hostName ?? hostName, pubKeyB64: hostEdPub, viaTailscale: false)
                 return .success("approved")
             }
             if resp.status == "pending" {
@@ -1603,6 +1731,12 @@ final class TailLinkEngine: @unchecked Sendable {
     }
 
     private func stopSession() {
+        sessionLifecycleLock.lock()
+        defer { sessionLifecycleLock.unlock() }
+        stopSessionUnlocked()
+    }
+
+    private func stopSessionUnlocked() {
         lock.lock()
         let wasRunning = running
         let fd = udpFD
@@ -1618,6 +1752,8 @@ final class TailLinkEngine: @unchecked Sendable {
         cipher = nil
         let thread = ioThread
         ioThread = nil
+        activePeerEdPub = ""
+        activePeerName = ""
         lock.unlock()
 
         for task in tasks { task.cancel() }
@@ -1637,7 +1773,7 @@ final class TailLinkEngine: @unchecked Sendable {
             let aborted = Array(self.incomingFiles.values)
             self.incomingFiles.removeAll()
             for f in aborted {
-                f.abortAndCleanup()
+                f.abortAndCleanup(keepPartial: f.receivedBytes > 0)
                 self.emitFileEvent([
                     "type": "failed",
                     "transfer_id": f.transferID,
@@ -1650,6 +1786,12 @@ final class TailLinkEngine: @unchecked Sendable {
         }
 
         if wasRunning && fd >= 0 {
+            // Wake and join ioLoop first so it stops touching socket/counters before we emit BYE and close fd.
+            wakePipe.wake()
+            let deadline = tlNowNs() + 300_000_000
+            while thread?.isExecuting == true && tlNowNs() < deadline {
+                usleep(2000)
+            }
             // Replay-safe AES-256-GCM encrypted BYE with monotonic sequence number
             let aad = UnsafeMutablePointer<UInt8>.allocate(capacity: kTLHeader)
             let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: 128)
@@ -1661,11 +1803,6 @@ final class TailLinkEngine: @unchecked Sendable {
                     fd: fd, type: .bye, baseFlags: 0, id: byeSeq,
                     payload: raw.baseAddress!, len: 4, cipher: ciph, aadHdr: aad, txScratch: scratch
                 )
-            }
-            wakePipe.wake()
-            let deadline = tlNowNs() + 300_000_000
-            while thread?.isExecuting == true && tlNowNs() < deadline {
-                usleep(2000)
             }
             Darwin.close(fd)
         } else if fd >= 0 {
@@ -1834,6 +1971,10 @@ final class TailLinkEngine: @unchecked Sendable {
         let url = URL(fileURLWithPath: path)
         guard FileManager.default.fileExists(atPath: path) else { return }
         lock.lock()
+        guard sessionActive else {
+            lock.unlock()
+            return
+        }
         let tid = nextTransferID
         nextTransferID += 1
         let chunkMTU = max(512, maxPayload - 16)
@@ -1845,6 +1986,7 @@ final class TailLinkEngine: @unchecked Sendable {
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
                   let totalBytes = (attrs[.size] as? NSNumber)?.uint64Value,
                   let fh = try? FileHandle(forReadingFrom: url) else {
+                self.lock.withLock { _ = self.txFileTasks.removeValue(forKey: tid) }
                 self.emitFileEvent([
                     "type": "failed",
                     "transfer_id": tid,
@@ -1856,9 +1998,15 @@ final class TailLinkEngine: @unchecked Sendable {
             }
             defer { try? fh.close() }
 
-            self.lock.withLock {
+            let stillActive = self.lock.withLock { () -> Bool in
+                guard self.sessionActive && !self.txCancelledFiles.contains(tid) else {
+                    self.txFileTasks.removeValue(forKey: tid)
+                    return false
+                }
                 self.txFileMeta[tid] = (fileName, totalBytes)
+                return true
             }
+            guard stillActive else { return }
 
             let clampedOffset = min(resumeOffset, totalBytes)
             var hasher = SHA256()
@@ -1963,7 +2111,13 @@ final class TailLinkEngine: @unchecked Sendable {
             self.enqueueLane1(type: .fileEnd, payload: endData)
             // Completion event is emitted by ioLoop once the peer ACKs fileEnd and all prior chunks.
         }
-        lock.lock(); txFileTasks[tid] = task; lock.unlock()
+        lock.lock()
+        if sessionActive && !txCancelledFiles.contains(tid) {
+            txFileTasks[tid] = task
+        } else {
+            task.cancel()
+        }
+        lock.unlock()
     }
 
     private func enqueueLane0(type: TLMType, payload: Data) {
@@ -2037,6 +2191,7 @@ final class TailLinkEngine: @unchecked Sendable {
             let curToggles = toggles
             lock.unlock()
             if !alive || fd < 0 { break }
+            activeToggles = curToggles
 
             let hasPacedWork = (pacerRetxQ.count > pacerRetxHead) || (pacerVideoQ.count > pacerVideoHead) || (pacerBulkQ.count > pacerBulkHead) || !pendingAudioDups.isEmpty
             var udpReadable = false
@@ -2165,8 +2320,13 @@ final class TailLinkEngine: @unchecked Sendable {
         if peerDisconnected {
             lock.lock()
             let wasRunning = running
+            let fdToClose = udpFD
             running = false
             sessionActive = false
+            udpFD = -1
+            cipher = nil
+            activePeerEdPub = ""
+            activePeerName = ""
             let tasks = Array(txFileTasks.values)
             txFileTasks.removeAll()
             let remainingTxMeta = txFileMeta
@@ -2174,6 +2334,7 @@ final class TailLinkEngine: @unchecked Sendable {
             let isHosting = signalingServer != nil
             state = isHosting ? "listening" : "disconnected"
             lock.unlock()
+            if fdToClose >= 0 { Darwin.close(fdToClose) }
             for task in tasks { task.cancel() }
             for (tid, meta) in remainingTxMeta {
                 emitFileEvent([
@@ -2191,7 +2352,7 @@ final class TailLinkEngine: @unchecked Sendable {
                 let aborted = Array(self.incomingFiles.values)
                 self.incomingFiles.removeAll()
                 for f in aborted {
-                    f.abortAndCleanup()
+                    f.abortAndCleanup(keepPartial: f.receivedBytes > 0)
                     self.emitFileEvent([
                         "type": "failed",
                         "transfer_id": f.transferID,
@@ -2426,7 +2587,7 @@ final class TailLinkEngine: @unchecked Sendable {
             effectivePaceMbps = max(6.0, effectivePaceMbps * 0.90)
         }
         var cleanBurst = false
-        if toggles.frameBurstPacing && now >= keyBackoffUntilNs && now >= keyDrainUntilNs && !hasBulkQueued && pacerVideoBytes > 0 &&
+        if activeToggles.frameBurstPacing && now >= keyBackoffUntilNs && now >= keyDrainUntilNs && !hasBulkQueued && pacerVideoBytes > 0 &&
             rttQ < 6.5 && observedRemoteLossPct < 0.15 && now >= drainUntilNs && owdTrendMs < 4.0 {
             let wantFrameBurstMbps = (Double(pacerVideoBytes) * 8.0) / (0.003 * 1_000_000.0)
             // Taper burst headroom as shallow-queue RTT rises above 2.5ms.
@@ -2466,7 +2627,7 @@ final class TailLinkEngine: @unchecked Sendable {
         let bdpBytes = effRateBps * (effRttS + 0.035)
         let cwndGain = now < drainUntilNs ? 1.10 : 1.50
         let maxInflightBytes = max(64 * mtu, Int(bdpBytes * cwndGain))
-        let inflightActive = toggles.inflightCap && hasRxTotalKB16 && lastFeedbackRxNs > 0 && (now &- lastFeedbackRxNs) < 220_000_000 && (rttQ > 12.0 || now < drainUntilNs)
+        let inflightActive = activeToggles.inflightCap && hasRxTotalKB16 && lastFeedbackRxNs > 0 && (now &- lastFeedbackRxNs) < 220_000_000 && (rttQ > 12.0 || now < drainUntilNs)
 
         while pacerTokensBytes >= 0 {
             let hasRetx = pacerRetxHead < pacerRetxQ.count
@@ -2636,6 +2797,7 @@ final class TailLinkEngine: @unchecked Sendable {
         let fragMTU = max(512, mtu - 32)
         for (type, payload) in items {
             let totalFrags = max(1, (payload.count + fragMTU - 1) / fragMTU)
+            guard totalFrags <= 4096 else { continue }
             for f in 0..<totalFrags {
                 let off = f * fragMTU
                 let end = min(payload.count, off + fragMTU)
@@ -2813,7 +2975,7 @@ final class TailLinkEngine: @unchecked Sendable {
         let svcShedThresholdBytes = max(6 * mtu, Int(rateBps * 0.030))
         let curRttQ = (minRttMs < 9000 && fastRttMs > 0) ? max(0.0, fastRttMs - minRttMs) : 0.0
 
-        let owdCheck = toggles.owdBwe ? owdTrendMs : 0.0
+        let owdCheck = activeToggles.owdBwe ? owdTrendMs : 0.0
         for (frameData, ptsUs, isKF, isDroppable, ltrToken, rawTiming) in frames {
             if isKF {
                 keyBurst = nil
@@ -2840,7 +3002,7 @@ final class TailLinkEngine: @unchecked Sendable {
             }
 
             // frame prefix: [ptsUs: 8B][ltrToken: 4B][frameFlags: 1B] + optional [24B stage timing]
-            let includeTiming = toggles.stageTiming && (rawTiming != nil)
+            let includeTiming = activeToggles.stageTiming && (rawTiming != nil)
             let prefixLen = 13 + (includeTiming ? FrameStageTimestamps.wireSize : 0)
             let plainLen = prefixLen + frameData.count
             guard plainLen + 16 <= kTLMaxFrameBytes + 64 else { continue }
@@ -2910,7 +3072,7 @@ final class TailLinkEngine: @unchecked Sendable {
             if isKF && observedRemoteLossPct >= 0.15 && now >= drainUntilNs && rttQueue < 22.0 {
                 fecK = fecK == 0 ? 10 : min(fecK, 6)
             }
-            var useRS = toggles.rsFEC
+            var useRS = activeToggles.rsFEC
             var totalParityShards = 0
             var rsExtra: UInt8 = 0
             if fecK > 0 {
@@ -2974,7 +3136,7 @@ final class TailLinkEngine: @unchecked Sendable {
             lastTxWireNs = now
 
             if wifiPacing {
-                if isKF && toggles.inflightCap && wireBodyLen >= 160 * 1024 {
+                if isKF && activeToggles.inflightCap && wireBodyLen >= 160 * 1024 {
                     let rttSeconds = min(0.15, max(0.005, smoothedRttMs / 1000))
                     let credit = max(144 * 1024, UInt64(rateBps * rttSeconds * 1.5))
                     keyProbe = (now, txTotalBytesSession &+ credit)
@@ -3080,7 +3242,7 @@ final class TailLinkEngine: @unchecked Sendable {
             if let sentNs = pendingPings.removeValue(forKey: id) {
                 if let probe = keyProbe, sentNs >= probe.startNs {
                     keyProbe = nil
-                    if sentNs == probe.startNs && queuedKeyBytes >= 64 * 1024 && toggles.frameBurstPacing {
+                    if sentNs == probe.startNs && queuedKeyBytes >= 64 * 1024 && activeToggles.frameBurstPacing {
                         keyBurst = TLKeyBurst(rttNs: pongNow - sentNs, now: pongNow, sentBytes: txTotalBytesSession)
                     }
                 }
@@ -3200,7 +3362,7 @@ final class TailLinkEngine: @unchecked Sendable {
             // and are authenticated+decrypted ONCE when the full frame is reassembled!
             let pktEncrypted = (flags & kTLFlagEncrypted) != 0
             guard pktEncrypted == (cipher != nil) else { return false }
-            guard total > 0 && total <= 2048, rawPayloadLen > 0, rawPayloadLen <= mtu, len >= kTLHeader + rawPayloadLen else {
+            guard total > 0, Int(total) * mtu <= kTLMaxFrameBytes + 64, rawPayloadLen > 0, rawPayloadLen <= mtu, len >= kTLHeader + rawPayloadLen else {
                 return false
             }
             handleVideoPacket(
@@ -3526,7 +3688,10 @@ final class TailLinkEngine: @unchecked Sendable {
                         var j = s
                         while j < slot.totalShards {
                             if j != missing {
-                                xorSIMD(dst, slot.dataPtr.advanced(by: j * mtu), count: mtu)
+                                let jOff = j * mtu
+                                if jOff + mtu <= slot.dataCap {
+                                    xorSIMD(dst, slot.dataPtr.advanced(by: jOff), count: mtu)
+                                }
                             }
                             j += S
                         }
@@ -3698,7 +3863,7 @@ final class TailLinkEngine: @unchecked Sendable {
             let ageNs = now >= slot.createdNs ? (now - slot.createdNs) : 0
             let idleNs = now >= slot.lastPktNs ? (now - slot.lastPktNs) : 0
             // SVC-lite zero-NACK drop: droppable enhancement frames NEVER waste NACK bandwidth or trigger IDR!
-            if toggles.svcZeroNack && slot.isDroppable && !slot.isKeyframe {
+            if activeToggles.svcZeroNack && slot.isDroppable && !slot.isKeyframe {
                 let dropNs = UInt64(max(20.0, min(45.0, rtt * 0.6))) * 1_000_000
                 if ageNs > dropNs && idleNs > 12_000_000 {
                     rxVideoMissingPkts &+= UInt64(max(0, slot.totalShards - slot.receivedCount))
@@ -3755,7 +3920,9 @@ final class TailLinkEngine: @unchecked Sendable {
     private func handleLane0Reliable(seq: UInt32, type: TLMType, fragIdx: UInt16, fragTotal: UInt16, data: Data) {
         if seq < lane0RxExpected { return }
         if seq > lane0RxExpected {
-            lane0OOO[seq] = (type, fragIdx, fragTotal, data)
+            if seq &- lane0RxExpected <= 256 && lane0OOO.count < 256 {
+                lane0OOO[seq] = (type, fragIdx, fragTotal, data)
+            }
             return
         }
         deliverLane0Fragment(type: type, fragIdx: Int(fragIdx), fragTotal: Int(fragTotal), data: data)
@@ -3771,20 +3938,25 @@ final class TailLinkEngine: @unchecked Sendable {
             dispatchLane0(type: type, data: data)
             return
         }
+        guard fragTotal <= 4096, fragIdx >= 0, fragIdx < fragTotal else { return }
         let key = type.rawValue
         if fragIdx == 0 {
             lane0FragBuf[key] = [0: data]
             lane0FragTotal[key] = fragTotal
         } else {
+            guard let expected = lane0FragTotal[key], expected == fragTotal else { return }
             lane0FragBuf[key, default: [:]][fragIdx] = data
         }
         if let expected = lane0FragTotal[key], let map = lane0FragBuf[key], map.count == expected {
-            var full = Data()
+            var totalBytes = 0
+            for i in 0..<expected { totalBytes += map[i]?.count ?? 0 }
+            lane0FragBuf.removeValue(forKey: key)
+            lane0FragTotal.removeValue(forKey: key)
+            guard totalBytes <= 8 * 1024 * 1024 else { return }
+            var full = Data(capacity: totalBytes)
             for i in 0..<expected {
                 if let c = map[i] { full.append(c) }
             }
-            lane0FragBuf.removeValue(forKey: key)
-            lane0FragTotal.removeValue(forKey: key)
             dispatchLane0(type: type, data: full)
         }
     }
@@ -3807,7 +3979,9 @@ final class TailLinkEngine: @unchecked Sendable {
     private func handleLane1Reliable(seq: UInt32, type: TLMType, data: Data) {
         if seq < lane1RxExpected { return }
         if seq > lane1RxExpected {
-            lane1OOO[seq] = (type, data)
+            if seq &- lane1RxExpected <= 256 && lane1OOO.count < 256 {
+                lane1OOO[seq] = (type, data)
+            }
             return
         }
         dispatchLane1(type: type, data: data)
@@ -3981,7 +4155,7 @@ final class TailLinkEngine: @unchecked Sendable {
         let deliv = smoothedDeliveryMbps
         let rttQueue = (minRttMs < 9000 && fastRttMs > 0) ? max(0.0, fastRttMs - minRttMs) : 0.0
         let sustainedQueue = rttQueue > 18.0 && prevRttQueue > 14.0
-        let earlyOwdQueue = toggles.owdBwe && owdTrendMs > 12.0 && prevOwdTrendMs > 10.0 && rttQueue > 6.0
+        let earlyOwdQueue = activeToggles.owdBwe && owdTrendMs > 12.0 && prevOwdTrendMs > 10.0 && rttQueue > 6.0
         let extremeQueue = rttQueue > 130.0 // Exceeds even a 98ms Wi-Fi beacon stall!
         let hasActiveFile = !txReliableLane1.isEmpty || (pacerBulkQ.count > pacerBulkHead)
         defer {
@@ -4165,8 +4339,8 @@ final class TailLinkEngine: @unchecked Sendable {
             localPort = UInt16(bigEndian: addr.sin_port)
         }
 
-        if let host = connectHost, connectPort > 0 {
-            guard connectUDPSocket(fd: fd, host: host, port: connectPort, family: family) else {
+        if let host = connectHost {
+            guard connectPort > 0, connectUDPSocket(fd: fd, host: host, port: connectPort, family: family) else {
                 Darwin.close(fd)
                 return nil
             }

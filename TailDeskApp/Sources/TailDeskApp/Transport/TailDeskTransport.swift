@@ -20,6 +20,7 @@ final class TailDeskTransport: @unchecked Sendable {
     var onTrustedPeersChanged: (() -> Void)?
     var onHostPeerConnected: ((String, String, Bool) -> Void)?
     var onSessionApprovalRequest: ((String, String, String, Bool, @escaping @Sendable (String) -> Void) -> Void)?
+    var onSessionApprovalTimeout: ((String) -> Void)?
 
     private let tailLink: TailLinkEngine
 
@@ -84,6 +85,9 @@ final class TailDeskTransport: @unchecked Sendable {
         }
         eng.onSessionApprovalRequest = { [weak self] reqID, name, devID, viaTS, reply in
             self?.onSessionApprovalRequest?(reqID, name, devID, viaTS, reply)
+        }
+        eng.onSessionApprovalTimeout = { [weak self] reqID in
+            self?.onSessionApprovalTimeout?(reqID)
         }
     }
 

@@ -56,8 +56,13 @@ final class LANDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegat
     }
 
     func stopBrowsing() {
+        browser?.delegate = nil
         browser?.stop()
         browser = nil
+        for svc in pendingServices {
+            svc.delegate = nil
+            svc.stop()
+        }
         pendingServices.removeAll()
         resolvedHosts.removeAll()
     }
@@ -65,6 +70,7 @@ final class LANDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegat
     nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         let box = UncheckedService(service: service)
         MainActor.assumeIsolated {
+            guard self.browser != nil else { return }
             let svc = box.service
             svc.delegate = self
             self.pendingServices.append(svc)
@@ -79,13 +85,29 @@ final class LANDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegat
     nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
         let key = service.name
         MainActor.assumeIsolated {
+            for svc in self.pendingServices where svc.name == key {
+                svc.delegate = nil
+                svc.stop()
+            }
             self.pendingServices.removeAll { $0.name == key }
             self.resolvedHosts.removeValue(forKey: key)
             self.emit()
         }
     }
 
+    nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        let box = UncheckedService(service: sender)
+        let key = sender.name
+        MainActor.assumeIsolated {
+            let svc = box.service
+            svc.delegate = nil
+            svc.stop()
+            self.pendingServices.removeAll { $0 === svc || $0.name == key }
+        }
+    }
+
     nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
+        let box = UncheckedService(service: sender)
         let svcName = sender.name
         let port = UInt16(max(1, min(65535, sender.port)))
         let addrs = sender.addresses ?? []
@@ -100,22 +122,28 @@ final class LANDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegat
                 ipv6 = ip6
             }
         }
-        guard let hostIP = ipv4 ?? ipv6 else { return }
 
         var deviceID = ""
         var displayName = svcName
         var pinReq = false
+        var isMacOS = true
         if let txtData {
             let dict = NetService.dictionary(fromTXTRecord: txtData)
             if let d = dict["id"], let s = String(data: d, encoding: .utf8) { deviceID = s }
             if let d = dict["name"], let s = String(data: d, encoding: .utf8), !s.isEmpty { displayName = s }
             if let d = dict["pin"], let s = String(data: d, encoding: .utf8) { pinReq = (s == "1") }
             if let d = dict["os"], let s = String(data: d, encoding: .utf8), !s.lowercased().contains("mac") {
-                return
+                isMacOS = false
             }
         }
 
-        Task { @MainActor in
+        MainActor.assumeIsolated {
+            let svc = box.service
+            let stillTracked = self.pendingServices.contains { $0 === svc }
+            svc.delegate = nil
+            svc.stop()
+            self.pendingServices.removeAll { $0 === svc }
+            guard stillTracked, self.browser != nil, isMacOS, let hostIP = ipv4 ?? ipv6 else { return }
             if !deviceID.isEmpty && deviceID == self.ownDeviceID {
                 return
             }
@@ -137,9 +165,10 @@ final class LANDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegat
 
     nonisolated private static func extractIPv4(from data: Data) -> String? {
         data.withUnsafeBytes { raw -> String? in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return nil }
+            guard raw.count >= MemoryLayout<sockaddr_in>.size,
+                  let ptr = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return nil }
             guard ptr.pointee.sa_family == sa_family_t(AF_INET) else { return nil }
-            var sin = raw.load(as: sockaddr_in.self)
+            var sin = raw.loadUnaligned(as: sockaddr_in.self)
             var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             guard inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
             let ip = String(decoding: buf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
@@ -149,9 +178,10 @@ final class LANDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegat
 
     nonisolated private static func extractIPv6(from data: Data) -> String? {
         data.withUnsafeBytes { raw -> String? in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return nil }
+            guard raw.count >= MemoryLayout<sockaddr_in6>.size,
+                  let ptr = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return nil }
             guard ptr.pointee.sa_family == sa_family_t(AF_INET6) else { return nil }
-            var sin6 = raw.load(as: sockaddr_in6.self)
+            var sin6 = raw.loadUnaligned(as: sockaddr_in6.self)
             var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             guard inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else { return nil }
             let ip = String(decoding: buf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)

@@ -186,28 +186,37 @@ final class VirtualDisplayManager {
     private func allocInitWithObject(_ cls: NSObject.Type, selector: String, arg: AnyObject) -> AnyObject? {
         let allocSel = NSSelectorFromString("alloc")
         guard let allocMethod = class_getClassMethod(cls, allocSel) else { return nil }
-        typealias AllocFn = @convention(c) (AnyClass, Selector) -> AnyObject?
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
         let allocFn = unsafeBitCast(method_getImplementation(allocMethod), to: AllocFn.self)
         guard let raw = allocFn(cls, allocSel) else { return nil }
 
         let initSel = NSSelectorFromString(selector)
-        guard let initMethod = class_getInstanceMethod(cls, initSel) else { return nil }
-        typealias InitFn = @convention(c) (AnyObject, Selector, AnyObject) -> AnyObject?
+        guard let initMethod = class_getInstanceMethod(cls, initSel) else {
+            Unmanaged<AnyObject>.fromOpaque(raw).release()
+            return nil
+        }
+        typealias InitFn = @convention(c) (UnsafeMutableRawPointer, Selector, AnyObject) -> UnsafeMutableRawPointer?
         let initFn = unsafeBitCast(method_getImplementation(initMethod), to: InitFn.self)
-        return initFn(raw, initSel, arg)
+        guard let initialized = initFn(raw, initSel, arg) else { return nil }
+        // Transfer the single +1 retained reference from alloc/init directly to Swift ARC so dealloc runs on nil.
+        return Unmanaged<AnyObject>.fromOpaque(initialized).takeRetainedValue()
     }
 
     private func allocInitMode(_ cls: NSObject.Type, width: UInt32, height: UInt32, refreshRate: Double) -> AnyObject? {
         let allocSel = NSSelectorFromString("alloc")
         guard let allocMethod = class_getClassMethod(cls, allocSel) else { return nil }
-        typealias AllocFn = @convention(c) (AnyClass, Selector) -> AnyObject?
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
         let allocFn = unsafeBitCast(method_getImplementation(allocMethod), to: AllocFn.self)
         guard let raw = allocFn(cls, allocSel) else { return nil }
 
         let initSel = NSSelectorFromString("initWithWidth:height:refreshRate:")
-        guard let initMethod = class_getInstanceMethod(cls, initSel) else { return nil }
-        typealias InitFn = @convention(c) (AnyObject, Selector, UInt32, UInt32, Double) -> AnyObject?
+        guard let initMethod = class_getInstanceMethod(cls, initSel) else {
+            Unmanaged<AnyObject>.fromOpaque(raw).release()
+            return nil
+        }
+        typealias InitFn = @convention(c) (UnsafeMutableRawPointer, Selector, UInt32, UInt32, Double) -> UnsafeMutableRawPointer?
         let initFn = unsafeBitCast(method_getImplementation(initMethod), to: InitFn.self)
-        return initFn(raw, initSel, width, height, refreshRate)
+        guard let initialized = initFn(raw, initSel, width, height, refreshRate) else { return nil }
+        return Unmanaged<AnyObject>.fromOpaque(initialized).takeRetainedValue()
     }
 }

@@ -21,6 +21,10 @@ struct AppPreferences: Codable, Sendable {
     var headlessVirtualDisplay: Bool = true
     var showHostControlBar: Bool = true
     var confirmSessionTakeover: Bool = true
+    var sharpnessLevel: SharpnessLevel = .auto
+    var preferTabbedWindows: Bool = false
+    var modifierRemap: ModifierRemapMode = .none
+    var customMacros: [CustomShortcutMacro] = CustomShortcutMacro.defaults
 
     enum CodingKeys: String, CodingKey {
         case deviceID, trustedDevices
@@ -30,6 +34,7 @@ struct AppPreferences: Codable, Sendable {
         case qualityConfig
         case downloadDir, hostAccessPolicy, headlessVirtualDisplay
         case showHostControlBar, confirmSessionTakeover
+        case sharpnessLevel, preferTabbedWindows, modifierRemap, customMacros
     }
 
     init(
@@ -51,7 +56,11 @@ struct AppPreferences: Codable, Sendable {
         hostAccessPolicy: HostAccessPolicy = .autoAllow,
         headlessVirtualDisplay: Bool = true,
         showHostControlBar: Bool = true,
-        confirmSessionTakeover: Bool = true
+        confirmSessionTakeover: Bool = true,
+        sharpnessLevel: SharpnessLevel = .auto,
+        preferTabbedWindows: Bool = false,
+        modifierRemap: ModifierRemapMode = .none,
+        customMacros: [CustomShortcutMacro] = CustomShortcutMacro.defaults
     ) {
         self.deviceID = deviceID
         self.trustedDevices = trustedDevices
@@ -72,6 +81,10 @@ struct AppPreferences: Codable, Sendable {
         self.headlessVirtualDisplay = headlessVirtualDisplay
         self.showHostControlBar = showHostControlBar
         self.confirmSessionTakeover = confirmSessionTakeover
+        self.sharpnessLevel = sharpnessLevel
+        self.preferTabbedWindows = preferTabbedWindows
+        self.modifierRemap = modifierRemap
+        self.customMacros = customMacros
     }
 
     init(from decoder: Decoder) throws {
@@ -95,6 +108,10 @@ struct AppPreferences: Codable, Sendable {
         headlessVirtualDisplay = try c.decodeIfPresent(Bool.self, forKey: .headlessVirtualDisplay) ?? true
         showHostControlBar = try c.decodeIfPresent(Bool.self, forKey: .showHostControlBar) ?? true
         confirmSessionTakeover = try c.decodeIfPresent(Bool.self, forKey: .confirmSessionTakeover) ?? true
+        sharpnessLevel = try c.decodeIfPresent(SharpnessLevel.self, forKey: .sharpnessLevel) ?? .auto
+        preferTabbedWindows = try c.decodeIfPresent(Bool.self, forKey: .preferTabbedWindows) ?? false
+        modifierRemap = try c.decodeIfPresent(ModifierRemapMode.self, forKey: .modifierRemap) ?? .none
+        customMacros = try c.decodeIfPresent([CustomShortcutMacro].self, forKey: .customMacros) ?? CustomShortcutMacro.defaults
     }
 }
 

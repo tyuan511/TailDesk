@@ -81,9 +81,15 @@ enum WakeOnLAN {
     /// Best-effort lookup of a LAN IP's MAC address from macOS's local ARP table (`arp -n <ip>`).
     static func lookupARP(ip: String) -> String? {
         let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.contains("."), !trimmed.hasPrefix("100."), !trimmed.hasPrefix("127.") else {
+        var addr4 = in_addr()
+        guard trimmed.withCString({ inet_pton(AF_INET, $0, &addr4) == 1 }) else {
             return nil
         }
+        let hostOrder = UInt32(bigEndian: addr4.s_addr)
+        let firstOctet = (hostOrder >> 24) & 0xFF
+        // Skip loopback (127.0.0.0/8), CGNAT/Tailscale (100.64.0.0/10), unspecified (0/8), multicast/broadcast (>=224)
+        if firstOctet == 0 || firstOctet == 127 || firstOctet >= 224 { return nil }
+        if firstOctet == 100 && ((hostOrder >> 16) & 0xC0) == 64 { return nil }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/arp")
         proc.arguments = ["-n", trimmed]

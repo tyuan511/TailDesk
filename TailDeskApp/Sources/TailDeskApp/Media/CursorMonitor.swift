@@ -107,17 +107,19 @@ final class CursorMonitor {
            let provider = cg.dataProvider,
            let cfData = provider.data,
            let ptr = CFDataGetBytePtr(cfData) {
-            let len = CFDataGetLength(cfData)
-            mix(UInt64(cg.width))
-            mix(UInt64(cg.height))
-            // Stride by 8 bytes for sub-microsecond hashing while distinguishing all cursor shapes.
-            var i = 0
-            while i + 8 <= len {
-                let word = UnsafeRawPointer(ptr.advanced(by: i)).loadUnaligned(as: UInt64.self)
-                mix(word)
-                i += 8
+            return withExtendedLifetime(cfData) {
+                let len = CFDataGetLength(cfData)
+                mix(UInt64(cg.width))
+                mix(UInt64(cg.height))
+                // Stride by 8 bytes for sub-microsecond hashing while distinguishing all cursor shapes.
+                var i = 0
+                while i + 8 <= len {
+                    let word = UnsafeRawPointer(ptr.advanced(by: i)).loadUnaligned(as: UInt64.self)
+                    mix(word)
+                    i += 8
+                }
+                return h
             }
-            return h
         }
         if let tiff = img.tiffRepresentation {
             let digest = SHA256.hash(data: tiff)

@@ -95,7 +95,7 @@ final class TailDeskBridge: @unchecked Sendable {
     }
 
     func startHost(bindAddr: String = "0.0.0.0", port: UInt16 = 7788, pin: String = "") -> Result<UInt16, TailDeskError> {
-        guard let h = handle else { return .failure(TailDeskError(message: "引擎未初始化")) }
+        guard let h = handle else { return .failure(TailDeskError(message: L10n.t("Engine not initialized", "引擎未初始化"))) }
         let json = bindAddr.withCString { bPtr in
             pin.withCString { pPtr in
                 takeString(td_host_start(h, bPtr, port, pPtr))
@@ -106,7 +106,7 @@ final class TailDeskBridge: @unchecked Sendable {
             if (obj["ok"] as? Bool) == true, let p = obj["port"] as? Int {
                 return .success(UInt16(p))
             }
-            return .failure(TailDeskError(message: (obj["error"] as? String) ?? "启动失败"))
+            return .failure(TailDeskError(message: (obj["error"] as? String) ?? L10n.t("Failed to start", "启动失败")))
         }
         return .failure(TailDeskError(message: json))
     }
@@ -117,7 +117,7 @@ final class TailDeskBridge: @unchecked Sendable {
     }
 
     func connectClient(host: String, port: UInt16, pin: String) -> Result<Void, TailDeskError> {
-        guard let h = handle else { return .failure(TailDeskError(message: "引擎未初始化")) }
+        guard let h = handle else { return .failure(TailDeskError(message: L10n.t("Engine not initialized", "引擎未初始化"))) }
         let json = host.withCString { hPtr in
             pin.withCString { pPtr in
                 takeString(td_client_connect(h, hPtr, port, pPtr))
@@ -128,7 +128,7 @@ final class TailDeskBridge: @unchecked Sendable {
             if (obj["ok"] as? Bool) == true {
                 return .success(())
             }
-            return .failure(TailDeskError(message: (obj["error"] as? String) ?? "连接失败"))
+            return .failure(TailDeskError(message: (obj["error"] as? String) ?? L10n.t("Connection failed", "连接失败")))
         }
         return .failure(TailDeskError(message: json))
     }
@@ -256,7 +256,7 @@ final class TailDeskBridge: @unchecked Sendable {
         }
         guard let data = json.data(using: .utf8),
               let res = try? JSONDecoder().decode(ProbeResult.self, from: data) else {
-            return ProbeResult(ok: false, rttMs: nil, error: "探测失败", health: nil)
+            return ProbeResult(ok: false, rttMs: nil, error: L10n.t("Probe failed", "探测失败"), health: nil)
         }
         return res
     }

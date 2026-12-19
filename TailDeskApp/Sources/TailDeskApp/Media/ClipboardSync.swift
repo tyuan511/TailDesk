@@ -136,7 +136,7 @@ final class ClipboardSync {
             guard hash != lastAppliedHash, hash != lastSentHash else { return }
             lastSentHash = hash
             sendChunked(kind: "png", data: pngData, hash: hash)
-            onSyncNotice?("已同步本地图片剪贴板 (\(formatBytes(pngData.count)))")
+            onSyncNotice?(L10n.t("Synced local clipboard image (\(formatBytes(pngData.count)))", "已同步本地图片剪贴板 (\(formatBytes(pngData.count)))"))
             return
         }
 
@@ -156,7 +156,7 @@ final class ClipboardSync {
             } else {
                 sendChunked(kind: "text", data: data, hash: hash)
             }
-            onSyncNotice?("已同步本地文本剪贴板 (\(text.count) 字)")
+            onSyncNotice?(L10n.t("Synced local clipboard text (\(text.count) chars)", "已同步本地文本剪贴板 (\(text.count) 字)"))
         }
     }
 
@@ -216,7 +216,7 @@ final class ClipboardSync {
         pb.clearContents()
         pb.setString(text, forType: .string)
         lastObservedChangeCount = pb.changeCount
-        onSyncNotice?("已接收远端文本剪贴板 (\(text.count) 字)")
+        onSyncNotice?(L10n.t("Received remote clipboard text (\(text.count) chars)", "已接收远端文本剪贴板 (\(text.count) 字)"))
     }
 
     private func applyRemotePNG(_ data: Data, hash: String) {
@@ -228,7 +228,7 @@ final class ClipboardSync {
         pb.clearContents()
         pb.setData(data, forType: .png)
         lastObservedChangeCount = pb.changeCount
-        onSyncNotice?("已接收远端图片剪贴板 (\(formatBytes(data.count)))")
+        onSyncNotice?(L10n.t("Received remote clipboard image (\(formatBytes(data.count)))", "已接收远端图片剪贴板 (\(formatBytes(data.count)))"))
     }
 
     private func readClipboardPNG(_ pb: NSPasteboard) -> Data? {

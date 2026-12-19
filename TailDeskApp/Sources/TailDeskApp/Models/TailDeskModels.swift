@@ -63,28 +63,28 @@ enum QualityPreset: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .auto: "自动自适应"
-        case .sharp: "极致锐利"
-        case .balanced: "均衡流畅"
-        case .lowLatency: "超低延迟"
+        case .auto: L10n.t("Auto Adaptive", "自动自适应")
+        case .sharp: L10n.t("Ultra Sharp", "极致锐利")
+        case .balanced: L10n.t("Balanced", "均衡流畅")
+        case .lowLatency: L10n.t("Low Latency", "超低延迟")
         }
     }
 
     var subtitle: String {
         switch self {
-        case .auto: "WebRTC TWCC 实时调码率与分辨率"
-        case .sharp: "高码率优先，探测 4:4:4 / 10-bit"
-        case .balanced: "画质与延迟均衡，适合日常办公"
-        case .lowLatency: "极限压低队列与延迟，优先跟手"
+        case .auto: L10n.t("Real-time TWCC bitrate and scaling", "WebRTC TWCC 实时调码率与分辨率")
+        case .sharp: L10n.t("High bitrate priority with 10-bit HEVC", "高码率优先，启用 10-bit HEVC")
+        case .balanced: L10n.t("Balanced quality and latency for daily work", "画质与延迟均衡，适合日常办公")
+        case .lowLatency: L10n.t("Minimal queue depth for instant response", "极限压低队列与延迟，优先跟手")
         }
     }
 
-    var systemImage: String {
+    var icon: HugeIcon {
         switch self {
-        case .auto: "wand.and.stars"
-        case .sharp: "sparkles"
-        case .balanced: "slider.horizontal.3"
-        case .lowLatency: "bolt.fill"
+        case .auto: .magicWand
+        case .sharp: .sparkles
+        case .balanced: .sliders
+        case .lowLatency: .flash
         }
     }
 
@@ -174,15 +174,15 @@ enum VideoScaleMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .fit: "自适应窗口"
-        case .actual: "1:1 原生像素"
+        case .fit: L10n.t("Fit Window", "自适应窗口")
+        case .actual: L10n.t("1:1 Native Pixels", "1:1 原生像素")
         }
     }
 
-    var systemImage: String {
+    var icon: HugeIcon {
         switch self {
-        case .fit: "aspectratio"
-        case .actual: "1.square"
+        case .fit: .aspectRatio
+        case .actual: .oneSquare
         }
     }
 }
@@ -356,17 +356,25 @@ struct DiscoveredHostEntry: Identifiable, Hashable, Sendable {
 }
 
 enum SidebarSection: String, CaseIterable, Identifiable {
-    case devices = "设备"
-    case files = "传输"
-    case settings = "设置"
+    case devices = "devices"
+    case files = "files"
+    case settings = "settings"
 
     var id: String { rawValue }
 
-    var systemImage: String {
+    var title: String {
         switch self {
-        case .devices: "desktopcomputer"
-        case .files: "arrow.up.arrow.down.circle"
-        case .settings: "gearshape"
+        case .devices: L10n.t("Devices", "设备")
+        case .files: L10n.t("Transfers", "传输")
+        case .settings: L10n.t("Settings", "设置")
+        }
+    }
+
+    var icon: HugeIcon {
+        switch self {
+        case .devices: .computer
+        case .files: .transfers
+        case .settings: .settings
         }
     }
 }

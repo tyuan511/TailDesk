@@ -8,24 +8,30 @@ struct SettingsView: View {
     private var targetFpsSubtitle: String {
         if let disp = state.hostDisplays.first(where: { $0.id == state.hostActiveDisplayID }),
            Double(state.qualityConfig.targetFps) > disp.refreshRate + 1 {
-            return "当前显示器物理上限 \(Int(disp.refreshRate))Hz；ProMotion / 高刷屏最高支持 120 FPS"
+            return L10n.t(
+                "Current display refresh limit is \(Int(disp.refreshRate))Hz; ProMotion displays support up to 120 FPS",
+                "当前显示器物理上限 \(Int(disp.refreshRate))Hz；ProMotion / 高刷屏最高支持 120 FPS"
+            )
         }
-        return "设定画面采集与编码帧率上限（最高支持 120 FPS）"
+        return L10n.t("Capture and HEVC encoding frame rate cap (up to 120 FPS)", "设定画面采集与编码帧率上限（最高支持 120 FPS）")
     }
 
     var body: some View {
+        let _ = AppLanguageObserver.shared.language
         VStack(alignment: .leading, spacing: 20) {
-            // 1. 画面与网络
-            SettingsGroup(title: "画面与网络") {
+            // 1. Video & Network
+            SettingsGroup(title: L10n.t("Video & Network", "画面与网络")) {
                 SettingsRow(
-                    title: "目标码率",
-                    subtitle: state.currentBitrateChoice == 0 ? "根据网络带宽自动动态调节（最高 40 Mbps）" : "固定上限 \(state.currentBitrateChoice) Mbps"
+                    title: L10n.t("Target Bitrate", "目标码率"),
+                    subtitle: state.currentBitrateChoice == 0
+                        ? L10n.t("Dynamically adapts to network bandwidth (up to 40 Mbps)", "根据网络带宽自动动态调节（最高 40 Mbps）")
+                        : L10n.t("Fixed cap at \(state.currentBitrateChoice) Mbps", "固定上限 \(state.currentBitrateChoice) Mbps")
                 ) {
-                    Picker("目标码率", selection: Binding(
+                    Picker(L10n.t("Target Bitrate", "目标码率"), selection: Binding(
                         get: { state.currentBitrateChoice },
                         set: { state.setBitrateChoice($0) }
                     )) {
-                        Text("自动自适应").tag(0)
+                        Text(L10n.t("Auto Adaptive", "自动自适应")).tag(0)
                         Text("10 Mbps").tag(10)
                         Text("20 Mbps").tag(20)
                         Text("35 Mbps").tag(35)
@@ -40,10 +46,10 @@ struct SettingsView: View {
                 SettingsDivider()
 
                 SettingsRow(
-                    title: "分辨率",
-                    subtitle: "按比例调整被控端采集与编码分辨率"
+                    title: L10n.t("Resolution", "分辨率"),
+                    subtitle: L10n.t("Scale host capture and HEVC encoding resolution", "按比例调整被控端采集与编码分辨率")
                 ) {
-                    Picker("分辨率", selection: Binding(
+                    Picker(L10n.t("Resolution", "分辨率"), selection: Binding(
                         get: { state.currentResolutionChoice },
                         set: { state.setResolutionChoice($0) }
                     )) {
@@ -60,10 +66,10 @@ struct SettingsView: View {
                 SettingsDivider()
 
                 SettingsRow(
-                    title: "目标帧率",
+                    title: L10n.t("Target Frame Rate", "目标帧率"),
                     subtitle: targetFpsSubtitle
                 ) {
-                    Picker("目标帧率", selection: Binding(
+                    Picker(L10n.t("Target Frame Rate", "目标帧率"), selection: Binding(
                         get: { state.qualityConfig.targetFps },
                         set: { state.setTargetFps($0) }
                     )) {
@@ -80,8 +86,8 @@ struct SettingsView: View {
                 SettingsDivider()
 
                 SettingsToggleRow(
-                    title: "10-bit 色彩",
-                    subtitle: "启用 HEVC Main10（P010）减少色带断层",
+                    title: L10n.t("10-bit Color", "10-bit 色彩"),
+                    subtitle: L10n.t("Enable HEVC Main10 (P010) to reduce color banding", "启用 HEVC Main10（P010）减少色带断层"),
                     isOn: Binding(
                         get: { state.qualityConfig.prefer10bit },
                         set: { _ in state.toggle10BitColor() }
@@ -91,8 +97,8 @@ struct SettingsView: View {
                 SettingsDivider()
 
                 SettingsToggleRow(
-                    title: "Wi-Fi 突发平滑",
-                    subtitle: "平滑无线网络数据包发送，减少画面卡顿与抖动",
+                    title: L10n.t("Wi-Fi Burst Pacing", "Wi-Fi 突发平滑"),
+                    subtitle: L10n.t("Smooth UDP packet bursts to reduce Wi-Fi jitter", "平滑无线网络数据包发送，减少画面卡顿与抖动"),
                     isOn: Binding(
                         get: { state.qualityConfig.wifiPacing },
                         set: { v in
@@ -104,43 +110,43 @@ struct SettingsView: View {
                 )
             }
 
-            // 2. 交互与音频
-            SettingsGroup(title: "交互与音频") {
+            // 2. Interaction & Audio
+            SettingsGroup(title: L10n.t("Interaction & Audio", "交互与音频")) {
                 SettingsToggleRow(
-                    title: "远端立体声音频",
-                    subtitle: "主控时播放被控设备的系统声音",
+                    title: L10n.t("Remote Stereo Audio", "远端立体声音频"),
+                    subtitle: L10n.t("Play system sound from the controlled Mac", "主控时播放被控设备的系统声音"),
                     isOn: $state.audioEnabled
                 )
 
                 SettingsDivider()
 
                 SettingsToggleRow(
-                    title: "双向剪贴板",
-                    subtitle: "在两台 Mac 间自动同步文本与文件",
+                    title: L10n.t("Bidirectional Clipboard", "双向剪贴板"),
+                    subtitle: L10n.t("Sync text and PNG images between both Macs", "在两台 Mac 间自动同步文本与图片"),
                     isOn: $state.clipboardSyncEnabled
                 )
 
                 SettingsDivider()
 
                 SettingsToggleRow(
-                    title: "本地零延迟光标",
-                    subtitle: "优先在本地绘制鼠标指针，提升操作跟手度",
+                    title: L10n.t("Local Zero-Latency Cursor", "本地零延迟光标"),
+                    subtitle: L10n.t("Render native pointer locally for crisp responsiveness", "优先在本地绘制鼠标指针，提升操作跟手度"),
                     isOn: $state.localCursorEnabled
                 )
             }
 
-            // 3. 本机被控服务
+            // 3. Host Service
             SettingsGroup(
-                title: "本机被控服务",
-                footer: state.isHosting ? "停止服务后可修改监听端口与连接 PIN。" : nil
+                title: L10n.t("Host Service", "本机被控服务"),
+                footer: state.isHosting ? L10n.t("Stop the service to edit the listening port and PIN.", "停止服务后可修改监听端口与连接 PIN。") : nil
             ) {
                 hostStatusRow
 
                 SettingsDivider()
 
                 SettingsRow(
-                    title: "监听端口",
-                    subtitle: "本机 TCP 被控端口，默认为 7788"
+                    title: L10n.t("Listening Port", "监听端口"),
+                    subtitle: L10n.t("Local TCP port for incoming connections (default 7788)", "本机 TCP 被控端口，默认为 7788")
                 ) {
                     TextField("7788", value: $state.hostPort, format: .number.grouping(.never))
                         .textFieldStyle(.roundedBorder)
@@ -153,10 +159,10 @@ struct SettingsView: View {
                 SettingsDivider()
 
                 SettingsRow(
-                    title: "连接 PIN",
-                    subtitle: "留空则允许免密连接"
+                    title: L10n.t("Connection PIN", "连接 PIN"),
+                    subtitle: L10n.t("Leave empty to allow passwordless connections", "留空则允许免密连接")
                 ) {
-                    SecureField("可选", text: $state.hostPin)
+                    SecureField(L10n.t("Optional", "可选"), text: $state.hostPin)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 156)
                         .disabled(state.isHosting)
@@ -165,41 +171,57 @@ struct SettingsView: View {
                 SettingsDivider()
 
                 SettingsToggleRow(
-                    title: "被控期间静音本机",
-                    subtitle: "有设备连入时自动静音本机扬声器",
+                    title: L10n.t("Mute Host Speakers", "被控期间静音本机"),
+                    subtitle: L10n.t("Automatically mute local speakers during remote sessions", "有设备连入时自动静音本机扬声器"),
                     isOn: $state.muteHostSpeaker
                 )
 
                 SettingsDivider()
 
                 SettingsToggleRow(
-                    title: "被控期间防休眠",
-                    subtitle: "被控时阻止系统与显示器进入休眠",
+                    title: L10n.t("Prevent Sleep While Hosting", "被控期间防休眠"),
+                    subtitle: L10n.t("Prevent system and display sleep while hosting", "被控时阻止系统与显示器进入休眠"),
                     isOn: $state.preventSleepWhileHosting
                 )
 
                 SettingsDivider()
 
                 SettingsToggleRow(
-                    title: "断开后自动锁屏",
-                    subtitle: "远端结束连接后立即锁定本机屏幕",
+                    title: L10n.t("Lock Screen on Disconnect", "断开后自动锁屏"),
+                    subtitle: L10n.t("Immediately lock this Mac when the remote session ends", "远端结束连接后立即锁定本机屏幕"),
                     isOn: $state.autoLockOnDisconnect
                 )
             }
 
-            // 4. 通用与启动
-            SettingsGroup(title: "通用与启动") {
+            // 4. General & Startup
+            SettingsGroup(title: L10n.t("General & Startup", "通用与启动")) {
+                SettingsRow(
+                    title: L10n.t("Language", "界面语言"),
+                    subtitle: L10n.t("Switch immediately without restarting", "切换后立即生效，无需重启")
+                ) {
+                    Picker(L10n.t("Language", "界面语言"), selection: $state.language) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 156, alignment: .trailing)
+                }
+
+                SettingsDivider()
+
                 SettingsToggleRow(
-                    title: "启动时自动开启被控",
-                    subtitle: "打开 TailDesk 后自动监听远端连接",
+                    title: L10n.t("Auto-Start Host on Launch", "启动时自动开启被控"),
+                    subtitle: L10n.t("Listen for incoming connections when TailDesk opens", "打开 TailDesk 后自动监听远端连接"),
                     isOn: $state.autoStartHost
                 )
 
                 SettingsDivider()
 
                 SettingsToggleRow(
-                    title: "开机自启动",
-                    subtitle: "登录 macOS 后在菜单栏后台运行",
+                    title: L10n.t("Launch at Login", "开机自启动"),
+                    subtitle: L10n.t("Start in the menu bar when you log in to macOS", "登录 macOS 后在菜单栏后台运行"),
                     isOn: Binding(
                         get: { state.launchAtLogin },
                         set: { state.setLaunchAtLogin($0) }
@@ -207,7 +229,7 @@ struct SettingsView: View {
                 )
             }
 
-            // 5. 高级诊断与日志
+            // 5. Diagnostics & Logs
             diagnosticsGroup
         }
     }
@@ -230,17 +252,16 @@ struct SettingsView: View {
                         Button {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString("\(ip):\(state.hostPort)", forType: .string)
-                            state.showToast("已复制本机地址")
+                            state.showToast(L10n.t("Copied local address", "已复制本机地址"))
                         } label: {
-                            Image(systemName: "doc.on.doc")
-                                .font(.caption2)
+                            HugeIconView(.copy, size: 13)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
-                        .help("复制本机地址")
+                        .help(L10n.t("Copy local address", "复制本机地址"))
                     }
                 } else {
-                    Text(state.isHosting ? "正在等待远端连接" : "当前不接受远端连接")
+                    Text(state.isHosting ? L10n.t("Waiting for incoming connections", "正在等待远端连接") : L10n.t("Not accepting incoming connections", "当前不接受远端连接"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -249,12 +270,12 @@ struct SettingsView: View {
             Spacer(minLength: 16)
 
             if state.isHosting {
-                Button("停止服务") {
+                Button(L10n.t("Stop", "停止服务")) {
                     state.toggleHosting()
                 }
                 .buttonStyle(.glass)
             } else {
-                Button("启动服务") {
+                Button(L10n.t("Start", "启动服务")) {
                     state.toggleHosting()
                 }
                 .buttonStyle(.glassProminent)
@@ -265,8 +286,8 @@ struct SettingsView: View {
     }
 
     private var hostStatusTitle: String {
-        if !state.isHosting { return "服务已停止" }
-        return state.sessionState == "connected" ? "正在被控中" : "服务运行中"
+        if !state.isHosting { return L10n.t("Service Stopped", "服务已停止") }
+        return state.sessionState == "connected" ? L10n.t("Being Controlled", "正在被控中") : L10n.t("Running", "服务运行中")
     }
 
     private var diagnosticsGroup: some View {
@@ -277,14 +298,13 @@ struct SettingsView: View {
                 }
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "waveform.path.ecg")
+                    HugeIconView(.activity, size: 16)
                         .foregroundStyle(.secondary)
-                    Text("高级诊断与日志")
+                    Text(L10n.t("Diagnostics & Logs", "高级诊断与日志"))
                         .font(.body)
                         .foregroundStyle(.primary)
                     Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
+                    HugeIconView(.chevronRight, size: 13)
                         .foregroundStyle(.secondary)
                         .rotationEffect(.degrees(showAdvanced ? 90 : 0))
                 }
@@ -300,18 +320,18 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 10) {
                         DiagnosticMetricTile(label: "RTT", value: String(format: "%.0f ms", state.stats.rttMs))
-                        DiagnosticMetricTile(label: "带宽估计", value: String(format: "%.1f Mbps", state.stats.bweMbps))
-                        DiagnosticMetricTile(label: "丢包率", value: String(format: "%.1f%%", state.stats.lossPct))
-                        DiagnosticMetricTile(label: "编 / 解码", value: String(format: "%.1f / %.1f ms", state.encodeMs, state.decodeMs))
+                        DiagnosticMetricTile(label: L10n.t("BWE", "带宽估计"), value: String(format: "%.1f Mbps", state.stats.bweMbps))
+                        DiagnosticMetricTile(label: L10n.t("Loss", "丢包率"), value: String(format: "%.1f%%", state.stats.lossPct))
+                        DiagnosticMetricTile(label: L10n.t("Enc / Dec", "编 / 解码"), value: String(format: "%.1f / %.1f ms", state.encodeMs, state.decodeMs))
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("运行日志")
+                            Text(L10n.t("Runtime Logs", "运行日志"))
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button("清空日志") {
+                            Button(L10n.t("Clear", "清空日志")) {
                                 state.logs.removeAll()
                             }
                             .buttonStyle(.plain)
@@ -322,7 +342,7 @@ struct SettingsView: View {
 
                         Group {
                             if state.logs.isEmpty {
-                                Text("暂无日志记录")
+                                Text(L10n.t("No logs yet", "暂无日志记录"))
                                     .font(.caption)
                                     .foregroundStyle(.tertiary)
                                     .frame(maxWidth: .infinity, alignment: .center)

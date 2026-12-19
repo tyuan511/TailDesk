@@ -27,6 +27,12 @@ final class AppState {
         }
     }
     var autoLockOnDisconnect: Bool = false { didSet { savePreferences() } }
+    var language: AppLanguage = .system {
+        didSet {
+            AppLanguageObserver.shared.apply(language)
+            savePreferences()
+        }
+    }
     var muteHostSpeaker: Bool = false {
         didSet {
             savePreferences()
@@ -46,7 +52,7 @@ final class AppState {
     var sessions: [String: RemoteSession] = [:]
     var sessionOpenRequest: SessionOpenRequest?
     var sessionState: String = "idle"
-    var sessionMessage: String = "就绪"
+    var sessionMessage: String = L10n.t("Ready", "就绪")
     var isViewingRemote: Bool = false
     var connectingHostKey: String?
 
@@ -171,6 +177,8 @@ final class AppState {
         audioEnabled = prefs.audioEnabled
         muteHostSpeaker = prefs.muteHostSpeaker
         autoLockOnDisconnect = prefs.autoLockOnDisconnect
+        language = prefs.language
+        AppLanguageObserver.shared.apply(prefs.language)
         qualityConfig = prefs.qualityConfig
         clipboardSync.enabled = clipboardSyncEnabled
         audioPlayer.setMuted(!audioEnabled)
@@ -219,6 +227,7 @@ final class AppState {
             audioEnabled: audioEnabled,
             muteHostSpeaker: muteHostSpeaker,
             autoLockOnDisconnect: autoLockOnDisconnect,
+            language: language,
             qualityConfig: qualityConfig
         ))
     }
@@ -233,10 +242,10 @@ final class AppState {
         switch LaunchAtLoginManager.setEnabled(enabled) {
         case .success:
             launchAtLogin = enabled
-            appendLog(enabled ? "已开启开机自启" : "已关闭开机自启")
+            appendLog(enabled ? L10n.t("Launch at login enabled", "已开启开机自启") : L10n.t("Launch at login disabled", "已关闭开机自启"))
         case .failure(let err):
             launchAtLogin = LaunchAtLoginManager.isEnabled
-            errorBanner = "设置开机自启失败: \(err.localizedDescription)"
+            errorBanner = L10n.t("Failed to set launch at login: \(err.localizedDescription)", "设置开机自启失败: \(err.localizedDescription)")
         }
     }
 
@@ -260,7 +269,7 @@ final class AppState {
         privacyShield.onDismissedLocally = { [weak self] in
             guard let self else { return }
             self.hostPrivacyActive = false
-            self.appendLog("已在本地退出防窥黑屏模式")
+            self.appendLog(L10n.t("Privacy screen dismissed locally", "已在本地退出防窥黑屏模式"))
             if let json = self.encodeControlJSON(["type": "privacy_state", "enabled": false]) {
                 self.bridge.sendControlJSON(json)
             }
@@ -321,7 +330,7 @@ final class AppState {
                         await self.capture.stop()
                         if self.autoLockOnDisconnect {
                             PrivacyShield.lockHostScreen()
-                            self.appendLog("远端已断开，已自动锁定本机屏幕")
+                            self.appendLog(L10n.t("Remote disconnected; locked local screen", "远端已断开，已自动锁定本机屏幕"))
                         }
                     } else if self.isViewingRemote {
                         self.remotePrivacyActive = false
@@ -389,8 +398,8 @@ final class AppState {
 
         capture.onError = { [weak self] err in
             Task { @MainActor in
-                self?.appendLog("采集错误: \(err)")
-                self?.errorBanner = "屏幕采集异常: \(err)"
+                self?.appendLog(L10n.t("Capture error: \(err)", "采集错误: \(err)"))
+                self?.errorBanner = L10n.t("Screen capture error: \(err)", "屏幕采集异常: \(err)")
             }
         }
 
@@ -559,7 +568,7 @@ final class AppState {
             let health = probe?.health
 
             // Only show hosts that are confirmed running TailDesk (or explicitly saved by the user).
-            if !isOnline && !isSaved && source != "局域网" {
+            if !isOnline && !isSaved && source != "lan" {
                 return
             }
 
@@ -613,7 +622,7 @@ final class AppState {
                 host: m.host,
                 port: m.port,
                 deviceID: "",
-                source: "已保存",
+                source: "saved",
                 pinRequired: false,
                 isSaved: true,
                 savedRecord: m
@@ -626,7 +635,7 @@ final class AppState {
                 host: lan.host,
                 port: lan.port,
                 deviceID: lan.deviceID,
-                source: "局域网",
+                source: "lan",
                 pinRequired: lan.pinRequired,
                 isSaved: false,
                 savedRecord: nil
@@ -641,7 +650,7 @@ final class AppState {
                     host: peer.ip,
                     port: 7788,
                     deviceID: probeResults[key]?.health?.deviceID ?? "",
-                    source: "Tailscale",
+                    source: "tailscale",
                     pinRequired: probeResults[key]?.health?.pinRequired ?? false,
                     isSaved: false,
                     savedRecord: nil
@@ -737,17 +746,17 @@ final class AppState {
             errorBanner = nil
             updatePowerAssertions()
             lanDiscovery.startAdvertising(
-                name: devHostPort != nil ? "\(localInfo.hostname) (回环测试)" : localInfo.hostname,
+                name: devHostPort != nil ? "\(localInfo.hostname) (\(L10n.t("Loopback", "回环测试")))" : localInfo.hostname,
                 port: actualPort,
                 deviceID: deviceID,
                 pinRequired: !hostPin.isEmpty
             )
-            appendLog("被控服务已启动，监听 :\(actualPort)")
+            appendLog(L10n.t("Host service listening on :\(actualPort)", "被控服务已启动，监听 :\(actualPort)"))
         case .failure(let err):
             isHosting = false
             isHostRoleActive = false
             updatePowerAssertions()
-            errorBanner = "启动被控服务失败: \(err)"
+            errorBanner = L10n.t("Failed to start host service: \(err)", "启动被控服务失败: \(err)")
         }
     }
 
@@ -790,8 +799,8 @@ final class AppState {
         encoder.invalidate()
         bridge.disconnect()
         sessionState = isHosting ? "listening" : "idle"
-        sessionMessage = "已断开远端连接"
-        appendLog("已主动断开远端控制连接")
+        sessionMessage = L10n.t("Disconnected", "已断开远端连接")
+        appendLog(L10n.t("Disconnected remote control session", "已主动断开远端控制连接"))
     }
 
     private func startHostCaptureIfNeeded() {
@@ -808,10 +817,10 @@ final class AppState {
                 encoder.configure(width: dims.width, height: dims.height, config: cfg)
                 encoder.requestKeyframe()
                 let modeLabel = cfg.hidpi ? "HiDPI" : "1x"
-                appendLog("开始采集显示器 \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), 立体声音频)")
+                appendLog(L10n.t("Capturing display \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), stereo audio)", "开始采集显示器 \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), 立体声音频)"))
                 sendDisplaysToClient()
             } catch {
-                let msg = "屏幕采集启动失败: \(error.localizedDescription)"
+                let msg = L10n.t("Failed to start capture: \(error.localizedDescription)", "屏幕采集启动失败: \(error.localizedDescription)")
                 errorBanner = msg
                 appendLog(msg)
             }
@@ -933,10 +942,10 @@ final class AppState {
                 let lower = err.message.lowercased()
                 let isPinError = lower.contains("pin") || lower.contains("401") || lower.contains("unauthorized") || lower.contains("口令") || lower.contains("密码")
                 if isPinError {
-                    self.pinErrorHint = "PIN 验证失败，请重新输入"
+                    self.pinErrorHint = L10n.t("Invalid PIN. Please try again.", "PIN 验证失败，请重新输入")
                     self.pendingPinMachine = machine
                 } else {
-                    self.errorBanner = "连接 \(machine.name) 失败: \(err)"
+                    self.errorBanner = L10n.t("Failed to connect to \(machine.name): \(err)", "连接 \(machine.name) 失败: \(err)")
                 }
             }
         }
@@ -993,23 +1002,23 @@ final class AppState {
                 connectingHostKey = nil
                 isViewingRemote = true
                 bridge.setQuality(qualityConfig)
-                appendLog(isReconnect ? "正在重建与 \(machine.name) 的 WebRTC 会话…" : "已向 \(machine.name) (\(host):\(port)) 发起 WebRTC 会话")
+                appendLog(isReconnect ? L10n.t("Reconnecting WebRTC session to \(machine.name)…", "正在重建与 \(machine.name) 的 WebRTC 会话…") : L10n.t("Starting WebRTC session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 WebRTC 会话"))
             case .failure(let err):
                 connectingHostKey = nil
                 let lower = err.message.lowercased()
                 let isPinError = lower.contains("pin") || lower.contains("401") || lower.contains("unauthorized") || lower.contains("口令") || lower.contains("密码")
                 if isPinError && !isReconnect {
                     isViewingRemote = false
-                    pinErrorHint = "PIN 验证失败，请重新输入"
+                    pinErrorHint = L10n.t("Invalid PIN. Please try again.", "PIN 验证失败，请重新输入")
                     pendingPinMachine = machine
                     return
                 }
                 if isReconnect && isViewingRemote {
-                    appendLog("重连 \(machine.name) 失败: \(err)")
+                    appendLog(L10n.t("Reconnect failed for \(machine.name): \(err)", "重连 \(machine.name) 失败: \(err)"))
                     scheduleReconnect()
                 } else {
                     isViewingRemote = false
-                    errorBanner = "连接 \(machine.name) 失败: \(err)"
+                    errorBanner = L10n.t("Failed to connect to \(machine.name): \(err)", "连接 \(machine.name) 失败: \(err)")
                 }
             }
         }
@@ -1042,7 +1051,7 @@ final class AppState {
         bridge.disconnect()
         remoteDisplays = []
         sessionState = isHosting ? "listening" : "idle"
-        sessionMessage = "已断开"
+        sessionMessage = L10n.t("Disconnected", "已断开")
     }
 
     private func scheduleReconnect() {
@@ -1051,7 +1060,7 @@ final class AppState {
         reconnectAttempt += 1
         isReconnecting = true
         let delay = min(15.0, pow(2.0, Double(min(reconnectAttempt - 1, 4))))
-        sessionMessage = String(format: "网络中断，%.0fs 后自动重连（第 %d 次）…", delay, reconnectAttempt)
+        sessionMessage = String(format: L10n.t("Connection lost. Reconnecting in %.0fs (attempt %d)…", "网络中断，%.0fs 后自动重连（第 %d 次）…"), delay, reconnectAttempt)
         appendLog(sessionMessage)
 
         reconnectTask = Task { @MainActor [weak self] in
@@ -1092,12 +1101,12 @@ final class AppState {
         guard remoteDisplays.indices.contains(index) else { return }
         let target = remoteDisplays[index]
         selectRemoteDisplay(target.id)
-        showToast("已切换至显示器 \(index + 1)：\(target.name)")
+        showToast(L10n.t("Switched to display \(index + 1): \(target.name)", "已切换至显示器 \(index + 1)：\(target.name)"))
     }
 
     func toggleAudio() {
         audioEnabled.toggle()
-        showToast(audioEnabled ? "已开启远端立体声" : "已静音远端声音")
+        showToast(audioEnabled ? L10n.t("Remote stereo audio enabled", "已开启远端立体声") : L10n.t("Remote audio muted", "已静音远端声音"))
     }
 
     func toggleRemotePrivacyScreen() {
@@ -1106,7 +1115,7 @@ final class AppState {
         if let json = encodeControlJSON(["type": "privacy_screen", "enabled": next]) {
             bridge.sendControlJSON(json)
         }
-        showToast(next ? "已开启远端防窥黑屏" : "已关闭远端防窥黑屏")
+        showToast(next ? L10n.t("Remote privacy screen enabled", "已开启远端防窥黑屏") : L10n.t("Remote privacy screen disabled", "已关闭远端防窥黑屏"))
     }
 
     func applyQualityPreset(_ preset: QualityPreset) {
@@ -1143,14 +1152,14 @@ final class AppState {
         var cfg = qualityConfig
         cfg.hidpi.toggle()
         applyQualityConfig(cfg)
-        showToast(cfg.hidpi ? "已切换为 HiDPI 原生像素" : "已切换为 1x 逻辑像素")
+        showToast(cfg.hidpi ? L10n.t("Switched to HiDPI native pixels", "已切换为 HiDPI 原生像素") : L10n.t("Switched to 1x logical pixels", "已切换为 1x 逻辑像素"))
     }
 
     func setTargetFps(_ fps: UInt32) {
         var cfg = qualityConfig
         cfg.targetFps = max(30, min(120, fps))
         applyQualityConfig(cfg)
-        showToast("目标帧率已设为 \(cfg.targetFps) FPS")
+        showToast(L10n.t("Target frame rate set to \(cfg.targetFps) FPS", "目标帧率已设为 \(cfg.targetFps) FPS"))
     }
 
     var currentBitrateChoice: Int {
@@ -1167,14 +1176,14 @@ final class AppState {
             cfg.minBitrateMbps = 4
             cfg.staticSharp = true
             applyQualityConfig(cfg)
-            showToast("码率已切换为自动自适应")
+            showToast(L10n.t("Bitrate set to Auto Adaptive", "码率已切换为自动自适应"))
         } else {
             cfg.preset = mbps >= 50 ? .sharp : .balanced
             cfg.maxBitrateMbps = Double(mbps)
             cfg.minBitrateMbps = max(4.0, Double(mbps) * 0.75)
             cfg.staticSharp = true
             applyQualityConfig(cfg)
-            showToast("目标码率已设为 \(mbps) Mbps")
+            showToast(L10n.t("Target bitrate set to \(mbps) Mbps", "目标码率已设为 \(mbps) Mbps"))
         }
     }
 
@@ -1199,7 +1208,7 @@ final class AppState {
             cfg.hidpi = false; cfg.scale = 0.75
         }
         applyQualityConfig(cfg)
-        showToast("分辨率已设为 \(resolutionTitle(for: id))")
+        showToast(L10n.t("Resolution set to \(resolutionTitle(for: id))", "分辨率已设为 \(resolutionTitle(for: id))"))
     }
 
     func resolutionTitle(for id: String) -> String {
@@ -1208,10 +1217,10 @@ final class AppState {
             : (hostDisplays.first(where: { $0.id == hostActiveDisplayID }) ?? hostDisplays.first)
 
         let (hidpi, scale, tag): (Bool, Double, String) = switch id {
-        case "hidpi_100": (true, 1.0, "原生 HiDPI")
-        case "hidpi_75": (true, 0.75, "高清 75%")
-        case "1x_100": (false, 1.0, "标准 1x")
-        default: (false, 0.75, "省流 75%")
+        case "hidpi_100": (true, 1.0, L10n.t("Native HiDPI", "原生 HiDPI"))
+        case "hidpi_75": (true, 0.75, L10n.t("HiDPI 75%", "高清 75%"))
+        case "1x_100": (false, 1.0, L10n.t("Standard 1x", "标准 1x"))
+        default: (false, 0.75, L10n.t("Compact 75%", "省流 75%"))
         }
 
         guard let d = disp else { return tag }
@@ -1227,7 +1236,7 @@ final class AppState {
         var cfg = qualityConfig
         cfg.prefer10bit.toggle()
         applyQualityConfig(cfg)
-        showToast(cfg.prefer10bit ? "已开启 10-bit 色彩" : "已切换为 8-bit 色彩")
+        showToast(cfg.prefer10bit ? L10n.t("10-bit color enabled", "已开启 10-bit 色彩") : L10n.t("Switched to 8-bit color", "已切换为 8-bit 色彩"))
     }
 
     func toggleInputControl() {
@@ -1245,7 +1254,7 @@ final class AppState {
         if isViewingRemote && sessionState == "connected" {
             sendCursorModeToHost()
         }
-        showToast(localCursorEnabled ? "已开启本地零延迟光标" : "已切换为远端画面光标")
+        showToast(localCursorEnabled ? L10n.t("Local zero-latency cursor enabled", "已开启本地零延迟光标") : L10n.t("Switched to remote cursor", "已切换为远端画面光标"))
     }
 
     func toggleClipboardSync() {
@@ -1256,12 +1265,12 @@ final class AppState {
         } else if !clipboardSyncEnabled {
             clipboardSync.stop()
         }
-        showToast(clipboardSyncEnabled ? "双向剪贴板已开启" : "双向剪贴板已暂停")
+        showToast(clipboardSyncEnabled ? L10n.t("Clipboard sync enabled", "双向剪贴板已开启") : L10n.t("Clipboard sync paused", "双向剪贴板已暂停"))
     }
 
     func toggleCaptureShortcuts() {
         captureShortcuts.toggle()
-        showToast(captureShortcuts ? "已开启系统快捷键透传" : "已关闭系统快捷键透传")
+        showToast(captureShortcuts ? L10n.t("Shortcut capture enabled", "已开启系统快捷键透传") : L10n.t("Shortcut capture disabled", "已关闭系统快捷键透传"))
     }
 
     func sendShortcut(keyCode: UInt16, flags: NSEvent.ModifierFlags, label: String? = nil) {
@@ -1275,7 +1284,7 @@ final class AppState {
             self?.bridge.sendInput(.flagsChanged(keyCode: 0, flags: 0))
         }
         if let label {
-            showToast("已发送 \(label)")
+            showToast(L10n.t("Sent \(label)", "已发送 \(label)"))
         }
     }
 
@@ -1304,15 +1313,15 @@ final class AppState {
     func sendFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         if urls.count > 1 {
-            showToast("正在发送 \(urls.count) 个项目…")
+            showToast(L10n.t("Sending \(urls.count) item(s)…", "正在发送 \(urls.count) 个项目…"))
         }
         for url in urls {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
             if isDir.boolValue {
                 let folderName = url.lastPathComponent
-                showToast("正在打包文件夹「\(folderName)」…")
-                appendLog("正在打包文件夹: \(folderName)")
+                showToast(L10n.t("Archiving folder \"\(folderName)\"…", "正在打包文件夹「\(folderName)」…"))
+                appendLog(L10n.t("Archiving folder: \(folderName)", "正在打包文件夹: \(folderName)"))
                 Task { @MainActor [weak self] in
                     let zipURL = await Task.detached { () -> URL? in
                         let tmpDir = FileManager.default.temporaryDirectory
@@ -1333,18 +1342,18 @@ final class AppState {
                         self.tempZipPaths.insert(zipURL.path)
                         self.pendingSourcePaths[zipURL.lastPathComponent] = zipURL.path
                         self.bridge.sendFile(path: zipURL.path)
-                        self.appendLog("开始发送打包文件夹: \(zipURL.lastPathComponent)")
+                        self.appendLog(L10n.t("Sending archived folder: \(zipURL.lastPathComponent)", "开始发送打包文件夹: \(zipURL.lastPathComponent)"))
                     } else {
-                        self.errorBanner = "打包文件夹「\(folderName)」失败"
+                        self.errorBanner = L10n.t("Failed to archive folder \"\(folderName)\"", "打包文件夹「\(folderName)」失败")
                     }
                 }
             } else {
                 let path = url.path
                 pendingSourcePaths[url.lastPathComponent] = path
                 bridge.sendFile(path: path)
-                appendLog("开始发送文件: \(url.lastPathComponent)")
+                appendLog(L10n.t("Sending file: \(url.lastPathComponent)", "开始发送文件: \(url.lastPathComponent)"))
                 if urls.count == 1 {
-                    showToast("正在发送 \(url.lastPathComponent)…")
+                    showToast(L10n.t("Sending \(url.lastPathComponent)…", "正在发送 \(url.lastPathComponent)…"))
                 }
             }
         }
@@ -1352,12 +1361,12 @@ final class AppState {
 
     func cancelFileTransfer(_ transferID: UInt64) {
         bridge.cancelFile(transferID: transferID)
-        appendLog("已请求取消文件传输 #\(transferID)")
+        appendLog(L10n.t("Requested cancel for transfer #\(transferID)", "已请求取消文件传输 #\(transferID)"))
     }
 
     func retryFileTransfer(_ item: FileTransferItem) {
         guard let src = item.sourcePath, FileManager.default.fileExists(atPath: src) else {
-            errorBanner = "找不到原文件，请重新拖拽发送"
+            errorBanner = L10n.t("Original file not found. Please drag and drop again.", "找不到原文件，请重新拖拽发送")
             return
         }
         sendFiles([URL(fileURLWithPath: src)])
@@ -1368,7 +1377,7 @@ final class AppState {
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.prompt = "通过 WebRTC 发送"
+        panel.prompt = L10n.t("Send via WebRTC", "通过 WebRTC 发送")
         if panel.runModal() == .OK {
             sendFiles(panel.urls)
         }
@@ -1504,9 +1513,9 @@ final class AppState {
                 try? FileManager.default.removeItem(atPath: src)
             }
             if let err {
-                appendLog("文件传输失败 \(name): \(err)")
+                appendLog(L10n.t("File transfer failed \(name): \(err)", "文件传输失败 \(name): \(err)"))
             } else {
-                appendLog("文件传输完成 \(name) (SHA-256: \(verified ? "已校验" : "未校验"))")
+                appendLog(L10n.t("File transfer complete \(name) (SHA-256: \(verified ? "verified" : "unverified"))", "文件传输完成 \(name) (SHA-256: \(verified ? "已校验" : "未校验"))"))
             }
         }
     }

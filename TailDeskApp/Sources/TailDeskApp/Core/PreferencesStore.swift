@@ -14,13 +14,14 @@ struct AppPreferences: Codable, Sendable {
     var audioEnabled: Bool = true
     var muteHostSpeaker: Bool = false
     var autoLockOnDisconnect: Bool = false
+    var language: AppLanguage = .system
     var qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
 
     enum CodingKeys: String, CodingKey {
         case deviceID, trustedDevices
         case hostPort, hostPin, autoStartHost, preventSleepWhileHosting
         case localCursorEnabled, clipboardSyncEnabled, wifiPacing
-        case audioEnabled, muteHostSpeaker, autoLockOnDisconnect, qualityConfig
+        case audioEnabled, muteHostSpeaker, autoLockOnDisconnect, language, qualityConfig
     }
 
     init(
@@ -36,6 +37,7 @@ struct AppPreferences: Codable, Sendable {
         audioEnabled: Bool = true,
         muteHostSpeaker: Bool = false,
         autoLockOnDisconnect: Bool = false,
+        language: AppLanguage = .system,
         qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
     ) {
         self.deviceID = deviceID
@@ -50,6 +52,7 @@ struct AppPreferences: Codable, Sendable {
         self.audioEnabled = audioEnabled
         self.muteHostSpeaker = muteHostSpeaker
         self.autoLockOnDisconnect = autoLockOnDisconnect
+        self.language = language
         self.qualityConfig = qualityConfig
     }
 
@@ -67,6 +70,7 @@ struct AppPreferences: Codable, Sendable {
         audioEnabled = try c.decodeIfPresent(Bool.self, forKey: .audioEnabled) ?? true
         muteHostSpeaker = try c.decodeIfPresent(Bool.self, forKey: .muteHostSpeaker) ?? false
         autoLockOnDisconnect = try c.decodeIfPresent(Bool.self, forKey: .autoLockOnDisconnect) ?? false
+        language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
         qualityConfig = try c.decodeIfPresent(QualityConfig.self, forKey: .qualityConfig) ?? QualityPreset.auto.defaultConfig()
     }
 }

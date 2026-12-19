@@ -8,6 +8,7 @@ struct MainContentView: View {
     @State private var showAddSheet = false
 
     var body: some View {
+        let _ = AppLanguageObserver.shared.language
         NavigationSplitView {
             sidebar
                 .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 230)
@@ -36,16 +37,16 @@ struct MainContentView: View {
                         Button {
                             Task { await state.refreshTailscaleAndProbes() }
                         } label: {
-                            Label("刷新", systemImage: "arrow.clockwise")
+                            HugeLabel(L10n.t("Refresh", "刷新"), icon: .refresh, size: 15)
                         }
-                        .help("重新扫描局域网与 Tailscale")
+                        .help(L10n.t("Rescan LAN and Tailscale", "重新扫描局域网与 Tailscale"))
 
                         Button {
                             showAddSheet = true
                         } label: {
-                            Label("添加", systemImage: "plus")
+                            HugeLabel(L10n.t("Add", "添加"), icon: .plus, size: 15)
                         }
-                        .help("手动添加设备")
+                        .help(L10n.t("Manually add a device", "手动添加设备"))
                     }
                 }
             }
@@ -57,13 +58,13 @@ struct MainContentView: View {
             }
         }
         .sheet(isPresented: $showAddSheet) {
-            MachineFormSheet(title: "手动添加设备") { name, host, port, pin, notes in
+            MachineFormSheet(title: L10n.t("Add Device", "手动添加设备")) { name, host, port, pin, notes in
                 state.addMachine(name: name, host: host, port: port, pin: pin, notes: notes)
             }
         }
         .sheet(item: $state.editingMachine) { machine in
             MachineFormSheet(
-                title: "编辑设备",
+                title: L10n.t("Edit Device", "编辑设备"),
                 initialName: machine.name,
                 initialHost: machine.host,
                 initialPort: machine.port,
@@ -95,11 +96,11 @@ struct MainContentView: View {
         .overlay(alignment: .bottom) {
             if let err = state.errorBanner {
                 HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    HugeIconView(.alert, size: 16)
                         .foregroundStyle(.orange)
                     Text(err)
                         .font(.callout)
-                    Button("关闭") { state.errorBanner = nil }
+                    Button(L10n.t("Dismiss", "关闭")) { state.errorBanner = nil }
                         .buttonStyle(.glass)
                         .controlSize(.small)
                 }
@@ -124,7 +125,7 @@ struct MainContentView: View {
 
     private var sidebar: some View {
         List(SidebarSection.allCases, selection: $state.selectedSection) { section in
-            Label(section.rawValue, systemImage: section.systemImage)
+            HugeLabel(section.title, icon: section.icon, size: 16)
                 .tag(section)
         }
         .listStyle(.sidebar)
@@ -132,21 +133,20 @@ struct MainContentView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 7) {
                     StatusDot(active: state.isHosting, color: state.sessionState == "connected" ? .green : .cyan)
-                    Text(state.isHosting ? (state.sessionState == "connected" ? "正在被控中" : "已就绪") : "服务未启动")
+                    Text(state.isHosting ? (state.sessionState == "connected" ? L10n.t("Controlled", "正在被控中") : L10n.t("Ready", "已就绪")) : L10n.t("Stopped", "服务未启动"))
                         .font(.caption.weight(.medium))
                     Spacer()
                     if state.isHosting, let ip = state.localInfo.ips.first {
                         Button {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString("\(ip):\(state.hostPort)", forType: .string)
-                            state.showToast("已复制本机地址")
+                            state.showToast(L10n.t("Copied local address", "已复制本机地址"))
                         } label: {
-                            Image(systemName: "doc.on.doc")
-                                .font(.caption2)
+                            HugeIconView(.copy, size: 13)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
-                        .help("复制本机地址")
+                        .help(L10n.t("Copy local address", "复制本机地址"))
                     }
                 }
                 if state.isHosting, let ip = state.localInfo.ips.first {
@@ -174,14 +174,13 @@ struct MainContentView: View {
                             Circle()
                                 .fill(.green.opacity(0.16))
                                 .frame(width: 44, height: 44)
-                            Image(systemName: "desktopcomputer.and.arrow.down")
-                                .font(.title3.weight(.semibold))
+                            HugeIconView(.monitorDot, size: 22)
                                 .foregroundStyle(.green)
                         }
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
                                 StatusDot(active: true, color: .green)
-                                Text("本机正在被远程控制中")
+                                Text(L10n.t("This Mac is being remotely controlled", "本机正在被远程控制中"))
                                     .font(.headline)
                             }
                             Text(hostActiveDetail)
@@ -192,9 +191,10 @@ struct MainContentView: View {
                         Button {
                             state.toggleHostPrivacyShield()
                         } label: {
-                            Label(
-                                state.hostPrivacyActive ? "退出黑屏" : "防窥黑屏",
-                                systemImage: state.hostPrivacyActive ? "eye.fill" : "eye.slash.fill"
+                            HugeLabel(
+                                state.hostPrivacyActive ? L10n.t("Exit Privacy", "退出黑屏") : L10n.t("Privacy Screen", "防窥黑屏"),
+                                icon: state.hostPrivacyActive ? .eye : .eyeOff,
+                                size: 14
                             )
                         }
                         .buttonStyle(.glass)
@@ -202,7 +202,7 @@ struct MainContentView: View {
                         Button(role: .destructive) {
                             state.disconnectHostPeer()
                         } label: {
-                            Text("断开")
+                            Text(L10n.t("Disconnect", "断开"))
                         }
                         .buttonStyle(.glassProminent)
                         .tint(.red)
@@ -212,11 +212,11 @@ struct MainContentView: View {
 
             if state.hostPrivacyActive && !(state.isHosting && state.sessionState == "connected") {
                 HStack(spacing: 10) {
-                    Image(systemName: "eye.slash.fill").foregroundStyle(.cyan)
-                    Text("本机防窥黑屏已开启，双击 Esc 可立即退出。")
+                    HugeIconView(.eyeOff, size: 15).foregroundStyle(.cyan)
+                    Text(L10n.t("Privacy screen is active. Press Esc twice to exit.", "本机防窥黑屏已开启，双击 Esc 可立即退出。"))
                         .font(.callout)
                     Spacer()
-                    Button("关闭") { state.toggleHostPrivacyShield() }
+                    Button(L10n.t("Close", "关闭")) { state.toggleHostPrivacyShield() }
                         .buttonStyle(.glass)
                         .controlSize(.small)
                 }
@@ -226,17 +226,17 @@ struct MainContentView: View {
 
             if !state.hasScreenPermission || !state.hasAccessibilityPermission {
                 HStack(spacing: 12) {
-                    Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-                    Text("作为被控端需要授予「屏幕录制」与「辅助功能」权限。")
+                    HugeIconView(.shieldKey, size: 16).foregroundStyle(.orange)
+                    Text(L10n.t("Grant Screen Recording and Accessibility permissions to allow remote control.", "作为被控端需要授予「屏幕录制」与「辅助功能」权限。"))
                         .font(.callout)
                     Spacer()
                     if !state.hasScreenPermission {
-                        Button("授权录屏") { state.requestScreenPermission() }
+                        Button(L10n.t("Screen Recording", "授权录屏")) { state.requestScreenPermission() }
                             .buttonStyle(.glass)
                             .controlSize(.small)
                     }
                     if !state.hasAccessibilityPermission {
-                        Button("授权控制") { state.requestAccessibilityPermission() }
+                        Button(L10n.t("Accessibility", "授权控制")) { state.requestAccessibilityPermission() }
                             .buttonStyle(.glass)
                             .controlSize(.small)
                     }
@@ -248,16 +248,15 @@ struct MainContentView: View {
             if state.discoveredDevices.isEmpty {
                 GlassCard(padding: 36) {
                     VStack(spacing: 14) {
-                        Image(systemName: "macbook.and.macmini")
-                            .font(.system(size: 40))
+                        HugeIconView(.devicesEmpty, size: 42)
                             .foregroundStyle(.secondary)
-                        Text("正在自动发现局域网与 Tailscale 上的 TailDesk")
+                        Text(L10n.t("Discovering TailDesk Macs on LAN & Tailscale", "正在自动发现局域网与 Tailscale 上的 TailDesk"))
                             .font(.headline)
-                        Text("另一台 Mac 打开 TailDesk 后会自动出现在这里（已过滤 Linux 等不支持的设备）。")
+                        Text(L10n.t("Launch TailDesk on another Mac and it will appear here automatically (non-macOS hosts are filtered out).", "另一台 Mac 打开 TailDesk 后会自动出现在这里（已过滤 Linux 等不支持的设备）。"))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                        Button("手动添加 IP") {
+                        Button(L10n.t("Add IP Manually", "手动添加 IP")) {
                             showAddSheet = true
                         }
                         .buttonStyle(.glass)
@@ -288,23 +287,22 @@ struct MainContentView: View {
         VStack(alignment: .leading, spacing: 16) {
             GlassCard {
                 HStack(spacing: 16) {
-                    Image(systemName: "tray.and.arrow.up.fill")
-                        .font(.title)
+                    HugeIconView(.uploadTray, size: 28)
                         .foregroundStyle(.cyan)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("拖拽文件或文件夹到这里发送")
+                        Text(L10n.t("Drop files or folders here to send", "拖拽文件或文件夹到这里发送"))
                             .font(.headline)
-                        Text("接收目录：\(state.downloadDir)")
+                        Text(L10n.t("Downloads: \(state.downloadDir)", "接收目录：\(state.downloadDir)"))
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("打开目录") {
+                    Button(L10n.t("Open Folder", "打开目录")) {
                         try? FileManager.default.createDirectory(atPath: state.downloadDir, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(URL(fileURLWithPath: state.downloadDir))
                     }
                     .buttonStyle(.glass)
-                    Button("选择文件 / 文件夹") {
+                    Button(L10n.t("Choose Files / Folders", "选择文件 / 文件夹")) {
                         state.pickAndSendFiles()
                     }
                     .buttonStyle(.glassProminent)
@@ -324,7 +322,7 @@ struct MainContentView: View {
             }
 
             if state.transfers.isEmpty {
-                Text(state.stats.filesOpen ? "暂无传输记录，支持远程画面内直接 ⌘C / ⌘V 粘贴文件发送。" : "连接设备后即可双向高速传输。")
+                Text(state.stats.filesOpen ? L10n.t("No transfers yet. Paste files with ⌘C / ⌘V inside the viewer to send directly.", "暂无传输记录，支持远程画面内直接 ⌘C / ⌘V 粘贴文件发送。") : L10n.t("Connect to a device to transfer files at high speed.", "连接设备后即可双向高速传输。"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -334,7 +332,7 @@ struct MainContentView: View {
                     GlassCard(padding: 14) {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Image(systemName: item.direction == "send" ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                                HugeIconView(item.direction == "send" ? .arrowUpCircle : .arrowDownCircle, size: 18)
                                     .foregroundStyle(item.direction == "send" ? .cyan : .green)
                                 Text(item.fileName)
                                     .font(.callout.weight(.semibold))
@@ -344,7 +342,7 @@ struct MainContentView: View {
                                         HStack(spacing: 8) {
                                             Text(err).font(.caption).foregroundStyle(.red)
                                             if item.direction == "send", item.sourcePath != nil {
-                                                Button("重试") {
+                                                Button(L10n.t("Retry", "重试")) {
                                                     state.retryFileTransfer(item)
                                                 }
                                                 .buttonStyle(.glass)
@@ -352,7 +350,7 @@ struct MainContentView: View {
                                             }
                                         }
                                     } else {
-                                        Label("已完成", systemImage: "checkmark.circle.fill")
+                                        HugeLabel(L10n.t("Done", "已完成"), icon: .checkCircle, size: 13)
                                             .font(.caption)
                                             .foregroundStyle(.green)
                                     }
@@ -364,7 +362,7 @@ struct MainContentView: View {
                                         Button {
                                             state.cancelFileTransfer(item.id)
                                         } label: {
-                                            Image(systemName: "xmark.circle.fill")
+                                            HugeIconView(.cancelCircle, size: 15)
                                                 .foregroundStyle(.secondary)
                                         }
                                         .buttonStyle(.plain)
@@ -378,7 +376,7 @@ struct MainContentView: View {
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 if let saved = item.savedPath {
-                                    Button("在 Finder 中显示") {
+                                    Button(L10n.t("Show in Finder", "在 Finder 中显示")) {
                                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: saved)])
                                     }
                                     .buttonStyle(.plain)
@@ -399,12 +397,12 @@ struct MainContentView: View {
             parts.append("\(state.codecStatus.width)×\(state.codecStatus.height)")
         }
         if state.stats.txMbps > 0.05 {
-            parts.append(String(format: "上行 %.1fM", state.stats.txMbps))
+            parts.append(String(format: L10n.t("TX %.1fM", "上行 %.1fM"), state.stats.txMbps))
         }
         if state.stats.rttMs > 0 {
-            parts.append(String(format: "延迟 %.0fms", state.stats.rttMs))
+            parts.append(String(format: L10n.t("RTT %.0fms", "延迟 %.0fms"), state.stats.rttMs))
         }
-        return parts.isEmpty ? "远端会话已建立（DTLS-SRTP 加密）" : parts.joined(separator: " · ")
+        return parts.isEmpty ? L10n.t("Remote session active (DTLS-SRTP)", "远端会话已建立（DTLS-SRTP 加密）") : parts.joined(separator: " · ")
     }
 
     private func formatBytes(_ n: UInt64) -> String {
@@ -436,13 +434,12 @@ private struct DeviceCard: View {
                                 .font(.headline)
                                 .lineLimit(1)
                             if entry.pinRequired {
-                                Image(systemName: entry.machine.pin.isEmpty ? "lock.fill" : "lock.open.fill")
-                                    .font(.caption2)
+                                HugeIconView(entry.machine.pin.isEmpty ? .lock : .unlock, size: 12)
                                     .foregroundStyle(entry.machine.pin.isEmpty ? Color.secondary : Color.green)
-                                    .help(entry.machine.pin.isEmpty ? "需要 PIN" : "已记住 PIN")
+                                    .help(entry.machine.pin.isEmpty ? L10n.t("PIN required", "需要 PIN") : L10n.t("PIN saved", "已记住 PIN"))
                             }
                         }
-                        Text("\(entry.host) · \(entry.source)")
+                        Text("\(entry.host) · \(L10n.sourceLabel(for: entry.source))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -454,7 +451,7 @@ private struct DeviceCard: View {
                             .padding(.vertical, 3)
                             .background(.green.opacity(0.18), in: Capsule())
                     } else if !entry.isOnline {
-                        Text("离线")
+                        Text(L10n.t("Offline", "离线"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -466,11 +463,11 @@ private struct DeviceCard: View {
                             if isConnecting {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text("连接中…")
+                                Text(L10n.t("Connecting…", "连接中…"))
                             } else if isSessionOpen {
-                                Text("查看窗口")
+                                Text(L10n.t("View Window", "查看窗口"))
                             } else {
-                                Text("连接")
+                                Text(L10n.t("Connect", "连接"))
                             }
                         }
                         .frame(maxWidth: .infinity)
@@ -480,15 +477,15 @@ private struct DeviceCard: View {
 
                     Menu {
                         if isSessionOpen {
-                            Button("断开连接", role: .destructive, action: onDisconnect)
+                            Button(L10n.t("Disconnect", "断开连接"), role: .destructive, action: onDisconnect)
                             Divider()
                         }
-                        Button("编辑", action: onEdit)
+                        Button(L10n.t("Edit", "编辑"), action: onEdit)
                         if let onDelete {
-                            Button("删除", role: .destructive, action: onDelete)
+                            Button(L10n.t("Delete", "删除"), role: .destructive, action: onDelete)
                         }
                     } label: {
-                        Image(systemName: "ellipsis")
+                        HugeIconView(.more, size: 15)
                     }
                     .buttonStyle(.glass)
                 }
@@ -531,19 +528,19 @@ private struct MachineFormSheet: View {
             Text(title)
                 .font(.title2.weight(.bold))
             Form {
-                TextField("名称", text: $name, prompt: Text("例如 Mac mini"))
-                TextField("IP / 主机名", text: $host, prompt: Text("192.168.x.x 或 Tailscale IP"))
-                TextField("端口", value: $port, format: .number.grouping(.never))
-                SecureField("PIN", text: $pin, prompt: Text("可选"))
-                TextField("备注", text: $notes)
+                TextField(L10n.t("Name", "名称"), text: $name, prompt: Text(L10n.t("e.g. Mac mini", "例如 Mac mini")))
+                TextField(L10n.t("IP / Hostname", "IP / 主机名"), text: $host, prompt: Text(L10n.t("LAN or Tailscale IP", "192.168.x.x 或 Tailscale IP")))
+                TextField(L10n.t("Port", "端口"), value: $port, format: .number.grouping(.never))
+                SecureField("PIN", text: $pin, prompt: Text(L10n.t("Optional", "可选")))
+                TextField(L10n.t("Notes", "备注"), text: $notes)
             }
             .formStyle(.grouped)
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
+                Button(L10n.t("Cancel", "取消")) { dismiss() }
                     .buttonStyle(.glass)
-                Button("保存") {
+                Button(L10n.t("Save", "保存")) {
                     onSave(name, host, port, pin, notes)
                     dismiss()
                 }
@@ -567,9 +564,9 @@ private struct PinPromptSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("输入连接 PIN")
+            Text(L10n.t("Enter Connection PIN", "输入连接 PIN"))
                 .font(.title2.weight(.bold))
-            Text("「\(machineName)」需要验证连接口令。")
+            Text(L10n.t("\"\(machineName)\" requires a connection PIN.", "「\(machineName)」需要验证连接口令。"))
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if let errorHint {
@@ -577,16 +574,16 @@ private struct PinPromptSheet: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
-            SecureField("PIN 口令", text: $pin)
+            SecureField(L10n.t("PIN", "PIN 口令"), text: $pin)
                 .textFieldStyle(.roundedBorder)
-            Toggle("记住该设备的 PIN", isOn: $saveToMachine)
+            Toggle(L10n.t("Remember PIN for this device", "记住该设备的 PIN"), isOn: $saveToMachine)
                 .toggleStyle(.checkbox)
 
             HStack {
                 Spacer()
-                Button("取消", action: onCancel)
+                Button(L10n.t("Cancel", "取消"), action: onCancel)
                     .buttonStyle(.glass)
-                Button("连接") {
+                Button(L10n.t("Connect", "连接")) {
                     onSubmit(pin, saveToMachine)
                 }
                 .buttonStyle(.glassProminent)

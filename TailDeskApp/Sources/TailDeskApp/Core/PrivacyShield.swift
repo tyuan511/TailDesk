@@ -42,7 +42,7 @@ final class PrivacyShield {
             win.sharingType = .none
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
 
-            let label = NSTextField(labelWithString: "TailDesk 防窥黑屏 · 双击 Esc 退出")
+            let label = NSTextField(labelWithString: L10n.t("TailDesk Privacy Screen · Press Esc twice to exit", "TailDesk 防窥黑屏 · 双击 Esc 退出"))
             label.textColor = NSColor.white.withAlphaComponent(0.14)
             label.font = .systemFont(ofSize: 13, weight: .medium)
             label.alignment = .center

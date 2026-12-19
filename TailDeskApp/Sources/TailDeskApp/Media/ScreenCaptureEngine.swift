@@ -33,7 +33,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             let w = UInt32((screen.frame.width * screen.backingScaleFactor).rounded())
             let h = UInt32((screen.frame.height * screen.backingScaleFactor).rounded())
             let hz = Double(screen.maximumFramesPerSecond)
-            let name = screen.localizedName.isEmpty ? "显示器 \(idx + 1)" : screen.localizedName
+            let name = screen.localizedName.isEmpty ? L10n.t("Display \(idx + 1)", "显示器 \(idx + 1)") : screen.localizedName
             result.append(DisplayInfo(
                 id: did,
                 name: name,
@@ -114,7 +114,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         cachedBackingScales = scales
 
         guard let target = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
-            throw NSError(domain: "TailDesk", code: -1, userInfo: [NSLocalizedDescriptionKey: "未找到可用显示器"])
+            throw NSError(domain: "TailDesk", code: -1, userInfo: [NSLocalizedDescriptionKey: L10n.t("No available display found", "未找到可用显示器")])
         }
         activeDisplayID = target.displayID
         self.showsCursor = showsCursor

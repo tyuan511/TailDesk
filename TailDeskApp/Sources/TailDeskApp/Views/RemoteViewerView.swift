@@ -12,6 +12,7 @@ struct RemoteViewerView: View {
     @State private var appliedInitialSize = false
 
     var body: some View {
+        let _ = AppLanguageObserver.shared.language
         VStack(spacing: 0) {
             viewerTitleBar
 
@@ -37,12 +38,14 @@ struct RemoteViewerView: View {
                     VStack(spacing: 12) {
                         ProgressView()
                             .controlSize(.large)
-                        Text(session.isReconnecting ? "正在重新连接 \(session.machine.name)…" : "正在连接 \(session.machine.name)…")
+                        Text(session.isReconnecting
+                            ? L10n.t("Reconnecting to \(session.machine.name)…", "正在重新连接 \(session.machine.name)…")
+                            : L10n.t("Connecting to \(session.machine.name)…", "正在连接 \(session.machine.name)…"))
                             .font(.headline)
                         Text(session.sessionMessage)
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                        Button(session.isReconnecting ? "取消重连" : "取消连接") {
+                        Button(session.isReconnecting ? L10n.t("Cancel Reconnect", "取消重连") : L10n.t("Cancel", "取消连接")) {
                             closeViewer()
                         }
                         .buttonStyle(.glass)
@@ -177,12 +180,12 @@ struct RemoteViewerView: View {
                         .opacity(0.35)
 
                     HStack(spacing: 14) {
-                        metricItem("帧率", "\(Int(session.renderFps.rounded())) FPS")
-                        metricItem("分辨率", "\(session.codecStatus.width)×\(session.codecStatus.height)")
-                        metricItem("码率", String(format: "%.1fM", session.stats.rxMbps > 0 ? session.stats.rxMbps : session.stats.targetBitrateMbps))
-                        metricItem("延迟", session.stats.rttMs > 0 && session.stats.rttMs < 1.0 ? "<1ms" : String(format: "%.0fms", session.stats.rttMs))
+                        metricItem(L10n.t("FPS", "帧率"), "\(Int(session.renderFps.rounded())) FPS")
+                        metricItem(L10n.t("RES", "分辨率"), "\(session.codecStatus.width)×\(session.codecStatus.height)")
+                        metricItem(L10n.t("RATE", "码率"), String(format: "%.1fM", session.stats.rxMbps > 0 ? session.stats.rxMbps : session.stats.targetBitrateMbps))
+                        metricItem(L10n.t("RTT", "延迟"), session.stats.rttMs > 0 && session.stats.rttMs < 1.0 ? "<1ms" : String(format: "%.0fms", session.stats.rttMs))
                         if session.stats.lossPct > 0.05 {
-                            metricItem("丢包", String(format: "%.1f%%", session.stats.lossPct))
+                            metricItem(L10n.t("LOSS", "丢包"), String(format: "%.1f%%", session.stats.lossPct))
                                 .foregroundStyle(.orange)
                         }
                     }
@@ -195,7 +198,7 @@ struct RemoteViewerView: View {
             HStack(spacing: 6) {
                 Menu {
                     if session.remoteDisplays.count > 1 {
-                        Picker("显示器 (⌃⌥1~9)", selection: Binding(
+                        Picker(L10n.t("Display (⌃⌥1–9)", "显示器 (⌃⌥1~9)"), selection: Binding(
                             get: { session.activeRemoteDisplayID },
                             set: { session.selectRemoteDisplay($0) }
                         )) {
@@ -206,12 +209,12 @@ struct RemoteViewerView: View {
                         }
                         Divider()
                     }
-                    Section("码率") {
-                        Picker("码率", selection: Binding(
+                    Section(L10n.t("Bitrate", "码率")) {
+                        Picker(L10n.t("Bitrate", "码率"), selection: Binding(
                             get: { session.currentBitrateChoice },
                             set: { session.setBitrateChoice($0) }
                         )) {
-                            Text("自动自适应").tag(0)
+                            Text(L10n.t("Auto Adaptive", "自动自适应")).tag(0)
                             Text("10 Mbps").tag(10)
                             Text("20 Mbps").tag(20)
                             Text("35 Mbps").tag(35)
@@ -222,8 +225,8 @@ struct RemoteViewerView: View {
                         .labelsHidden()
                     }
                     Divider()
-                    Section("分辨率") {
-                        Picker("分辨率", selection: Binding(
+                    Section(L10n.t("Resolution", "分辨率")) {
+                        Picker(L10n.t("Resolution", "分辨率"), selection: Binding(
                             get: { session.currentResolutionChoice },
                             set: { session.setResolutionChoice($0) }
                         )) {
@@ -236,8 +239,8 @@ struct RemoteViewerView: View {
                         .labelsHidden()
                     }
                     Divider()
-                    Section("目标帧率") {
-                        Picker("目标帧率", selection: Binding(
+                    Section(L10n.t("Frame Rate", "目标帧率")) {
+                        Picker(L10n.t("Frame Rate", "目标帧率"), selection: Binding(
                             get: { session.qualityConfig.targetFps },
                             set: { session.setTargetFps($0) }
                         )) {
@@ -250,80 +253,80 @@ struct RemoteViewerView: View {
                         .labelsHidden()
                     }
                     Divider()
-                    Toggle("10-bit 色彩", isOn: Binding(
+                    Toggle(L10n.t("10-bit Color", "10-bit 色彩"), isOn: Binding(
                         get: { session.qualityConfig.prefer10bit },
                         set: { _ in session.toggle10BitColor() }
                     ))
-                    Picker("缩放", selection: $session.videoScaleMode) {
+                    Picker(L10n.t("Scaling", "缩放"), selection: $session.videoScaleMode) {
                         ForEach(VideoScaleMode.allCases) { mode in
                             Text(mode.title).tag(mode)
                         }
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
-                    Toggle("Wi-Fi 平滑 (Pacing)", isOn: Binding(
+                    Toggle(L10n.t("Wi-Fi Pacing", "Wi-Fi 平滑 (Pacing)"), isOn: Binding(
                         get: { session.qualityConfig.wifiPacing },
                         set: { v in
                             var cfg = session.qualityConfig
                             cfg.wifiPacing = v
                             session.applyQualityConfig(cfg)
-                            session.showToast(v ? "已开启 Wi-Fi 突发平滑" : "已关闭 Wi-Fi 突发平滑")
+                            session.showToast(v ? L10n.t("Wi-Fi pacing enabled", "已开启 Wi-Fi 突发平滑") : L10n.t("Wi-Fi pacing disabled", "已关闭 Wi-Fi 突发平滑"))
                         }
                     ))
                 } label: {
-                    titleBarIcon("slider.horizontal.3")
+                    titleBarIcon(.sliders)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
-                .help("画质与显示器")
+                .help(L10n.t("Video & Display", "画质与显示器"))
 
                 Button {
                     session.toggleInputControl()
                 } label: {
                     titleBarIcon(
-                        session.inputControlEnabled ? "cursorarrow.click.2" : "hand.raised.slash",
+                        session.inputControlEnabled ? .cursor : .unavailable,
                         active: session.inputControlEnabled
                     )
                 }
                 .buttonStyle(.plain)
-                .help(session.inputControlEnabled ? "键鼠控制已开启" : "键鼠控制已暂停")
+                .help(session.inputControlEnabled ? L10n.t("Input control enabled", "键鼠控制已开启") : L10n.t("Input control paused", "键鼠控制已暂停"))
 
                 Button {
                     session.toggleAudio()
                 } label: {
                     titleBarIcon(
-                        session.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                        session.audioEnabled ? .volumeHigh : .volumeOff,
                         active: session.audioEnabled
                     )
                 }
                 .buttonStyle(.plain)
-                .help(session.audioEnabled ? "声音已开启" : "声音已静音")
+                .help(session.audioEnabled ? L10n.t("Audio enabled", "声音已开启") : L10n.t("Audio muted", "声音已静音"))
 
                 Menu {
-                    Menu("发送快捷键") {
-                        Button("⌘ Tab  切换应用") { session.sendShortcut(keyCode: 48, flags: [.command], label: "⌘ Tab") }
+                    Menu(L10n.t("Send Shortcut", "发送快捷键")) {
+                        Button(L10n.t("⌘ Tab  Switch App", "⌘ Tab  切换应用")) { session.sendShortcut(keyCode: 48, flags: [.command], label: "⌘ Tab") }
                         Button("⌘ Space  Spotlight") { session.sendShortcut(keyCode: 49, flags: [.command], label: "⌘ Space") }
-                        Button("⌃ ↑  调度中心") { session.sendShortcut(keyCode: 126, flags: [.control], label: "⌃ ↑") }
+                        Button(L10n.t("⌃ ↑  Mission Control", "⌃ ↑  调度中心")) { session.sendShortcut(keyCode: 126, flags: [.control], label: "⌃ ↑") }
                         Divider()
-                        Button("⌘ W  关闭窗口") { session.sendShortcut(keyCode: 13, flags: [.command], label: "⌘ W") }
-                        Button("⌘ Q  退出应用") { session.sendShortcut(keyCode: 12, flags: [.command], label: "⌘ Q") }
-                        Button("⌘ ⌥ Esc  强制退出") { session.sendShortcut(keyCode: 53, flags: [.command, .option], label: "⌘ ⌥ Esc") }
-                        Button("⌃ ⌘ Q  锁屏") { session.sendShortcut(keyCode: 12, flags: [.control, .command], label: "⌃ ⌘ Q") }
+                        Button(L10n.t("⌘ W  Close Window", "⌘ W  关闭窗口")) { session.sendShortcut(keyCode: 13, flags: [.command], label: "⌘ W") }
+                        Button(L10n.t("⌘ Q  Quit App", "⌘ Q  退出应用")) { session.sendShortcut(keyCode: 12, flags: [.command], label: "⌘ Q") }
+                        Button(L10n.t("⌘ ⌥ Esc  Force Quit", "⌘ ⌥ Esc  强制退出")) { session.sendShortcut(keyCode: 53, flags: [.command, .option], label: "⌘ ⌥ Esc") }
+                        Button(L10n.t("⌃ ⌘ Q  Lock Screen", "⌃ ⌘ Q  锁屏")) { session.sendShortcut(keyCode: 12, flags: [.control, .command], label: "⌃ ⌘ Q") }
                     }
-                    Toggle("快捷键透传", isOn: Binding(
+                    Toggle(L10n.t("Capture Shortcuts", "快捷键透传"), isOn: Binding(
                         get: { session.captureShortcuts },
                         set: { _ in session.toggleCaptureShortcuts() }
                     ))
                     Divider()
-                    Toggle("本地零延迟光标", isOn: Binding(
+                    Toggle(L10n.t("Local Zero-Latency Cursor", "本地零延迟光标"), isOn: Binding(
                         get: { session.localCursorEnabled },
                         set: { _ in session.toggleLocalCursor() }
                     ))
-                    Toggle("双向剪贴板", isOn: Binding(
+                    Toggle(L10n.t("Bidirectional Clipboard", "双向剪贴板"), isOn: Binding(
                         get: { session.clipboardSyncEnabled },
                         set: { _ in session.toggleClipboardSync() }
                     ))
-                    Toggle("远端防窥黑屏", isOn: Binding(
+                    Toggle(L10n.t("Remote Privacy Screen", "远端防窥黑屏"), isOn: Binding(
                         get: { session.remotePrivacyActive },
                         set: { _ in session.toggleRemotePrivacyScreen() }
                     ))
@@ -331,26 +334,26 @@ struct RemoteViewerView: View {
                     Button {
                         session.pickAndSendFiles()
                     } label: {
-                        Label("发送文件 / 文件夹", systemImage: "arrow.up.doc")
+                        HugeLabel(L10n.t("Send Files / Folders", "发送文件 / 文件夹"), icon: .fileUpload, size: 14)
                     }
                     Button {
                         session.requestKeyframe()
                     } label: {
-                        Label("刷新画面", systemImage: "arrow.triangle.2.circlepath")
+                        HugeLabel(L10n.t("Refresh Stream", "刷新画面"), icon: .reload, size: 14)
                     }
-                    Toggle("顶部状态指标", isOn: $session.showHUD)
+                    Toggle(L10n.t("Titlebar Metrics", "顶部状态指标"), isOn: $session.showHUD)
                     Divider()
                     Button {
                         hostedWindow?.toggleFullScreen(nil)
                     } label: {
-                        Label("全屏 (⌃⌘F)", systemImage: "arrow.up.left.and.arrow.down.right")
+                        HugeLabel(L10n.t("Full Screen (⌃⌘F)", "全屏 (⌃⌘F)"), icon: .expand, size: 14)
                     }
                 } label: {
-                    titleBarIcon("ellipsis.circle")
+                    titleBarIcon(.moreCircle)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
-                .help("更多选项")
+                .help(L10n.t("More Options", "更多选项"))
 
                 Divider()
                     .frame(height: 14)
@@ -360,7 +363,7 @@ struct RemoteViewerView: View {
                 Button {
                     closeViewer()
                 } label: {
-                    Text("断开")
+                    Text(L10n.t("Disconnect", "断开"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
@@ -368,7 +371,7 @@ struct RemoteViewerView: View {
                         .background(.red.opacity(0.88), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("断开连接")
+                .help(L10n.t("Disconnect", "断开连接"))
             }
             .padding(.trailing, 12)
         }
@@ -382,9 +385,8 @@ struct RemoteViewerView: View {
         }
     }
 
-    private func titleBarIcon(_ name: String, active: Bool = true) -> some View {
-        Image(systemName: name)
-            .font(.system(size: 13, weight: .medium))
+    private func titleBarIcon(_ icon: HugeIcon, active: Bool = true) -> some View {
+        HugeIconView(icon, size: 16)
             .foregroundStyle(active ? Color.primary : Color.secondary)
             .frame(width: 28, height: 24)
             .contentShape(Rectangle())

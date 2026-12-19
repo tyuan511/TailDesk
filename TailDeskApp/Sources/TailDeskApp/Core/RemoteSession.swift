@@ -14,7 +14,7 @@ final class RemoteSession: Identifiable {
     let frameRelay = FrameRelay()
 
     var sessionState: String = "connecting"
-    var sessionMessage: String = "正在建立连接…"
+    var sessionMessage: String = L10n.t("Connecting…", "正在建立连接…")
     var isConnected: Bool = false
     var isClosed: Bool = false
     var isReconnecting: Bool = false
@@ -197,7 +197,7 @@ final class RemoteSession: Identifiable {
             reconnectAttempt = 0
             isReconnecting = false
             sessionState = "connecting"
-            sessionMessage = "正在连接 \(machine.host):\(machine.port)…"
+            sessionMessage = L10n.t("Connecting to \(machine.host):\(machine.port)…", "正在连接 \(machine.host):\(machine.port)…")
         }
         renderFps = 0
         decodeFrameCount = 0
@@ -216,11 +216,11 @@ final class RemoteSession: Identifiable {
         switch res {
         case .success:
             bridge.setQuality(qualityConfig)
-            onLog?(isReconnect ? "正在重建与 \(machine.name) 的 WebRTC 会话…" : "已向 \(machine.name) (\(host):\(port)) 发起 WebRTC 会话")
+            onLog?(isReconnect ? L10n.t("Reconnecting WebRTC session to \(machine.name)…", "正在重建与 \(machine.name) 的 WebRTC 会话…") : L10n.t("Starting WebRTC session to \(machine.name) (\(host):\(port))", "已向 \(machine.name) (\(host):\(port)) 发起 WebRTC 会话"))
             return .success(())
         case .failure(let err):
             if isReconnect && !userInitiatedDisconnect {
-                onLog?("重连 \(machine.name) 失败: \(err)")
+                onLog?(L10n.t("Reconnect failed for \(machine.name): \(err)", "重连 \(machine.name) 失败: \(err)"))
                 scheduleReconnect()
             }
             return .failure(err)
@@ -249,7 +249,7 @@ final class RemoteSession: Identifiable {
         codecStatus.width = 0
         codecStatus.height = 0
         sessionState = "idle"
-        sessionMessage = "已断开"
+        sessionMessage = L10n.t("Disconnected", "已断开")
         onClosed?(id)
     }
 
@@ -259,7 +259,7 @@ final class RemoteSession: Identifiable {
         reconnectAttempt += 1
         isReconnecting = true
         let delay = min(15.0, pow(2.0, Double(min(reconnectAttempt - 1, 4))))
-        sessionMessage = String(format: "网络中断，%.0fs 后自动重连（第 %d 次）…", delay, reconnectAttempt)
+        sessionMessage = String(format: L10n.t("Connection lost. Reconnecting in %.0fs (attempt %d)…", "网络中断，%.0fs 后自动重连（第 %d 次）…"), delay, reconnectAttempt)
         onLog?("[\(machine.name)] \(sessionMessage)")
 
         reconnectTask = Task { @MainActor [weak self] in
@@ -311,7 +311,7 @@ final class RemoteSession: Identifiable {
         guard remoteDisplays.indices.contains(index) else { return }
         let target = remoteDisplays[index]
         selectRemoteDisplay(target.id)
-        showToast("已切换至显示器 \(index + 1)：\(target.name)")
+        showToast(L10n.t("Switched to display \(index + 1): \(target.name)", "已切换至显示器 \(index + 1)：\(target.name)"))
     }
 
     func applyQualityConfig(_ cfg: QualityConfig) {
@@ -336,14 +336,14 @@ final class RemoteSession: Identifiable {
             cfg.minBitrateMbps = 4
             cfg.staticSharp = true
             applyQualityConfig(cfg)
-            showToast("码率已切换为自动自适应")
+            showToast(L10n.t("Bitrate set to Auto Adaptive", "码率已切换为自动自适应"))
         } else {
             cfg.preset = mbps >= 50 ? .sharp : .balanced
             cfg.maxBitrateMbps = Double(mbps)
             cfg.minBitrateMbps = max(4.0, Double(mbps) * 0.75)
             cfg.staticSharp = true
             applyQualityConfig(cfg)
-            showToast("目标码率已设为 \(mbps) Mbps")
+            showToast(L10n.t("Target bitrate set to \(mbps) Mbps", "目标码率已设为 \(mbps) Mbps"))
         }
     }
 
@@ -364,16 +364,16 @@ final class RemoteSession: Identifiable {
         default: cfg.hidpi = false; cfg.scale = 0.75
         }
         applyQualityConfig(cfg)
-        showToast("分辨率已设为 \(resolutionTitle(for: id))")
+        showToast(L10n.t("Resolution set to \(resolutionTitle(for: id))", "分辨率已设为 \(resolutionTitle(for: id))"))
     }
 
     func resolutionTitle(for id: String) -> String {
         let disp = remoteDisplays.first(where: { $0.id == activeRemoteDisplayID }) ?? remoteDisplays.first
         let (hidpi, scale, tag): (Bool, Double, String) = switch id {
-        case "hidpi_100": (true, 1.0, "原生 HiDPI")
-        case "hidpi_75": (true, 0.75, "高清 75%")
-        case "1x_100": (false, 1.0, "标准 1x")
-        default: (false, 0.75, "省流 75%")
+        case "hidpi_100": (true, 1.0, L10n.t("Native HiDPI", "原生 HiDPI"))
+        case "hidpi_75": (true, 0.75, L10n.t("HiDPI 75%", "高清 75%"))
+        case "1x_100": (false, 1.0, L10n.t("Standard 1x", "标准 1x"))
+        default: (false, 0.75, L10n.t("Compact 75%", "省流 75%"))
         }
         guard let d = disp else { return tag }
         let logicalW = Double(d.width) / max(1.0, d.backingScale)
@@ -388,14 +388,14 @@ final class RemoteSession: Identifiable {
         var cfg = qualityConfig
         cfg.targetFps = max(30, min(120, fps))
         applyQualityConfig(cfg)
-        showToast("目标帧率已设为 \(cfg.targetFps) FPS")
+        showToast(L10n.t("Target frame rate set to \(cfg.targetFps) FPS", "目标帧率已设为 \(cfg.targetFps) FPS"))
     }
 
     func toggle10BitColor() {
         var cfg = qualityConfig
         cfg.prefer10bit.toggle()
         applyQualityConfig(cfg)
-        showToast(cfg.prefer10bit ? "已开启 10-bit 色彩" : "已切换为 8-bit 色彩")
+        showToast(cfg.prefer10bit ? L10n.t("10-bit color enabled", "已开启 10-bit 色彩") : L10n.t("Switched to 8-bit color", "已切换为 8-bit 色彩"))
     }
 
     func toggleInputControl() {
@@ -413,7 +413,7 @@ final class RemoteSession: Identifiable {
         if sessionState == "connected" {
             sendCursorModeToHost()
         }
-        showToast(localCursorEnabled ? "已开启本地零延迟光标" : "已切换为远端画面光标")
+        showToast(localCursorEnabled ? L10n.t("Local zero-latency cursor enabled", "已开启本地零延迟光标") : L10n.t("Switched to remote cursor", "已切换为远端画面光标"))
     }
 
     func toggleClipboardSync() {
@@ -424,18 +424,18 @@ final class RemoteSession: Identifiable {
         } else if !clipboardSyncEnabled {
             clipboardSync.stop()
         }
-        showToast(clipboardSyncEnabled ? "双向剪贴板已开启" : "双向剪贴板已暂停")
+        showToast(clipboardSyncEnabled ? L10n.t("Clipboard sync enabled", "双向剪贴板已开启") : L10n.t("Clipboard sync paused", "双向剪贴板已暂停"))
     }
 
     func toggleAudio() {
         audioEnabled.toggle()
         audioPlayer.setMuted(!audioEnabled)
-        showToast(audioEnabled ? "已开启远端立体声" : "已静音远端声音")
+        showToast(audioEnabled ? L10n.t("Remote stereo audio enabled", "已开启远端立体声") : L10n.t("Remote audio muted", "已静音远端声音"))
     }
 
     func toggleCaptureShortcuts() {
         captureShortcuts.toggle()
-        showToast(captureShortcuts ? "已开启系统快捷键透传" : "已关闭系统快捷键透传")
+        showToast(captureShortcuts ? L10n.t("Shortcut capture enabled", "已开启系统快捷键透传") : L10n.t("Shortcut capture disabled", "已关闭系统快捷键透传"))
     }
 
     func toggleRemotePrivacyScreen() {
@@ -444,7 +444,7 @@ final class RemoteSession: Identifiable {
         if let json = encodeControlJSON(["type": "privacy_screen", "enabled": next]) {
             bridge.sendControlJSON(json)
         }
-        showToast(next ? "已开启远端防窥黑屏" : "已关闭远端防窥黑屏")
+        showToast(next ? L10n.t("Remote privacy screen enabled", "已开启远端防窥黑屏") : L10n.t("Remote privacy screen disabled", "已关闭远端防窥黑屏"))
     }
 
     func sendShortcut(keyCode: UInt16, flags: NSEvent.ModifierFlags, label: String? = nil) {
@@ -458,21 +458,21 @@ final class RemoteSession: Identifiable {
             self?.bridge.sendInput(.flagsChanged(keyCode: 0, flags: 0))
         }
         if let label {
-            showToast("已发送 \(label)")
+            showToast(L10n.t("Sent \(label)", "已发送 \(label)"))
         }
     }
 
     func sendFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         if urls.count > 1 {
-            showToast("正在发送 \(urls.count) 个项目…")
+            showToast(L10n.t("Sending \(urls.count) item(s)…", "正在发送 \(urls.count) 个项目…"))
         }
         for url in urls {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
             if isDir.boolValue {
                 let folderName = url.lastPathComponent
-                showToast("正在打包文件夹「\(folderName)」…")
+                showToast(L10n.t("Archiving folder \"\(folderName)\"…", "正在打包文件夹「\(folderName)」…"))
                 Task { @MainActor [weak self] in
                     let zipURL = await Task.detached { () -> URL? in
                         let out = FileManager.default.temporaryDirectory.appendingPathComponent("\(folderName)-\(UUID().uuidString.prefix(6)).zip")
@@ -496,7 +496,7 @@ final class RemoteSession: Identifiable {
                 pendingSourcePaths[url.lastPathComponent] = url.path
                 bridge.sendFile(path: url.path)
                 if urls.count == 1 {
-                    showToast("正在发送 \(url.lastPathComponent)…")
+                    showToast(L10n.t("Sending \(url.lastPathComponent)…", "正在发送 \(url.lastPathComponent)…"))
                 }
             }
         }
@@ -511,7 +511,7 @@ final class RemoteSession: Identifiable {
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.prompt = "通过 WebRTC 发送"
+        panel.prompt = L10n.t("Send via WebRTC", "通过 WebRTC 发送")
         if panel.runModal() == .OK {
             sendFiles(panel.urls)
         }

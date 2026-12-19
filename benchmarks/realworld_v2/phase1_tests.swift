@@ -397,15 +397,21 @@ struct Phase1Tests {
         let position = marker + 12_000
         precondition(probe.accept(id: 10, now: ack, sentBytes: position))
         precondition(!probe.accept(id: 10, now: ack, sentBytes: position))
-        precondition(probe.canAccelerate(now: ack, sentBytes: position))
-        precondition(!probe.canAccelerate(now: ack, sentBytes: position + 96 * 1024))
+        precondition(probe.level == 2 && probe.canAccelerate(now: ack, sentBytes: position))
+        precondition(!probe.canAccelerate(now: ack, sentBytes: position + 88 * 1024))
         precondition(!probe.canAccelerate(now: ack + 12_000_000, sentBytes: position))
-        let next = marker + 48 * 1024
+        let next = marker + 32 * 1024
         precondition(probe.needsMarker(sentBytes: next))
         probe.mark(id: 11, now: ack + 3_000_000, sentBytes: next)
         precondition(probe.accept(id: 11, now: ack + 5_000_000, sentBytes: next))
-        precondition(probe.canAccelerate(now: ack + 13_000_000, sentBytes: next))
-        print("  PASS: IDR pacing checks, expiry, RTT growth, budget and renewal")
+        precondition(probe.level == 2 && probe.canAccelerate(now: ack + 13_000_000, sentBytes: next))
+        precondition(!probe.canAccelerate(now: ack + 5_000_000, sentBytes: next + 88 * 1024))
+        // Moderate RTT (4.5ms, <=5.5ms, delta=0.5ms) starts at gentle level 1 (48 KB)
+        var mid = TLKeyBurst(rttNs: 4_000_000, now: t, sentBytes: sent)!
+        mid.mark(id: 20, now: t + 2_000_000, sentBytes: marker)
+        precondition(mid.accept(id: 20, now: t + 6_500_000, sentBytes: marker))
+        precondition(mid.level == 1 && !mid.canAccelerate(now: t + 6_500_000, sentBytes: marker + 48 * 1024))
+        print("  PASS: IDR progressive pacing checks, expiry, RTT growth, budget and renewal")
     }
 
     static func main() {

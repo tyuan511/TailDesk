@@ -472,12 +472,8 @@ final class TailLinkSignalingServer: @unchecked Sendable {
 }
 
 enum TailLinkSignalingClient {
-    private final class ResponseBox: @unchecked Sendable {
-        var data: Data?
-        var error: Error?
-        var statusCode: Int = 0
-    }
-
+    /// Direct POSIX TCP HTTP/1.1 POST with `TCP_NODELAY` and `AI_NUMERICHOST` fast path.
+    /// Avoids cold `URLSession.shared` CFNetwork/XPC bootstrap overhead (~50-80ms on first connect).
     private static func postJSON<Req: Encodable, Resp: Decodable>(
         host: String,
         port: UInt16,
@@ -485,38 +481,158 @@ enum TailLinkSignalingClient {
         request: Req,
         timeout: TimeInterval = 5.0
     ) -> Result<(Resp, Int), TailDeskError> {
-        guard let url = URL(string: "http://\(host):\(port)\(path)") else {
-            return .failure(TailDeskError(message: L10n.t("Invalid host address", "无效的主机地址")))
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, let bodyData = try? JSONEncoder().encode(request) else {
+            return .failure(TailDeskError(message: L10n.t("Invalid signaling request", "无效的信令请求")))
         }
-        var urlReq = URLRequest(url: url, timeoutInterval: timeout)
-        urlReq.httpMethod = "POST"
-        urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        urlReq.httpBody = try? JSONEncoder().encode(request)
 
-        let sem = DispatchSemaphore(value: 0)
-        let box = ResponseBox()
+        // Fast-path numeric IPv4 avoids getaddrinfo/mDNSResponder completely.
+        var fd: Int32 = -1
+        var sin4 = sockaddr_in()
+        sin4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin4.sin_family = sa_family_t(AF_INET)
+        sin4.sin_port = port.bigEndian
+        let isIPv4 = trimmedHost.withCString { inet_pton(AF_INET, $0, &sin4.sin_addr) == 1 }
 
-        URLSession.shared.dataTask(with: urlReq) { data, resp, err in
-            box.data = data
-            box.error = err
-            box.statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + timeout + 1.0)
-
-        if let err = box.error {
-            return .failure(TailDeskError(message: err.localizedDescription))
+        let timeoutMs = Int32(max(500, min(15_000, Int(timeout * 1000.0))))
+        if isIPv4 {
+            fd = connectNonBlocking(family: AF_INET, addrPtr: &sin4, addrLen: socklen_t(MemoryLayout<sockaddr_in>.size), timeoutMs: timeoutMs)
+        } else {
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_STREAM
+            var res: UnsafeMutablePointer<addrinfo>?
+            let rc = trimmedHost.withCString { hPtr in
+                String(port).withCString { pPtr in
+                    getaddrinfo(hPtr, pPtr, &hints, &res)
+                }
+            }
+            if rc == 0, let head = res {
+                defer { freeaddrinfo(head) }
+                var cur: UnsafeMutablePointer<addrinfo>? = head
+                while let ai = cur {
+                    if let sa = ai.pointee.ai_addr {
+                        fd = connectNonBlocking(family: ai.pointee.ai_family, addrPtr: sa, addrLen: ai.pointee.ai_addrlen, timeoutMs: timeoutMs)
+                        if fd >= 0 { break }
+                    }
+                    cur = ai.pointee.ai_next
+                }
+            }
         }
-        guard let data = box.data else {
+
+        guard fd >= 0 else {
+            return .failure(TailDeskError(message: L10n.t("Unable to connect to \(trimmedHost):\(port)", "无法连接到 \(trimmedHost):\(port)")))
+        }
+        defer { Darwin.close(fd) }
+
+        var one: Int32 = 1
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let header = "POST \(path) HTTP/1.1\r\nHost: \(trimmedHost):\(port)\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+        var reqBytes = Data(header.utf8)
+        reqBytes.append(bodyData)
+
+        let sendOK = reqBytes.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                sent += n
+            }
+            return true
+        }
+        guard sendOK else {
+            return .failure(TailDeskError(message: L10n.t("Failed to send signaling request", "信令请求发送失败")))
+        }
+
+        var respBuf = Data()
+        respBuf.reserveCapacity(4096)
+        var tmp = [UInt8](repeating: 0, count: 4096)
+        var headerEnd: Int? = nil
+        var contentLength: Int? = nil
+
+        while respBuf.count < 512 * 1024 {
+            let n = Darwin.recv(fd, &tmp, tmp.count, 0)
+            if n > 0 {
+                respBuf.append(contentsOf: tmp[0..<n])
+                if headerEnd == nil, let range = respBuf.range(of: Data("\r\n\r\n".utf8)) {
+                    headerEnd = range.upperBound
+                    if let hdrStr = String(data: respBuf.subdata(in: 0..<range.lowerBound), encoding: .utf8) {
+                        for line in hdrStr.split(separator: "\r\n") {
+                            if line.lowercased().hasPrefix("content-length:") {
+                                let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                                contentLength = Int(val)
+                            }
+                        }
+                    }
+                }
+                if let he = headerEnd, let cl = contentLength, respBuf.count >= he + cl {
+                    break
+                }
+            } else if n == 0 {
+                break
+            } else {
+                if errno == EINTR { continue }
+                break
+            }
+        }
+
+        guard let he = headerEnd,
+              let hdrStr = String(data: respBuf.subdata(in: 0..<(he - 4)), encoding: .utf8),
+              let statusLine = hdrStr.split(separator: "\r\n").first else {
             return .failure(TailDeskError(message: L10n.t("No response from host", "被控端无响应")))
         }
+
+        let statusParts = statusLine.split(separator: " ")
+        let statusCode = statusParts.count >= 2 ? (Int(statusParts[1]) ?? 0) : 0
+        let bodyEnd = contentLength.map { min(respBuf.count, he + $0) } ?? respBuf.count
+        let data = respBuf.subdata(in: he..<bodyEnd)
+
         if let decoded = try? JSONDecoder().decode(Resp.self, from: data) {
-            return .success((decoded, box.statusCode))
+            return .success((decoded, statusCode))
         }
-        if box.statusCode == 404 {
+        if statusCode == 404 {
             return .failure(TailDeskError(message: "TAILLINK_UNSUPPORTED"))
         }
-        return .failure(TailDeskError(message: L10n.t("Invalid signaling response (\(box.statusCode))", "信令响应无效 (\(box.statusCode))")))
+        return .failure(TailDeskError(message: L10n.t("Invalid signaling response (\(statusCode))", "信令响应无效 (\(statusCode))")))
+    }
+
+    private static func connectNonBlocking(family: Int32, addrPtr: UnsafeRawPointer, addrLen: socklen_t, timeoutMs: Int32) -> Int32 {
+        let fd = Darwin.socket(family, SOCK_STREAM, 0)
+        guard fd >= 0 else { return -1 }
+        let origFlags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+
+        let sa = addrPtr.assumingMemoryBound(to: sockaddr.self)
+        let rc = Darwin.connect(fd, sa, addrLen)
+        if rc != 0 {
+            if errno != EINPROGRESS {
+                Darwin.close(fd)
+                return -1
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let prc = Darwin.poll(&pfd, 1, timeoutMs)
+            if prc <= 0 {
+                Darwin.close(fd)
+                return -1
+            }
+            var soErr: Int32 = 0
+            var soLen = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0 {
+                Darwin.close(fd)
+                return -1
+            }
+        }
+        _ = fcntl(fd, F_SETFL, origFlags)
+        return fd
     }
 
     static func connect(host: String, port: UInt16, request: TailLinkConnectRequest) -> Result<TailLinkConnectResponse, TailDeskError> {

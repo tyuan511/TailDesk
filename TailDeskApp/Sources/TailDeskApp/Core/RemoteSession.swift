@@ -12,7 +12,6 @@ final class RemoteSession: Identifiable {
     let id: String
     let machine: MachineRecord
     let frameRelay = FrameRelay()
-    let benchMetrics = BenchMetricsCollector()
 
     var sessionState: String = "connecting"
     var sessionMessage: String = L10n.t("Connecting…", "正在建立连接…")
@@ -52,9 +51,7 @@ final class RemoteSession: Identifiable {
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
-    private var decodeFrameCount = 0
-    private var fpsWindowStart = CFAbsoluteTimeGetCurrent()
-    private var decodeMsWindow: Double = 0
+    private let decodeMeter = VideoMeter()
     private var desiredRemoteDisplayID: UInt32 = 0
     private var userInitiatedDisconnect = false
     private let downloadDir: String
@@ -140,7 +137,6 @@ final class RemoteSession: Identifiable {
             self?.decoder.decode(annexB: data, ptsUs: ptsUs, isKeyframe: isKF)
         }
         bridge.onVideoFrameWithMeta = { [weak self] data, isKF, ptsUs, ltrToken, timing in
-            if isKF { self?.benchMetrics.recordRecoveryIDR() }
             self?.decoder.decode(annexB: data, ptsUs: ptsUs, isKeyframe: isKF, ltrToken: ltrToken, timing: timing)
         }
         bridge.onFrameLost = { [weak self] in
@@ -150,9 +146,6 @@ final class RemoteSession: Identifiable {
         decoder.onDecodeError = { [weak self] in
             self?.decoder.enterRecoveryWait()
             self?.bridge.requestKeyframe()
-        }
-        frameRelay.onFramePresented = { [weak self] st in
-            self?.benchMetrics.recordPresented(st)
         }
 
         bridge.onAudioFrame = { [weak self] pcm in
@@ -181,18 +174,10 @@ final class RemoteSession: Identifiable {
 
         decoder.onDecodedFrame = { [weak self] pb, _, decMs, timing in
             self?.frameRelay.render(pb, timing: timing)
+            guard let sample = self?.decodeMeter.record(decMs) else { return }
             Task { @MainActor in
-                guard let self else { return }
-                self.decodeMsWindow = self.decodeMsWindow == 0 ? decMs : (self.decodeMsWindow * 0.8 + decMs * 0.2)
-                self.decodeMs = (self.decodeMsWindow * 10).rounded() / 10
-                self.decodeFrameCount += 1
-                let now = CFAbsoluteTimeGetCurrent()
-                let dt = now - self.fpsWindowStart
-                if dt >= 0.5 {
-                    self.renderFps = ((Double(self.decodeFrameCount) / dt) * 10).rounded() / 10
-                    self.decodeFrameCount = 0
-                    self.fpsWindowStart = now
-                }
+                self?.decodeMs = sample.ms
+                self?.renderFps = sample.fps
             }
         }
 
@@ -216,8 +201,7 @@ final class RemoteSession: Identifiable {
             sessionMessage = L10n.t("Connecting to \(machine.host):\(machine.port)…", "正在连接 \(machine.host):\(machine.port)…")
         }
         renderFps = 0
-        decodeFrameCount = 0
-        fpsWindowStart = CFAbsoluteTimeGetCurrent()
+        decodeMeter.reset()
 
         let host = machine.host
         let port = machine.port
@@ -400,11 +384,19 @@ final class RemoteSession: Identifiable {
         return "\(w)×\(h) (\(tag))"
     }
 
+    var frameRateLimitNotice: String? {
+        guard let display = remoteDisplays.first(where: { $0.id == activeRemoteDisplayID }),
+              display.refreshRate.isFinite, (1...1000).contains(display.refreshRate) else { return nil }
+        let hz = Int(display.refreshRate.rounded())
+        guard qualityConfig.targetFps > hz else { return nil }
+        return L10n.t("Host display: \(hz) Hz · up to \(hz) FPS", "被控屏幕 \(hz) Hz · 最高 \(hz) FPS")
+    }
+
     func setTargetFps(_ fps: UInt32) {
         var cfg = qualityConfig
         cfg.targetFps = max(30, min(120, fps))
         applyQualityConfig(cfg)
-        showToast(L10n.t("Target frame rate set to \(cfg.targetFps) FPS", "目标帧率已设为 \(cfg.targetFps) FPS"))
+        showToast(frameRateLimitNotice ?? L10n.t("Target frame rate set to \(cfg.targetFps) FPS", "目标帧率已设为 \(cfg.targetFps) FPS"))
     }
 
     func toggle10BitColor() {

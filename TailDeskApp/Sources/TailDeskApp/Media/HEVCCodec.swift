@@ -72,10 +72,10 @@ final class HEVCEncoder: @unchecked Sendable {
     private let sessionLock = NSLock()
     private let controlLock = NSLock()
     private let outputLock = NSLock()
-    private var pendingRate: (mbps: Double, fps: Int32, congested: Bool)?
+    private var pendingRate: (mbps: Double, congested: Bool)?
     private let capabilities: HEVCProbe.Capabilities
 
-    private var lastEncodeStartNs: [UInt64: (startNs: UInt64, displayNs: UInt64, dirtyRatio: Double)] = [:]
+    private var lastEncodeStartNs: [UInt64: (startNs: UInt64, displayNs: UInt64, arrivalNs: UInt64, dirtyRatio: Double)] = [:]
     // Reusable Annex-B output buffer eliminates per-frame allocations at 60fps.
     private var annexBBuffer = Data(capacity: 256 * 1024)
 
@@ -89,7 +89,7 @@ final class HEVCEncoder: @unchecked Sendable {
 
     var probedCapabilities: HEVCProbe.Capabilities { capabilities }
 
-    func configure(width: Int32, height: Int32, config: QualityConfig) {
+    func configure(width: Int32, height: Int32, config: QualityConfig, captureFPS: UInt32) {
         let target10 = config.prefer10bit && capabilities.supports10Bit
         // ScreenCaptureEngine outputs bi-planar 4:2:0 (NV12 / P010); keep encoder strictly 4:2:0 to avoid 4:4:4 chroma corruption.
         let target444 = false
@@ -99,7 +99,7 @@ final class HEVCEncoder: @unchecked Sendable {
         sessionLock.lock()
         defer { sessionLock.unlock() }
         self.staticSharp = config.staticSharp
-        self.currentFps = Int32(max(15, min(120, config.targetFps)))
+        self.currentFps = Int32(max(15, min(120, captureFPS)))
 
         if session == nil || self.width != newW || self.height != newH || self.use10Bit != target10 || self.use444 != target444 {
             let oldSession = session
@@ -116,11 +116,11 @@ final class HEVCEncoder: @unchecked Sendable {
         }
     }
 
-    func updateBitrate(mbps: Double, fps: UInt32, congested: Bool = false) {
+    func updateBitrate(mbps: Double, congested: Bool = false) {
         // Coalesce ABR changes. The capture thread applies the latest value
         // before submitting the next frame, never on the heartbeat thread.
         controlLock.withLock {
-            pendingRate = (max(1.0, min(100.0, mbps)), Int32(max(15, min(120, fps))), congested)
+            pendingRate = (max(1.0, min(100.0, mbps)), congested)
         }
     }
 
@@ -139,7 +139,7 @@ final class HEVCEncoder: @unchecked Sendable {
         controlLock.withLock { forceNextLTRRefresh = true }
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, dirtyRatio: Double = 1.0, displayTimeNs: UInt64 = 0) {
+    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, dirtyRatio: Double, displayTimeNs: UInt64, arrivalNs: UInt64) {
         sessionLock.lock()
         defer { sessionLock.unlock() }
         guard let s = session else { return }
@@ -155,11 +155,11 @@ final class HEVCEncoder: @unchecked Sendable {
         controlLock.unlock()
 
         if let rate {
-            let fpsChanged = currentFps != rate.fps
+            // ABR carries the requested FPS, not the negotiated capture rate.
+            // Only a capture reconfiguration should adjust the HEVC frame budget.
             currentBitrateMbps = rate.mbps
-            currentFps = rate.fps
             congestionTightCap = rate.congested
-            applyDynamicPropertiesLocked(rateOnly: !fpsChanged)
+            applyDynamicPropertiesLocked(rateOnly: true)
         }
         let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
         let nowNs = tailDeskUptimeNs()
@@ -176,7 +176,7 @@ final class HEVCEncoder: @unchecked Sendable {
         }
         outputLock.withLock {
             if lastEncodeStartNs.count >= 64 { lastEncodeStartNs.removeAll(keepingCapacity: true) }
-            lastEncodeStartNs[ptsUs] = (nowNs, displayTimeNs > 0 ? displayTimeNs : nowNs, dirtyRatio)
+            lastEncodeStartNs[ptsUs] = (nowNs, displayTimeNs > 0 ? displayTimeNs : nowNs, arrivalNs, dirtyRatio)
         }
 
         // Preserve existing SCK color attachments (present on 8-bit 420v). On 10-bit x420/xf20,
@@ -377,7 +377,8 @@ final class HEVCEncoder: @unchecked Sendable {
         var displayNs: UInt64 = encDoneNs
         var dirtyRatio = 1.0
         outputLock.lock()
-        if let meta = lastEncodeStartNs.removeValue(forKey: ptsUs) {
+        let meta = lastEncodeStartNs.removeValue(forKey: ptsUs)
+        if let meta {
             encodeMs = Double(encDoneNs &- meta.startNs) / 1_000_000.0
             displayNs = meta.displayNs
             dirtyRatio = meta.dirtyRatio
@@ -427,7 +428,9 @@ final class HEVCEncoder: @unchecked Sendable {
         outputLock.unlock()
 
         if let payload {
-            FrameTraceRecorder.shared.record(bytes: payload.count, isKeyframe: isKeyframe, isDroppable: isDroppable, dirtyRatio: dirtyRatio)
+            FrameTraceRecorder.shared.record(bytes: payload.count, isKeyframe: isKeyframe, isDroppable: isDroppable,
+                                             dirtyRatio: dirtyRatio, displayNs: displayNs, arrivalNs: meta?.arrivalNs ?? 0,
+                                             startNs: meta?.startNs ?? 0, doneNs: encDoneNs)
             if isKeyframe && ProcessInfo.processInfo.environment["TAILDESK_LOG"] == "1" {
                 let line = "[ENC] KF bytes=\(payload.count)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(line.utf8))

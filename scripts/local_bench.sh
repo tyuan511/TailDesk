@@ -5,6 +5,11 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_BIN="$ROOT_DIR/TailDesk.app/Contents/MacOS/TailDesk"
 NETEM_BIN="$ROOT_DIR/benchmarks/tl-netem"
 
+# Optional TAILDESK_BENCH_FPS overrides the saved rate for both test processes only.
+if [[ -n "${TAILDESK_BENCH_FPS:-}" && ! "$TAILDESK_BENCH_FPS" =~ ^(30|60|90|120)$ ]]; then
+  echo "Expected TAILDESK_BENCH_FPS=30, 60, 90 or 120" >&2
+  exit 2
+fi
 SCENE="${1:-code}"
 PROFILE="${2:-wifi}"
 DURATION="${3:-8}"

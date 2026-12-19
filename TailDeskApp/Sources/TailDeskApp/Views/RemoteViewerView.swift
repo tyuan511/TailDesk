@@ -180,7 +180,7 @@ struct RemoteViewerView: View {
                         .opacity(0.35)
 
                     HStack(spacing: 14) {
-                        metricItem(L10n.t("FPS", "帧率"), "\(Int(session.renderFps.rounded())) FPS")
+                        metricItem(L10n.t("Decoded FPS", "解码帧率"), "\(Int(session.renderFps.rounded())) FPS")
                         metricItem(L10n.t("RES", "分辨率"), "\(session.codecStatus.width)×\(session.codecStatus.height)")
                         metricItem(L10n.t("RATE", "码率"), String(format: "%.1fM", session.stats.rxMbps > 0 ? session.stats.rxMbps : session.stats.targetBitrateMbps))
                         metricItem(L10n.t("RTT", "延迟"), session.stats.rttMs > 0 && session.stats.rttMs < 1.0 ? "<1ms" : String(format: "%.0fms", session.stats.rttMs))
@@ -240,6 +240,9 @@ struct RemoteViewerView: View {
                     }
                     Divider()
                     Section(L10n.t("Frame Rate", "目标帧率")) {
+                        if let notice = session.frameRateLimitNotice {
+                            Text(notice)
+                        }
                         Picker(L10n.t("Frame Rate", "目标帧率"), selection: Binding(
                             get: { session.qualityConfig.targetFps },
                             set: { session.setTargetFps($0) }

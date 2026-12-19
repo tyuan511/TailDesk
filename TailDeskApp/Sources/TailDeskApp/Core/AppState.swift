@@ -133,10 +133,8 @@ final class AppState {
     private var reconnectTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
     private var discoveryLoopTask: Task<Void, Never>?
-    private var decodeFrameCount = 0
-    private var fpsWindowStart = CFAbsoluteTimeGetCurrent()
-    private var encodeMsWindow: Double = 0
-    private var decodeMsWindow: Double = 0
+    private let encodeMeter = VideoMeter()
+    private let decodeMeter = VideoMeter()
     private var isHostRoleActive = false
     private var hostHideCursor = true
     private var activeMachine: MachineRecord?
@@ -226,6 +224,11 @@ final class AppState {
         language = prefs.language
         AppLanguageObserver.shared.apply(prefs.language)
         qualityConfig = prefs.qualityConfig
+        if benchScene != nil || benchConnectTarget != nil,
+           let value = ProcessInfo.processInfo.environment["TAILDESK_BENCH_FPS"],
+           let fps = UInt32(value), (30...120).contains(fps) {
+            qualityConfig.targetFps = fps
+        }
         clipboardSync.enabled = clipboardSyncEnabled
         audioPlayer.setMuted(!audioEnabled)
         isRestoringPreferences = false
@@ -265,7 +268,7 @@ final class AppState {
     }
 
     private func savePreferences() {
-        guard !isRestoringPreferences, devHostPort == nil else { return }
+        guard !isRestoringPreferences, devHostPort == nil, benchConnectTarget == nil else { return }
         PreferencesStore.save(AppPreferences(
             deviceID: deviceID,
             trustedDevices: [],
@@ -417,7 +420,7 @@ final class AppState {
 
         bridge.onBitrateUpdate = { [weak self] update in
             let congested = update.reason == "congestion_drain" || update.reason == "rtt_queue"
-            self?.encoder.updateBitrate(mbps: update.targetBitrateMbps, fps: update.targetFps, congested: congested)
+            self?.encoder.updateBitrate(mbps: update.targetBitrateMbps, congested: congested)
             Task { @MainActor in
                 guard let self else { return }
                 self.lastBitrateUpdate = update
@@ -475,8 +478,8 @@ final class AppState {
             }
         }
 
-        capture.onPixelBuffer = { [weak self] pb, pts, dirtyRatio, displayTimeNs in
-            self?.encoder.encode(pixelBuffer: pb, pts: pts, dirtyRatio: dirtyRatio, displayTimeNs: displayTimeNs)
+        capture.onPixelBuffer = { [weak self] pb, pts, dirtyRatio, displayTimeNs, arrivalNs in
+            self?.encoder.encode(pixelBuffer: pb, pts: pts, dirtyRatio: dirtyRatio, displayTimeNs: displayTimeNs, arrivalNs: arrivalNs)
         }
 
         capture.onAudioBuffer = { [weak self] sb in
@@ -496,11 +499,8 @@ final class AppState {
 
         encoder.onEncodedFrame = { [weak self] data, isKF, isDroppable, ltrToken, ptsUs, encMs, timing in
             self?.bridge.sendHEVCFrame(data, ptsUs: ptsUs, isKeyframe: isKF, isDroppable: isDroppable, ltrToken: ltrToken, timing: timing)
-            Task { @MainActor in
-                guard let self else { return }
-                self.encodeMsWindow = self.encodeMsWindow == 0 ? encMs : (self.encodeMsWindow * 0.8 + encMs * 0.2)
-                self.encodeMs = (self.encodeMsWindow * 10).rounded() / 10
-            }
+            guard let sample = self?.encodeMeter.record(encMs) else { return }
+            Task { @MainActor in self?.encodeMs = sample.ms }
         }
 
         encoder.onCodecInfo = { [weak self] info in
@@ -522,18 +522,10 @@ final class AppState {
 
         decoder.onDecodedFrame = { [weak self] pb, _, decMs, timing in
             self?.frameRelay.render(pb, timing: timing)
+            guard let sample = self?.decodeMeter.record(decMs) else { return }
             Task { @MainActor in
-                guard let self else { return }
-                self.decodeMsWindow = self.decodeMsWindow == 0 ? decMs : (self.decodeMsWindow * 0.8 + decMs * 0.2)
-                self.decodeMs = (self.decodeMsWindow * 10).rounded() / 10
-                self.decodeFrameCount += 1
-                let now = CFAbsoluteTimeGetCurrent()
-                let dt = now - self.fpsWindowStart
-                if dt >= 0.5 {
-                    self.renderFps = ((Double(self.decodeFrameCount) / dt) * 10).rounded() / 10
-                    self.decodeFrameCount = 0
-                    self.fpsWindowStart = now
-                }
+                self?.decodeMs = sample.ms
+                self?.renderFps = sample.fps
             }
         }
 
@@ -935,7 +927,7 @@ final class AppState {
             guard let self else { return }
             if let dims = await self.capture.updateConfig(config: scaledCfg, use10Bit: use10, showsCursor: !hideCursor) {
                 guard !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
-                self.encoder.configure(width: dims.width, height: dims.height, config: scaledCfg)
+                self.encoder.configure(width: dims.width, height: dims.height, config: scaledCfg, captureFPS: dims.fps)
                 let pct = Int((desiredScale * 100).rounded())
                 self.appendLog(L10n.t(
                     "Auto resolution ladder -> \(pct)% (\(dims.width)×\(dims.height) @ \(String(format: "%.1f", targetMbps)) Mbps)",
@@ -968,7 +960,7 @@ final class AppState {
                     return
                 }
                 injector.activeDisplayID = displayID
-                encoder.configure(width: dims.width, height: dims.height, config: cfg)
+                encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
                 encoder.requestKeyframe()
                 let modeLabel = cfg.hidpi ? "HiDPI" : "1x"
                 appendLog(L10n.t("Capturing display \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), stereo audio)", "开始采集显示器 \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), 立体声音频)"))
@@ -1012,18 +1004,45 @@ final class AppState {
             lastConnectedAt: nil
         )
         let sid = "bench-\(port)"
+        let startup = BenchMetricsCollector()
+        let connectStart = tailDeskUptimeNs()
         openRemoteSession(for: machine, sessionID: sid)
+        guard let session = sessions[sid] else { exit(1) }
+        // A CLI launch can restore with no SwiftUI main window. Do not depend
+        // on its openWindow observer to attach a Metal surface to the benchmark.
+        let preview = NSWindow(contentRect: NSRect(x: 260, y: 140, width: 1280, height: 820),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        preview.isReleasedWhenClosed = false
+        // A fully occluded Metal window can submit drawables with no
+        // presentation timestamp. Keep only the short-lived test surface visible.
+        preview.level = .floating
+        preview.title = "TailDesk Bench Viewer"
+        let canvas = MetalRemoteCanvasView(frame: preview.contentView?.bounds ?? .zero)
+        canvas.inputEnabled = false
+        preview.contentView = canvas
+        preview.orderFrontRegardless()
+        session.frameRelay.measure(with: startup)
+        session.frameRelay.attach(canvas)
         let duration = benchDurationSec
         let outPath = benchOutPath
         Task { @MainActor [weak self] in
             // Warmup 2s before resetting metrics so initial handshake/IDR settles
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             let freshCollector = BenchMetricsCollector()
-            if let sess = self?.sessions[sid] {
-                sess.frameRelay.onFramePresented = { st in freshCollector.recordPresented(st) }
-            }
+            session.frameRelay.measure(with: freshCollector)
             try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
-            let summary = freshCollector.summaryDict()
+            session.frameRelay.measure(with: nil)
+            // Freeze the measurement interval before closing the window.
+            var summary = freshCollector.summaryDict()
+            let early = startup.firstFrameMetrics(since: connectStart)
+            let first = early.isEmpty ? freshCollector.firstFrameMetrics(since: connectStart) : early
+            for (name, value) in first { summary[name] = value }
+            summary["viewer_visible"] = preview.occlusionState.contains(.visible)
+            preview.close()
+            summary["requested_fps"] = session.qualityConfig.targetFps
+            if let display = session.remoteDisplays.first(where: { $0.id == session.activeRemoteDisplayID }) {
+                summary["host_refresh_hz"] = display.refreshRate
+            }
             if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]),
                let str = String(data: data, encoding: .utf8) {
                 if let outPath {
@@ -1169,7 +1188,9 @@ final class AppState {
             self.connectingHostKey = nil
             switch res {
             case .success:
-                self.sessionOpenRequest = SessionOpenRequest(sessionID: sid)
+                if self.benchConnectTarget == nil {
+                    self.sessionOpenRequest = SessionOpenRequest(sessionID: sid)
+                }
             case .failure(let err):
                 self.sessions.removeValue(forKey: sid)
                 self.isViewingRemote = !self.sessions.isEmpty
@@ -1212,8 +1233,7 @@ final class AppState {
             isReconnecting = false
         }
         renderFps = 0
-        decodeFrameCount = 0
-        fpsWindowStart = CFAbsoluteTimeGetCurrent()
+        decodeMeter.reset()
 
         if !isReconnect, let idx = machines.firstIndex(where: { $0.id == machine.id }) {
             machines[idx].lastConnectedAt = UInt64(Date().timeIntervalSince1970)
@@ -1362,7 +1382,7 @@ final class AppState {
             Task {
                 let use10 = cfg.prefer10bit && codecStatus.supports10Bit
                 if let dims = await capture.updateConfig(config: cfg, use10Bit: use10, showsCursor: !hostHideCursor) {
-                    encoder.configure(width: dims.width, height: dims.height, config: cfg)
+                    encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
                 }
             }
         } else if isViewingRemote, let str = encodeQualityConfigJSON(cfg) {

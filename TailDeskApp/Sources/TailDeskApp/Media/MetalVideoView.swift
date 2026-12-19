@@ -364,15 +364,17 @@ final class MetalRemoteCanvasView: NSView {
         }
     }
 
-    /// Thread-safe GPU render entry point called from dedicated render queue (never stalls main UI thread).
-    /// Returns `true` if a drawable was committed and `onSlotFreed` will fire on presentation.
+    // May block while WindowServer owns both drawables. Call only from the
+    // render queue, before taking the latest decoded frame out of its slot.
+    nonisolated func acquireDrawable() -> CAMetalDrawable? { metalLayer.nextDrawable() }
+
+    /// Returns true if a drawable was committed.
     @discardableResult
     nonisolated func display(
         pixelBuffer: CVPixelBuffer,
-        drawableOverride: CAMetalDrawable? = nil,
-        timing: FrameStageTimestamps? = nil,
-        onPresented: (@Sendable (FrameStageTimestamps) -> Void)? = nil,
-        onSlotFreed: (@Sendable () -> Void)? = nil
+        drawable: CAMetalDrawable,
+        timing: FrameStageTimestamps?,
+        onPresented: @escaping @Sendable (FrameStageTimestamps) -> Void
     ) -> Bool {
         guard let cache = textureCache,
               let queue = commandQueue,
@@ -401,8 +403,7 @@ final class MetalRemoteCanvasView: NSView {
                             pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
         let isBiPlanar = planeCount == 2 && isNV12OrP010
 
-        guard let drawable = drawableOverride ?? metalLayer.nextDrawable(),
-              let cmdBuf = queue.makeCommandBuffer() else { return false }
+        guard let cmdBuf = queue.makeCommandBuffer() else { return false }
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -492,17 +493,15 @@ final class MetalRemoteCanvasView: NSView {
             return false
         }
 
-        let baseTiming = timing
-        if baseTiming != nil || onSlotFreed != nil {
+        if let baseTiming = timing {
             drawable.addPresentedHandler { presented in
-                if var completed = baseTiming, let onPresented {
-                    let pNs = presented.presentedTime > 0
-                        ? UInt64((presented.presentedTime * 1_000_000_000.0).rounded())
-                        : tailDeskUptimeNs()
-                    completed.presentedNs = pNs
+                // A zero timestamp doesn't confirm presentation; don't turn
+                // a discarded drawable into a frame using the callback clock.
+                if presented.presentedTime > 0 {
+                    var completed = baseTiming
+                    completed.presentedNs = UInt64((presented.presentedTime * 1_000_000_000.0).rounded())
                     onPresented(completed)
                 }
-                onSlotFreed?()
             }
         }
         cmdBuf.present(drawable)
@@ -728,15 +727,20 @@ struct MetalVideoView: NSViewRepresentable {
     }
 }
 
-/// Dedicated lock-free latest-frame Metal render queue so slow UI ticks never stall video presentation.
+/// A single replaceable slot keeps Metal backpressure off the decoder thread.
 final class FrameRelay: @unchecked Sendable {
     private weak var view: MetalRemoteCanvasView?
     private let renderQueue = DispatchQueue(label: "com.taildesk.metal.render", qos: .userInteractive)
     private let lock = NSLock()
     private var pendingBuffer: CVPixelBuffer?
     private var pendingTiming: FrameStageTimestamps?
+    private var pendingCollector: BenchMetricsCollector?
     private var renderScheduled = false
-    var onFramePresented: (@Sendable (FrameStageTimestamps) -> Void)?
+    private var metrics: BenchMetricsCollector?
+
+    func measure(with collector: BenchMetricsCollector?) {
+        lock.withLock { metrics = collector }
+    }
 
     func attach(_ view: MetalRemoteCanvasView) {
         lock.lock()
@@ -747,8 +751,12 @@ final class FrameRelay: @unchecked Sendable {
     func render(_ pixelBuffer: CVPixelBuffer, timing: FrameStageTimestamps? = nil) {
         lock.lock()
         // Latest-frame-only slot: drop stale unrendered frame instead of piling up latency.
+        metrics?.recordDecoded(hasTiming: timing != nil)
         pendingBuffer = pixelBuffer
         pendingTiming = timing
+        // Keep warm-up frames out of the measured window even if Metal
+        // only acquires their drawable after collection starts.
+        pendingCollector = metrics
         let shouldSchedule = !renderScheduled
         renderScheduled = true
         lock.unlock()
@@ -760,24 +768,40 @@ final class FrameRelay: @unchecked Sendable {
     }
 
     private func drainLatest() {
-        while true {
-            lock.lock()
-            let pb = pendingBuffer
-            let timing = pendingTiming
-            pendingBuffer = nil
-            pendingTiming = nil
-            let target = view
-            let cb = onFramePresented
-            if pb == nil {
-                renderScheduled = false
-                lock.unlock()
-                return
-            }
-            lock.unlock()
+        while autoreleasepool(invoking: renderOne) {}
+    }
 
-            if let pb, let target {
-                target.display(pixelBuffer: pb, timing: timing, onPresented: cb)
-            }
+    private func renderOne() -> Bool {
+        lock.lock()
+        guard pendingBuffer != nil else {
+            renderScheduled = false
+            lock.unlock()
+            return false
         }
+        let target = view
+        lock.unlock()
+
+        let drawable = target?.acquireDrawable()
+        lock.lock()
+        // If the canvas was replaced while waiting, keep the slot intact
+        // for the next iteration. Never wait for Metal while holding lock.
+        guard target === view else { lock.unlock(); return true }
+        let pb = pendingBuffer
+        let timing = pendingTiming
+        let collector = pendingCollector
+        pendingCollector = nil
+        pendingBuffer = nil
+        pendingTiming = nil
+        lock.unlock()
+
+        if let pb, let target, let drawable {
+            let submitted = target.display(pixelBuffer: pb, drawable: drawable, timing: timing) { st in
+                collector?.recordPresented(st)
+            }
+            collector?.recordRender(hasView: true, submitted: submitted)
+        } else {
+            collector?.recordRender(hasView: target != nil, submitted: false)
+        }
+        return true
     }
 }

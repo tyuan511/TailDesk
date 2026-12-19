@@ -64,7 +64,7 @@ struct MainContentView: View {
                 }
             }
         }
-        .onChange(of: state.sessionOpenRequest) { _, req in
+        .onChange(of: state.sessionOpenRequest, initial: true) { _, req in
             if let req {
                 openWindow(id: "viewer", value: req.sessionID)
                 state.sessionOpenRequest = nil

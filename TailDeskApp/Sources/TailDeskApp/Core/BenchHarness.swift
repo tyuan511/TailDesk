@@ -96,19 +96,25 @@ final class FrameTraceRecorder: @unchecked Sendable {
     private init() {
         if let path = ProcessInfo.processInfo.environment["TAILDESK_TRACE"], !path.isEmpty {
             let resolved = path == "1" ? "/tmp/taildesk_trace.csv" : path
-            FileManager.default.createFile(atPath: resolved, contents: Data("t_ms,bytes,is_kf,is_droppable,dirty_ratio\n".utf8))
+            FileManager.default.createFile(atPath: resolved, contents: Data("t_ms,bytes,is_kf,is_droppable,dirty_ratio,capture_ms,hold_ms,encode_ms\n".utf8))
             handle = try? FileHandle(forWritingTo: URL(fileURLWithPath: resolved))
             _ = try? handle?.seekToEnd()
         }
     }
 
-    func record(bytes: Int, isKeyframe: Bool, isDroppable: Bool, dirtyRatio: Double) {
+    func record(bytes: Int, isKeyframe: Bool, isDroppable: Bool, dirtyRatio: Double,
+                displayNs: UInt64, arrivalNs: UInt64, startNs: UInt64, doneNs: UInt64) {
         lock.lock()
         guard let h = handle else { lock.unlock(); return }
         let now = tailDeskUptimeNs()
         if t0Ns == 0 { t0Ns = now }
         let tMs = Double(now &- t0Ns) / 1_000_000.0
-        let line = String(format: "%.2f,%d,%d,%d,%.4f\n", tMs, bytes, isKeyframe ? 1 : 0, isDroppable ? 1 : 0, dirtyRatio)
+        func delta(_ a: UInt64, _ b: UInt64) -> Double {
+            a > 0 && b >= a ? Double(b - a) / 1e6 : -1
+        }
+        let line = String(format: "%.2f,%d,%d,%d,%.4f,%.3f,%.3f,%.3f\n",
+                          tMs, bytes, isKeyframe ? 1 : 0, isDroppable ? 1 : 0, dirtyRatio,
+                          delta(displayNs, arrivalNs), delta(arrivalNs, startNs), delta(startNs, doneNs))
         try? h.write(contentsOf: Data(line.utf8))
         lock.unlock()
     }
@@ -119,21 +125,52 @@ final class BenchMetricsCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var glassToGlassMs: [Double] = []
     private var captureDeliverMs: [Double] = []
-    private var encodeStageMs: [Double] = []
     private var txDrainMs: [Double] = []
     private var netOneWayMs: [Double] = []
     private var decodeStageMs: [Double] = []
     private var presentWaitMs: [Double] = []
     private var interFrameMs: [Double] = []
+    private var firstPresentation: FrameStageTimestamps?
     private var lastPresentedNs: UInt64 = 0
+
+    // Keep cold-start timing separate from the steady-state distributions.
+    // All differences here use only receiver-side timestamps.
+    func firstFrameMetrics(since start: UInt64) -> [String: Double] {
+        guard let st = lock.withLock({ firstPresentation }), st.presentedNs >= start else { return [:] }
+        var values = ["connect_to_present_ms": Double(st.presentedNs - start) / 1e6]
+        if st.rxFirstNs >= start && st.rxLastNs >= st.rxFirstNs && st.presentedNs >= st.rxLastNs {
+            values["first_frame_receive_ms"] = Double(st.rxLastNs - st.rxFirstNs) / 1e6
+            values["first_frame_decode_present_ms"] = Double(st.presentedNs - st.rxLastNs) / 1e6
+        }
+        return values
+    }
     private var freezeCount: Int = 0
     private var totalFrames: Int = 0
-    private var recoveryIDRs: Int = 0
+    private var decoded = 0
+    private var committed = 0
+    private var missingView = 0
+    private var missingTiming = 0
+    private let startNs = tailDeskUptimeNs()
+
+    func recordDecoded(hasTiming: Bool) {
+        lock.withLock {
+            decoded += 1
+            if !hasTiming { missingTiming += 1 }
+        }
+    }
+
+    func recordRender(hasView: Bool, submitted: Bool) {
+        lock.withLock {
+            if !hasView { missingView += 1 }
+            if submitted { committed += 1 }
+        }
+    }
 
     func recordPresented(_ st: FrameStageTimestamps) {
         lock.lock()
         defer { lock.unlock() }
         totalFrames += 1
+        if firstPresentation == nil { firstPresentation = st }
         if lastPresentedNs > 0 && st.presentedNs > lastPresentedNs {
             let gapMs = Double(st.presentedNs - lastPresentedNs) / 1_000_000.0
             interFrameMs.append(gapMs)
@@ -154,19 +191,11 @@ final class BenchMetricsCollector: @unchecked Sendable {
         if let pres = ms(st.decodeDoneNs, st.presentedNs) { presentWaitMs.append(pres) }
     }
 
-    func recordEncodeMs(_ v: Double) {
-        lock.lock(); encodeStageMs.append(v); lock.unlock()
-    }
-
-    func recordRecoveryIDR() {
-        lock.lock(); recoveryIDRs += 1; lock.unlock()
-    }
-
     func summaryDict() -> [String: Any] {
         lock.lock()
+        let elapsed = Double(tailDeskUptimeNs() - startNs) / 1e9
         let g2g = glassToGlassMs.sorted()
         let capEnc = captureDeliverMs.sorted()
-        let enc = encodeStageMs.sorted()
         let tx = txDrainMs.sorted()
         let net = netOneWayMs.sorted()
         let dec = decodeStageMs.sorted()
@@ -174,7 +203,7 @@ final class BenchMetricsCollector: @unchecked Sendable {
         let gaps = interFrameMs.sorted()
         let freezes = freezeCount
         let frames = totalFrames
-        let idrs = recoveryIDRs
+        let counts = (decoded, committed, missingView, missingTiming)
         lock.unlock()
 
         func pct(_ a: [Double], _ p: Double) -> Double {
@@ -185,13 +214,21 @@ final class BenchMetricsCollector: @unchecked Sendable {
 
         return [
             "frames": frames,
+            "measured_seconds": elapsed,
+            "presented_fps": (Double(frames) / max(0.001, elapsed) * 100).rounded() / 100,
+            "decoded_frames": counts.0,
+            "metal_submissions": counts.1,
+            "missing_view": counts.2,
+            "missing_timing": counts.3,
             "freezes_gt_100ms": freezes,
-            "recovery_idrs": idrs,
+            // These aren't carried in the current timing prefix. Zero would
+            // incorrectly imply the receiver measured both.
+            "recovery_idrs": NSNull(),
             "g2g_p50_ms": pct(g2g, 0.50),
             "g2g_p95_ms": pct(g2g, 0.95),
             "g2g_p99_ms": pct(g2g, 0.99),
             "capture_plus_encode_p50_ms": pct(capEnc, 0.50),
-            "encode_p50_ms": pct(enc, 0.50),
+            "encode_p50_ms": NSNull(),
             "tx_drain_p50_ms": pct(tx, 0.50),
             "tx_drain_p95_ms": pct(tx, 0.95),
             "net_oneway_p50_ms": pct(net, 0.50),
@@ -215,7 +252,7 @@ enum BenchSceneKind: String, CaseIterable {
 final class BenchSceneView: NSView {
     let scene: BenchSceneKind
     private var tick: Int = 0
-    private var timer: Timer?
+    private var link: CADisplayLink?
 
     private static let sampleCodeLines: [String] = [
         "import CryptoKit",
@@ -241,21 +278,29 @@ final class BenchSceneView: NSView {
         self.scene = scene
         super.init(frame: frame)
         wantsLayer = true
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.tick &+= 1
-                self.needsDisplay = true
-            }
-        }
+    }
+
+    func start(on screen: NSScreen) {
+        stop()
+        // Generate a new scene on each display refresh, not a free-running 60 Hz timer.
+        let link = screen.displayLink(target: self, selector: #selector(advance))
+        let hz = Float(min(120, max(1, screen.maximumFramesPerSecond)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    @objc private func advance() {
+        tick &+= 1
+        needsDisplay = true
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        link?.invalidate()
+        link = nil
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -353,10 +398,14 @@ final class BenchSceneWindowController {
             defer: false
         )
         win.title = "TailDesk Bench Scene (\(scene.rawValue))"
+        // Keep part of the source visible behind the offset bench viewer;
+        // AppKit can throttle drawing when other apps completely cover it.
+        win.level = .floating
         win.isReleasedWhenClosed = false
         let view = BenchSceneView(frame: NSRect(origin: .zero, size: rect.size), scene: scene)
         win.contentView = view
         win.orderFrontRegardless()
+        if let screen = win.screen ?? NSScreen.main { view.start(on: screen) }
         self.window = win
         self.sceneView = view
         return CGWindowID(win.windowNumber)

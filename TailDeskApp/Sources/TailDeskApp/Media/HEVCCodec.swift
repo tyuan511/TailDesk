@@ -66,6 +66,9 @@ final class HEVCEncoder: @unchecked Sendable {
     private var congestionTightCap = false
     private var dynamicStaticMode = false
     private var lastQualitySwitchNs: UInt64 = 0
+    private var warmedUp = false
+    private var warmupPtsUs: UInt64?
+    private let warmupSem = DispatchSemaphore(value: 0)
     // Only submission/configuration take sessionLock. VideoToolbox can wait for
     // its output callback during ANY session call, including SetProperty.
     // Never acquire sessionLock from that callback or from TailLink's I/O loop.
@@ -89,7 +92,8 @@ final class HEVCEncoder: @unchecked Sendable {
 
     var probedCapabilities: HEVCProbe.Capabilities { capabilities }
 
-    func configure(width: Int32, height: Int32, config: QualityConfig, captureFPS: UInt32) {
+    @discardableResult
+    func configure(width: Int32, height: Int32, config: QualityConfig, captureFPS: UInt32) -> Bool {
         let target10 = config.prefer10bit && capabilities.supports10Bit
         // ScreenCaptureEngine outputs bi-planar 4:2:0 (NV12 / P010); keep encoder strictly 4:2:0 to avoid 4:4:4 chroma corruption.
         let target444 = false
@@ -108,11 +112,67 @@ final class HEVCEncoder: @unchecked Sendable {
             self.height = newH
             self.use10Bit = target10
             self.use444 = target444
+            self.warmedUp = false
             if let old = oldSession { VTCompressionSessionInvalidate(old) }
-            outputLock.withLock { lastEncodeStartNs.removeAll(keepingCapacity: true) }
+            outputLock.withLock {
+                lastEncodeStartNs.removeAll(keepingCapacity: true)
+                warmupPtsUs = nil
+            }
             createSessionLocked()
+            return true
         } else {
             applyDynamicPropertiesLocked()
+            return false
+        }
+    }
+
+    /// Pre-creates the hardware HEVC session and runs one silent dummy frame so
+    /// Apple Silicon's video encoder pipeline is hot before a client connects.
+    func prewarm(width: Int32, height: Int32, config: QualityConfig, captureFPS: UInt32) {
+        configure(width: width, height: height, config: config, captureFPS: captureFPS)
+        sessionLock.lock()
+        guard let s = session, !warmedUp else {
+            sessionLock.unlock()
+            return
+        }
+        let w = Int(self.width)
+        let h = Int(self.height)
+        let pf: OSType = self.use10Bit
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:]]
+        guard CVPixelBufferCreate(nil, w, h, pf, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+              let dummy = pb else {
+            sessionLock.unlock()
+            return
+        }
+        let mat = self.use10Bit ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        CVBufferSetAttachment(dummy, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(dummy, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(dummy, kCVImageBufferYCbCrMatrixKey, mat, .shouldPropagate)
+
+        let warmPts = CMTime(value: 1, timescale: 1_000_000)
+        outputLock.withLock { warmupPtsUs = 1 }
+        let ref = Unmanaged.passUnretained(self).toOpaque()
+        let rc = VTCompressionSessionEncodeFrame(
+            s,
+            imageBuffer: dummy,
+            presentationTimeStamp: warmPts,
+            duration: .invalid,
+            frameProperties: [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary,
+            sourceFrameRefcon: ref,
+            infoFlagsOut: nil
+        )
+        sessionLock.unlock()
+        if rc == noErr {
+            _ = warmupSem.wait(timeout: .now() + 0.5)
+            sessionLock.lock()
+            warmedUp = true
+            sessionLock.unlock()
+            requestKeyframe()
+        } else {
+            outputLock.withLock { warmupPtsUs = nil }
         }
     }
 
@@ -229,9 +289,13 @@ final class HEVCEncoder: @unchecked Sendable {
         defer { sessionLock.unlock() }
         if let old = session {
             session = nil
+            warmedUp = false
             VTCompressionSessionInvalidate(old)
         }
-        outputLock.withLock { lastEncodeStartNs.removeAll(keepingCapacity: true) }
+        outputLock.withLock {
+            lastEncodeStartNs.removeAll(keepingCapacity: true)
+            warmupPtsUs = nil
+        }
         controlLock.withLock {
             pendingRate = nil
             lastAckedLTRToken = 0
@@ -293,6 +357,7 @@ final class HEVCEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowTemporalCompression, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         // Long GOP (10s) avoids periodic IDR Wi-Fi bursts; PLI triggers instant IDR on loss.
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (currentFps * 10) as CFNumber)
@@ -345,7 +410,11 @@ final class HEVCEncoder: @unchecked Sendable {
         let limits: [CFNumber] = [peakBytesPerWindow as CFNumber, windowSec as CFNumber]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
         if rateOnly { return }
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: currentFps as CFNumber)
+        // Hint >= 120 FPS to Apple Silicon AVE so power management does not clock down
+        // to half speed (~15ms vs ~7.3ms) after ~3s of 60Hz streaming. VideoToolbox still
+        // rate-controls against real PTS timestamps and keeps BaseLayerFrameRate = actualFps / 2.
+        let clockHintFps = max(Int32(120), currentFps)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: clockHintFps as CFNumber)
         let baseFps = Double(max(15, currentFps / 2))
         _ = VTSessionSetProperty(s, key: kVTCompressionPropertyKey_BaseLayerFrameRate, value: baseFps as CFNumber)
         let q: Double = (dynamicStaticMode && staticSharp) ? 0.92 : (staticSharp ? 0.84 : 0.72)
@@ -372,6 +441,17 @@ final class HEVCEncoder: @unchecked Sendable {
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
         let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
+        let isWarmFrame: Bool = outputLock.withLock {
+            if let wp = warmupPtsUs, wp == ptsUs {
+                warmupPtsUs = nil
+                return true
+            }
+            return false
+        }
+        if isWarmFrame {
+            warmupSem.signal()
+            return
+        }
         let encDoneNs = tailDeskUptimeNs()
         var encodeMs = 0.0
         var displayNs: UInt64 = encDoneNs
@@ -460,6 +540,49 @@ final class HEVCDecoder: @unchecked Sendable {
     // A token asks for an acknowledgement; it does not identify a clean refresh.
     private var awaitingCleanRefresh = false
     private var recoveryWaitStartNs: UInt64 = 0
+
+    /// Spins up `VTDecoderXPCService` once off the connect critical path so the first
+    /// received IDR does not pay a ~25ms cold hardware decoder initialization penalty.
+    static func prewarmDriver() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var pb: CVPixelBuffer?
+            guard CVPixelBufferCreate(nil, 128, 128, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb) == kCVReturnSuccess,
+                  let dummy = pb else { return }
+            let sem = DispatchSemaphore(value: 0)
+            final class WarmBox: @unchecked Sendable { var desc: CMVideoFormatDescription?; let sem: DispatchSemaphore; init(_ s: DispatchSemaphore) { self.sem = s } }
+            let box = WarmBox(sem)
+            var enc: VTCompressionSession?
+            let cb: VTCompressionOutputCallback = { _, ref, status, _, sb in
+                guard let ref else { return }
+                let b = Unmanaged<WarmBox>.fromOpaque(ref).takeUnretainedValue()
+                if status == noErr, let sb { b.desc = CMSampleBufferGetFormatDescription(sb) }
+                b.sem.signal()
+            }
+            guard VTCompressionSessionCreate(
+                allocator: nil, width: 128, height: 128, codecType: kCMVideoCodecType_HEVC,
+                encoderSpecification: [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+                imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: cb, refcon: nil, compressionSessionOut: &enc
+            ) == noErr, let encSess = enc else { return }
+            let ref = Unmanaged.passUnretained(box).toOpaque()
+            let rc = VTCompressionSessionEncodeFrame(encSess, imageBuffer: dummy, presentationTimeStamp: .zero, duration: .invalid, frameProperties: [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary, sourceFrameRefcon: ref, infoFlagsOut: nil)
+            if rc == noErr { _ = sem.wait(timeout: .now() + 0.5) }
+            VTCompressionSessionInvalidate(encSess)
+            guard let desc = box.desc else { return }
+            var dec: VTDecompressionSession?
+            let dst: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferMetalCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            ]
+            if VTDecompressionSessionCreate(
+                allocator: nil, formatDescription: desc,
+                decoderSpecification: [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true] as CFDictionary,
+                imageBufferAttributes: dst as CFDictionary, outputCallback: nil, decompressionSessionOut: &dec
+            ) == noErr, let decSess = dec {
+                VTDecompressionSessionInvalidate(decSess)
+            }
+        }
+    }
 
     func enterRecoveryWait() {
         lock.lock()
@@ -735,8 +858,10 @@ final class HEVCDecoder: @unchecked Sendable {
             imageBufferAttributes: dstAttrs as CFDictionary,
             outputCallback: &cb,
             decompressionSessionOut: &newSess
-        ) == noErr {
-            session = newSess
+        ) == noErr, let s = newSess {
+            VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
+            session = s
         }
     }
 }

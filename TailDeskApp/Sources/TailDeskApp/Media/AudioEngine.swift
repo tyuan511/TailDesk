@@ -223,16 +223,17 @@ enum AudioPCMCodec {
 /// Low-latency stereo audio player supporting both `AAC-ELD` (`"AELD"` magic) and legacy raw `PCM16`,
 /// equipped with an adaptive 20–60ms Jitter Buffer and smooth cosine fade-out PLC on Wi-Fi stalls.
 final class AudioPlayerEngine: @unchecked Sendable {
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private lazy var engine = AVAudioEngine()
+    private lazy var player = AVAudioPlayerNode()
     private let format = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
         sampleRate: AudioPCMCodec.sampleRate,
         channels: AudioPCMCodec.channels,
         interleaved: false
     )!
-    private let aacFmt: AVAudioFormat?
-    private let aacDecoder: AVAudioConverter?
+    private var aacFmt: AVAudioFormat?
+    private var aacDecoder: AVAudioConverter?
+    private var aacInitialized = false
     private let queue = DispatchQueue(label: "com.taildesk.audio.play", qos: .userInteractive)
     private var started = false
     private var queuedBuffers = 0
@@ -245,7 +246,11 @@ final class AudioPlayerEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var muted = false
 
-    init() {
+    init() {}
+
+    private func ensureAACDecoderLocked() {
+        guard !aacInitialized else { return }
+        aacInitialized = true
         var asbd = AudioStreamBasicDescription(
             mSampleRate: AudioPCMCodec.sampleRate,
             mFormatID: kAudioFormatMPEG4AAC_ELD,
@@ -261,8 +266,6 @@ final class AudioPlayerEngine: @unchecked Sendable {
         self.aacFmt = aac
         if let aac {
             self.aacDecoder = AVAudioConverter(from: aac, to: self.format)
-        } else {
-            self.aacDecoder = nil
         }
     }
 
@@ -347,6 +350,7 @@ final class AudioPlayerEngine: @unchecked Sendable {
             data[data.startIndex + 1] == kAudioMagicAELD[1] &&
             data[data.startIndex + 2] == kAudioMagicAELD[2] &&
             data[data.startIndex + 3] == kAudioMagicAELD[3] {
+            ensureAACDecoderLocked()
             guard let aacFmt, let dec = aacDecoder else { return nil }
             let payloadLen = data.count - 4
             let compBuf = AVAudioCompressedBuffer(format: aacFmt, packetCapacity: 1, maximumPacketSize: max(512, payloadLen))

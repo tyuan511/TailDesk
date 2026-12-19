@@ -199,6 +199,8 @@ final class AppState {
         codecStatus.supports444 = caps.supports444
         codecStatus.supports10Bit = caps.supports10Bit
         codecStatus.hardwareAccelerated = caps.supportsHEVC
+        MetalSharedResources.prewarm()
+        HEVCDecoder.prewarmDriver()
 
         let prefs = PreferencesStore.load()
         isRestoringPreferences = true
@@ -343,6 +345,9 @@ final class AppState {
                 self.sessionMessage = msg
                 self.appendLog("[\(state)] \(msg)")
                 if state == "connected" {
+                    if self.isHostRoleActive {
+                        self.startHostCaptureIfNeeded()
+                    }
                     self.reconnectTask?.cancel()
                     self.isReconnecting = false
                     self.reconnectAttempt = 0
@@ -351,7 +356,6 @@ final class AppState {
                         self.clipboardSync.start()
                     }
                     if self.isHostRoleActive {
-                        self.startHostCaptureIfNeeded()
                         if self.hostHideCursor {
                             self.cursorMonitor.start()
                         }
@@ -384,7 +388,11 @@ final class AppState {
                         self.injector.releaseAll()
                         self.captureTask?.cancel()
                         self.resetDynamicScale()
-                        self.encoder.invalidate()
+                        if !self.isHosting {
+                            self.encoder.invalidate()
+                        } else {
+                            self.encoder.requestKeyframe()
+                        }
                         await self.capture.stop()
                         if self.autoLockOnDisconnect {
                             PrivacyShield.lockHostScreen()
@@ -835,6 +843,7 @@ final class AppState {
                 pinRequired: !hostPin.isEmpty
             )
             appendLog(L10n.t("Host service listening on :\(actualPort)", "被控服务已启动，监听 :\(actualPort)"))
+            prewarmHostPipeline()
         case .failure(let err):
             isHosting = false
             isHostRoleActive = false
@@ -937,16 +946,35 @@ final class AppState {
         }
     }
 
+    private func prewarmHostPipeline() {
+        let displayID = hostActiveDisplayID
+        let cfg = qualityConfig
+        let targetWID = benchWindowID
+        Task { [weak self] in
+            guard let self else { return }
+            if let dims = await self.capture.prewarm(displayID: displayID, config: cfg, targetWindowID: targetWID) {
+                let enc = self.encoder
+                await Task.detached(priority: .userInitiated) {
+                    enc.prewarm(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
+                }.value
+            }
+        }
+    }
+
     private func startHostCaptureIfNeeded() {
         captureTask?.cancel()
         resetDynamicScale()
         let displayID = hostActiveDisplayID
         let cfg = qualityConfig
         let hideCursor = hostHideCursor
+        let tConnect = tailDeskUptimeNs()
         captureTask = Task {
             do {
-                await refreshLocalDisplays()
+                if hostDisplays.isEmpty {
+                    await refreshLocalDisplays()
+                }
                 let use10 = cfg.prefer10bit && codecStatus.supports10Bit
+                encoder.requestKeyframe()
                 let dims = try await capture.start(
                     displayID: displayID,
                     config: cfg,
@@ -960,8 +988,14 @@ final class AppState {
                     return
                 }
                 injector.activeDisplayID = displayID
-                encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
-                encoder.requestKeyframe()
+                let recreated = encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
+                if recreated {
+                    encoder.requestKeyframe()
+                }
+                if ProcessInfo.processInfo.environment["TAILDESK_STAGE_TIMING"] == "1" {
+                    let ms = Double(tailDeskUptimeNs() - tConnect) / 1e6
+                    FileHandle.standardError.write(Data(String(format: "[startup] host_capture_ready=%.1fms (recreated=%@)\n", ms, recreated ? "yes" : "no").utf8))
+                }
                 let modeLabel = cfg.hidpi ? "HiDPI" : "1x"
                 appendLog(L10n.t("Capturing display \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), stereo audio)", "开始采集显示器 \(displayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), 立体声音频)"))
                 sendDisplaysToClient()

@@ -206,9 +206,14 @@ final class RemoteSession: Identifiable {
         let host = machine.host
         let port = machine.port
         let pin = machine.pin
+        let tHttp0 = tailDeskUptimeNs()
         let res = await Task.detached { [bridge] in
             bridge.connectClient(host: host, port: port, pin: pin)
         }.value
+        if ProcessInfo.processInfo.environment["TAILDESK_STAGE_TIMING"] == "1" {
+            let ms = Double(tailDeskUptimeNs() - tHttp0) / 1e6
+            FileHandle.standardError.write(Data(String(format: "[startup] client_connect_http=%.1fms\n", ms).utf8))
+        }
 
         guard !userInitiatedDisconnect, !isClosed else {
             return .success(())

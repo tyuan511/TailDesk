@@ -7,6 +7,139 @@ import SwiftUI
 
 /// Zero-copy Metal renderer supporting native NV12 (8-bit) and P010 (10-bit) bi-planar YUV
 /// directly from VideoToolbox IOSurfaces on a dedicated `.userInteractive` render queue.
+/// Shared Metal device, command queue, compiled YUV/BGRA pipelines, and sampler.
+/// Compiled once off the critical path so opening a viewer window never stalls on MSL compilation.
+final class MetalSharedResources: @unchecked Sendable {
+    static let shared = MetalSharedResources()
+
+    let device: MTLDevice?
+    let commandQueue: MTLCommandQueue?
+    let yuvPipeline: MTLRenderPipelineState?
+    let bgraPipeline: MTLRenderPipelineState?
+    let samplerState: MTLSamplerState?
+
+    static func prewarm() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = MetalSharedResources.shared
+        }
+    }
+
+    private init() {
+        let dev = MTLCreateSystemDefaultDevice()
+        self.device = dev
+        self.commandQueue = dev?.makeCommandQueue()
+        guard let dev else {
+            self.yuvPipeline = nil
+            self.bgraPipeline = nil
+            self.samplerState = nil
+            return
+        }
+
+        let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VertexOut {
+            float4 position [[position]];
+            float2 uv;
+        };
+        vertex VertexOut vs_main(uint vid [[vertex_id]], constant float2 *scale [[buffer(0)]]) {
+            const float2 positions[4] = {
+                float2(-1.0, -1.0),
+                float2( 1.0, -1.0),
+                float2(-1.0,  1.0),
+                float2( 1.0,  1.0)
+            };
+            const float2 uvs[4] = {
+                float2(0.0, 1.0),
+                float2(1.0, 1.0),
+                float2(0.0, 0.0),
+                float2(1.0, 0.0)
+            };
+            VertexOut out;
+            out.position = float4(positions[vid] * (*scale), 0.0, 1.0);
+            out.uv = uvs[vid];
+            return out;
+        }
+        // Zero-copy BT.709 / BT.601 bi-planar YUV (NV12 / P010) -> RGB on GPU.
+        // flags: bit 0 = fullRange, bit 1 = bt601, bit 2 = 10-bit (P010)
+        fragment float4 fs_yuv(
+            VertexOut in [[stage_in]],
+            texture2d<float> yTex [[texture(0)]],
+            texture2d<float> uvTex [[texture(1)]],
+            sampler samp [[sampler(0)]],
+            constant uint *flags [[buffer(0)]]
+        ) {
+            float y = yTex.sample(samp, in.uv).r;
+            bool fullRange = ((*flags) & 1u) != 0u;
+            bool isBT601 = ((*flags) & 2u) != 0u;
+            bool is10Bit = ((*flags) & 4u) != 0u;
+            float uvMid = is10Bit ? (32768.0 / 65535.0) : (128.0 / 255.0);
+            float2 uv = uvTex.sample(samp, in.uv).rg - uvMid;
+            float r, g, b;
+            if (fullRange) {
+                y = clamp(y, 0.0, 1.0);
+                if (isBT601) {
+                    r = y + 1.402000 * uv.y;
+                    g = y - 0.344136 * uv.x - 0.714136 * uv.y;
+                    b = y + 1.772000 * uv.x;
+                } else {
+                    r = y + 1.574800 * uv.y;
+                    g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+                    b = y + 1.855600 * uv.x;
+                }
+            } else {
+                float yMin = is10Bit ? (4096.0 / 65535.0) : (16.0 / 255.0);
+                float yScale = is10Bit ? (65535.0 / 56064.0) : (255.0 / 219.0);
+                y = clamp((y - yMin) * yScale, 0.0, 1.0);
+                if (isBT601) {
+                    r = y + 1.596027 * uv.y;
+                    g = y - 0.391762 * uv.x - 0.812968 * uv.y;
+                    b = y + 2.017232 * uv.x;
+                } else {
+                    r = y + 1.792741 * uv.y;
+                    g = y - 0.213249 * uv.x - 0.532909 * uv.y;
+                    b = y + 2.112402 * uv.x;
+                }
+            }
+            return float4(saturate(float3(r, g, b)), 1.0);
+        }
+        fragment float4 fs_bgra(
+            VertexOut in [[stage_in]],
+            texture2d<float> tex [[texture(0)]],
+            sampler samp [[sampler(0)]]
+        ) {
+            return tex.sample(samp, in.uv);
+        }
+        """
+        var yuv: MTLRenderPipelineState?
+        var bgra: MTLRenderPipelineState?
+        if let lib = try? dev.makeLibrary(source: shaderSource, options: nil),
+           let vs = lib.makeFunction(name: "vs_main") {
+            if let fsYuv = lib.makeFunction(name: "fs_yuv") {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vs
+                desc.fragmentFunction = fsYuv
+                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+                yuv = try? dev.makeRenderPipelineState(descriptor: desc)
+            }
+            if let fsBgra = lib.makeFunction(name: "fs_bgra") {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vs
+                desc.fragmentFunction = fsBgra
+                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+                bgra = try? dev.makeRenderPipelineState(descriptor: desc)
+            }
+        }
+        self.yuvPipeline = yuv
+        self.bgraPipeline = bgra
+
+        let sampDesc = MTLSamplerDescriptor()
+        sampDesc.minFilter = .linear
+        sampDesc.magFilter = .linear
+        self.samplerState = dev.makeSamplerState(descriptor: sampDesc)
+    }
+}
+
 private struct SendableTextureHold: @unchecked Sendable {
     let textures: [CVMetalTexture]
 }
@@ -83,8 +216,12 @@ final class MetalRemoteCanvasView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     override init(frame frameRect: NSRect) {
-        self.device = MTLCreateSystemDefaultDevice()
-        self.commandQueue = device?.makeCommandQueue()
+        let shared = MetalSharedResources.shared
+        self.device = shared.device
+        self.commandQueue = shared.commandQueue
+        self.yuvPipeline = shared.yuvPipeline
+        self.bgraPipeline = shared.bgraPipeline
+        self.samplerState = shared.samplerState
         super.init(frame: frameRect)
         wantsLayer = true
         layer = metalLayer
@@ -217,105 +354,6 @@ final class MetalRemoteCanvasView: NSView {
         metalLayer.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 1).cgColor
 
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
-
-        let shaderSource = """
-        #include <metal_stdlib>
-        using namespace metal;
-        struct VertexOut {
-            float4 position [[position]];
-            float2 uv;
-        };
-        vertex VertexOut vs_main(uint vid [[vertex_id]], constant float2 *scale [[buffer(0)]]) {
-            const float2 positions[4] = {
-                float2(-1.0, -1.0),
-                float2( 1.0, -1.0),
-                float2(-1.0,  1.0),
-                float2( 1.0,  1.0)
-            };
-            const float2 uvs[4] = {
-                float2(0.0, 1.0),
-                float2(1.0, 1.0),
-                float2(0.0, 0.0),
-                float2(1.0, 0.0)
-            };
-            VertexOut out;
-            out.position = float4(positions[vid] * (*scale), 0.0, 1.0);
-            out.uv = uvs[vid];
-            return out;
-        }
-        // Zero-copy BT.709 / BT.601 bi-planar YUV (NV12 / P010) -> RGB on GPU.
-        // flags: bit 0 = fullRange, bit 1 = bt601, bit 2 = 10-bit (P010)
-        fragment float4 fs_yuv(
-            VertexOut in [[stage_in]],
-            texture2d<float> yTex [[texture(0)]],
-            texture2d<float> uvTex [[texture(1)]],
-            sampler samp [[sampler(0)]],
-            constant uint *flags [[buffer(0)]]
-        ) {
-            float y = yTex.sample(samp, in.uv).r;
-            bool fullRange = ((*flags) & 1u) != 0u;
-            bool isBT601 = ((*flags) & 2u) != 0u;
-            bool is10Bit = ((*flags) & 4u) != 0u;
-            float uvMid = is10Bit ? (32768.0 / 65535.0) : (128.0 / 255.0);
-            float2 uv = uvTex.sample(samp, in.uv).rg - uvMid;
-            float r, g, b;
-            if (fullRange) {
-                y = clamp(y, 0.0, 1.0);
-                if (isBT601) {
-                    r = y + 1.402000 * uv.y;
-                    g = y - 0.344136 * uv.x - 0.714136 * uv.y;
-                    b = y + 1.772000 * uv.x;
-                } else {
-                    r = y + 1.574800 * uv.y;
-                    g = y - 0.187324 * uv.x - 0.468124 * uv.y;
-                    b = y + 1.855600 * uv.x;
-                }
-            } else {
-                float yMin = is10Bit ? (4096.0 / 65535.0) : (16.0 / 255.0);
-                float yScale = is10Bit ? (65535.0 / 56064.0) : (255.0 / 219.0);
-                y = clamp((y - yMin) * yScale, 0.0, 1.0);
-                if (isBT601) {
-                    r = y + 1.596027 * uv.y;
-                    g = y - 0.391762 * uv.x - 0.812968 * uv.y;
-                    b = y + 2.017232 * uv.x;
-                } else {
-                    r = y + 1.792741 * uv.y;
-                    g = y - 0.213249 * uv.x - 0.532909 * uv.y;
-                    b = y + 2.112402 * uv.x;
-                }
-            }
-            return float4(saturate(float3(r, g, b)), 1.0);
-        }
-        fragment float4 fs_bgra(
-            VertexOut in [[stage_in]],
-            texture2d<float> tex [[texture(0)]],
-            sampler samp [[sampler(0)]]
-        ) {
-            return tex.sample(samp, in.uv);
-        }
-        """
-        if let lib = try? device.makeLibrary(source: shaderSource, options: nil),
-           let vs = lib.makeFunction(name: "vs_main") {
-            if let fsYuv = lib.makeFunction(name: "fs_yuv") {
-                let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = vs
-                desc.fragmentFunction = fsYuv
-                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-                yuvPipeline = try? device.makeRenderPipelineState(descriptor: desc)
-            }
-            if let fsBgra = lib.makeFunction(name: "fs_bgra") {
-                let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = vs
-                desc.fragmentFunction = fsBgra
-                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-                bgraPipeline = try? device.makeRenderPipelineState(descriptor: desc)
-            }
-        }
-
-        let sampDesc = MTLSamplerDescriptor()
-        sampDesc.minFilter = .linear
-        sampDesc.magFilter = .linear
-        samplerState = device.makeSamplerState(descriptor: sampDesc)
     }
 
     override func layout() {

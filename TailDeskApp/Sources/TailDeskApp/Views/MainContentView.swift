@@ -6,12 +6,14 @@ struct MainContentView: View {
     @Bindable var state: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var showAddSheet = false
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
         let _ = AppLanguageObserver.shared.language
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
                 .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 230)
+                .toolbar(removing: .sidebarToggle)
         } detail: {
             ZStack {
                 LiquidAmbientBackground()
@@ -32,6 +34,17 @@ struct MainContentView: View {
                 }
             }
             .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+                        }
+                    } label: {
+                        HugeIconView(.sidebarLeft, size: 15)
+                    }
+                    .help(L10n.t("Toggle Sidebar", "切换侧边栏"))
+                }
+
                 if state.selectedSection == .devices {
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button {

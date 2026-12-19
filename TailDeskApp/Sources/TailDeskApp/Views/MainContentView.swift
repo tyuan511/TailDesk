@@ -4,58 +4,66 @@ import UniformTypeIdentifiers
 
 struct MainContentView: View {
     @Bindable var state: AppState
+    @Environment(\.openWindow) private var openWindow
     @State private var showAddSheet = false
 
     var body: some View {
-        Group {
-            if state.isViewingRemote {
-                RemoteViewerView(state: state)
-            } else {
-                NavigationSplitView {
-                    sidebar
-                        .navigationSplitViewColumnWidth(min: 200, ideal: 224, max: 260)
-                } detail: {
-                    ZStack {
-                        LiquidAmbientBackground()
-                        detailContent
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    }
-                    .toolbar {
-                        ToolbarItemGroup(placement: .primaryAction) {
-                            if state.selectedSection == .machines {
-                                Button {
-                                    Task { await state.refreshTailscaleAndProbes() }
-                                } label: {
-                                    Label("刷新", systemImage: "arrow.clockwise")
-                                }
-                                Button {
-                                    showAddSheet = true
-                                } label: {
-                                    Label("添加机器", systemImage: "plus")
-                                }
-                            }
-                            Button {
-                                state.toggleHosting()
-                            } label: {
-                                Label(
-                                    state.isHosting ? "停止被控" : "开启被控",
-                                    systemImage: state.isHosting ? "stop.circle.fill" : "antenna.radiowaves.left.and.right"
-                                )
-                            }
-                            .tint(state.isHosting ? .red : .accentColor)
+        NavigationSplitView {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 230)
+        } detail: {
+            ZStack {
+                LiquidAmbientBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        switch state.selectedSection {
+                        case .devices:
+                            devicesSection
+                        case .files:
+                            filesSection
+                        case .settings:
+                            SettingsView(state: state)
                         }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: state.selectedSection == .settings ? 680 : 920, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .toolbar {
+                if state.selectedSection == .devices {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            Task { await state.refreshTailscaleAndProbes() }
+                        } label: {
+                            Label("刷新", systemImage: "arrow.clockwise")
+                        }
+                        .help("重新扫描局域网与 Tailscale")
+
+                        Button {
+                            showAddSheet = true
+                        } label: {
+                            Label("添加", systemImage: "plus")
+                        }
+                        .help("手动添加设备")
                     }
                 }
             }
         }
+        .onChange(of: state.sessionOpenRequest) { _, req in
+            if let req {
+                openWindow(id: "viewer", value: req.sessionID)
+                state.sessionOpenRequest = nil
+            }
+        }
         .sheet(isPresented: $showAddSheet) {
-            MachineFormSheet(title: "添加远程机器") { name, host, port, pin, notes in
+            MachineFormSheet(title: "手动添加设备") { name, host, port, pin, notes in
                 state.addMachine(name: name, host: host, port: port, pin: pin, notes: notes)
             }
         }
         .sheet(item: $state.editingMachine) { machine in
             MachineFormSheet(
-                title: "编辑远程机器",
+                title: "编辑设备",
                 initialName: machine.name,
                 initialHost: machine.host,
                 initialPort: machine.port,
@@ -85,7 +93,7 @@ struct MainContentView: View {
             )
         }
         .overlay(alignment: .bottom) {
-            if let err = state.errorBanner, !state.isViewingRemote {
+            if let err = state.errorBanner {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
@@ -100,9 +108,19 @@ struct MainContentView: View {
                 .glassEffect(.regular, in: Capsule())
                 .padding(.bottom, 18)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let toast = state.transientToast {
+                Text(toast)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassEffect(.regular, in: Capsule())
+                    .padding(.bottom, 18)
+                    .transition(.opacity)
             }
         }
     }
+
+    // MARK: - Sidebar (Clean 3-item NavigationSplitView)
 
     private var sidebar: some View {
         List(SidebarSection.allCases, selection: $state.selectedSection) { section in
@@ -112,13 +130,27 @@ struct MainContentView: View {
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     StatusDot(active: state.isHosting, color: state.sessionState == "connected" ? .green : .cyan)
-                    Text(state.isHosting ? (state.sessionState == "connected" ? "正在被控中" : "等待远端连接") : "本地就绪")
+                    Text(state.isHosting ? (state.sessionState == "connected" ? "正在被控中" : "已就绪") : "服务未启动")
                         .font(.caption.weight(.medium))
+                    Spacer()
+                    if state.isHosting, let ip = state.localInfo.ips.first {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString("\(ip):\(state.hostPort)", forType: .string)
+                            state.showToast("已复制本机地址")
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .help("复制本机地址")
+                    }
                 }
-                if let ip = state.localInfo.ips.first {
-                    Text("\(state.localInfo.hostname) · \(ip)")
+                if state.isHosting, let ip = state.localInfo.ips.first {
+                    Text("\(ip):\(String(state.hostPort))")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -131,477 +163,148 @@ struct MainContentView: View {
         }
     }
 
-    @ViewBuilder
-    private var detailContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                switch state.selectedSection {
-                case .machines:
-                    machinesSection
-                case .host:
-                    hostSection
-                case .quality:
-                    qualitySection
-                case .files:
-                    filesSection
-                case .diagnostics:
-                    diagnosticsSection
-                }
-            }
-            .padding(24)
-        }
-    }
+    // MARK: - 1. 设备 (Auto-discovered TailDesk Macs only)
 
-    // MARK: - 1. 远程机器管理
-
-    private var machinesSection: some View {
+    private var devicesSection: some View {
         VStack(alignment: .leading, spacing: 18) {
-            header(
-                title: "远程机器",
-                subtitle: "WebRTC + Rust 内核 · 硬件 HEVC 低延迟直连 Tailscale"
-            )
-
-            if state.machines.isEmpty {
-                GlassCard {
-                    GlassCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("无人值守与常驻")
-                        .font(.headline)
-                    HStack(spacing: 24) {
-                        Toggle("启动后自动开启被控", isOn: $state.autoStartHost)
-                        Toggle("被控期间防休眠", isOn: $state.preventSleepWhileHosting)
-                        Toggle(
-                            "开机自启动",
-                            isOn: Binding(
-                                get: { state.launchAtLogin },
-                                set: { state.setLaunchAtLogin($0) }
-                            )
-                        )
-                    }
-                    .toggleStyle(.switch)
-                    Text("关闭主窗口后 TailDesk 仍会常驻右上角菜单栏，保持被控服务可用。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            HStack(spacing: 16) {
-                        Image(systemName: "desktopcomputer.and.macbook")
-                            .font(.largeTitle)
-                            .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("还没有保存的远程机器")
-                                .font(.headline)
-                            Text("点击右上角「+」手动添加 IP，或从下方 Tailscale 设备一键导入。")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
+            if state.isHosting && state.sessionState == "connected" {
+                GlassCard(cornerRadius: 20, padding: 18) {
+                    HStack(spacing: 14) {
+                        ZStack {
+                            Circle()
+                                .fill(.green.opacity(0.16))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: "desktopcomputer.and.arrow.down")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.green)
                         }
-                        Spacer()
-                        Button("添加机器") { showAddSheet = true }
-                            .buttonStyle(.glassProminent)
-                    }
-                }
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 16)], spacing: 16) {
-                    ForEach(state.machines) { m in
-                        MachineCard(
-                            machine: m,
-                            probe: state.probeResults[m.id],
-                            onConnect: { state.requestConnect(to: m) },
-                            onEdit: { state.editingMachine = m },
-                            onDelete: { state.removeMachine(m) }
-                        )
-                    }
-                }
-            }
-
-            if !state.tailscalePeers.isEmpty {
-                Text("Tailscale 自动发现")
-                    .font(.headline)
-                    .padding(.top, 6)
-
-                GlassCard(padding: 12) {
-                    VStack(spacing: 0) {
-                        ForEach(state.tailscalePeers) { peer in
-                            HStack(spacing: 12) {
-                                StatusDot(active: peer.online, color: peer.isSelf ? .blue : .green)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(peer.hostName)
-                                            .font(.callout.weight(.medium))
-                                        if peer.isSelf {
-                                            Text("本机")
-                                                .font(.caption2)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(.blue.opacity(0.18), in: Capsule())
-                                        }
-                                    }
-                                    Text("\(peer.ip) · \(peer.os)")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if !peer.isSelf {
-                                    let exists = state.machines.contains(where: { $0.host == peer.ip })
-                                    if exists {
-                                        Label("已保存", systemImage: "checkmark.circle.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    } else {
-                                        Button("加入列表") {
-                                            state.addFromTailscale(peer)
-                                        }
-                                        .buttonStyle(.glass)
-                                        .controlSize(.small)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 8)
-                            if peer.id != state.tailscalePeers.last?.id {
-                                Divider().opacity(0.35)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 2. 本机被控服务
-
-    private var hostSection: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            header(
-                title: "被控服务",
-                subtitle: "允许另一台 Mac 通过 Tailscale / 局域网安全连接并控制本机"
-            )
-
-            GlassCard {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
-                                StatusDot(active: state.isHosting, color: state.sessionState == "connected" ? .green : .cyan)
-                                Text(state.isHosting ? "被控服务运行中" : "被控服务已停止")
+                                StatusDot(active: true, color: .green)
+                                Text("本机正在被远程控制中")
                                     .font(.headline)
                             }
-                            Text(state.sessionMessage)
-                                .font(.callout)
+                            Text(hostActiveDetail)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button(state.isHosting ? "停止服务" : "启动服务") {
-                            state.toggleHosting()
-                        }
-                        .buttonStyle(.glassProminent)
-                        .tint(state.isHosting ? .red : .accentColor)
-                    }
-
-                    Divider().opacity(0.4)
-
-                    HStack(spacing: 20) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("信令端口")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            TextField("7788", value: $state.hostPort, format: .number)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 110)
-                                .disabled(state.isHosting)
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("连接 PIN（可选，留空不校验）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            SecureField("例如 6 位数字", text: $state.hostPin)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 180)
-                                .disabled(state.isHosting)
-                        }
-                        Spacer()
-                        if let ip = state.localInfo.ips.first {
-                            VStack(alignment: .trailing, spacing: 4) {
-                                Text("本机推荐地址")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                HStack(spacing: 6) {
-                                    Text("\(ip):\(String(state.hostPort))")
-                                        .font(.callout.monospaced().weight(.semibold))
-                                    Button {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString("\(ip):\(state.hostPort)", forType: .string)
-                                    } label: {
-                                        Image(systemName: "doc.on.doc")
-                                    }
-                                    .buttonStyle(.glass)
-                                    .controlSize(.small)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            GlassCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("无人值守与常驻")
-                        .font(.headline)
-                    HStack(spacing: 24) {
-                        Toggle("启动后自动开启被控", isOn: $state.autoStartHost)
-                        Toggle("被控期间防休眠", isOn: $state.preventSleepWhileHosting)
-                        Toggle(
-                            "开机自启动",
-                            isOn: Binding(
-                                get: { state.launchAtLogin },
-                                set: { state.setLaunchAtLogin($0) }
+                        Button {
+                            state.toggleHostPrivacyShield()
+                        } label: {
+                            Label(
+                                state.hostPrivacyActive ? "退出黑屏" : "防窥黑屏",
+                                systemImage: state.hostPrivacyActive ? "eye.fill" : "eye.slash.fill"
                             )
-                        )
-                    }
-                    .toggleStyle(.switch)
-                    Text("关闭主窗口后 TailDesk 仍会常驻右上角菜单栏，保持被控服务可用。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            HStack(spacing: 16) {
-                GlassCard {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Image(systemName: "record.circle")
-                                .foregroundStyle(state.hasScreenPermission ? .green : .orange)
-                            Text("屏幕录制权限")
-                                .font(.headline)
-                            Spacer()
-                            Text(state.hasScreenPermission ? "已授权" : "未授权")
-                                .font(.caption)
-                                .foregroundStyle(state.hasScreenPermission ? .green : .orange)
                         }
-                        Text("ScreenCaptureKit 零拷贝采集必需。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack {
-                            Button("请求权限") { state.requestScreenPermission() }
-                                .buttonStyle(.glass)
-                            Button("刷新状态") { state.refreshPermissions() }
-                                .buttonStyle(.plain)
-                                .font(.caption)
-                        }
-                    }
-                }
+                        .buttonStyle(.glass)
 
-                GlassCard {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Image(systemName: "hand.point.up.left")
-                                .foregroundStyle(state.hasAccessibilityPermission ? .green : .orange)
-                            Text("辅助功能权限")
-                                .font(.headline)
-                            Spacer()
-                            Text(state.hasAccessibilityPermission ? "已授权" : "未授权")
-                                .font(.caption)
-                                .foregroundStyle(state.hasAccessibilityPermission ? .green : .orange)
-                        }
-                        Text("远程鼠标、滚轮与键盘控制注入必需。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack {
-                            Button("前往授权") { state.requestAccessibilityPermission() }
-                                .buttonStyle(.glass)
-                            Button("刷新状态") { state.refreshPermissions() }
-                                .buttonStyle(.plain)
-                                .font(.caption)
-                        }
-                    }
-                }
-            }
-
-            Text("本机显示器（被控端默认采集）")
-                .font(.headline)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14)], spacing: 14) {
-                ForEach(state.hostDisplays) { d in
-                    Button {
-                        state.switchHostDisplay(to: d.id)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: d.isPrimary ? "display" : "display.2")
-                                .font(.title2)
-                                .foregroundStyle(state.hostActiveDisplayID == d.id ? .cyan : .secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(d.name)
-                                    .font(.callout.weight(.semibold))
-                                    .lineLimit(1)
-                                Text("\(d.resolutionLabel) @ \(Int(d.refreshRate))Hz")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if state.hostActiveDisplayID == d.id {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.cyan)
-                            }
-                        }
-                        .padding(14)
-                        .glassEffect(
-                            state.hostActiveDisplayID == d.id ? .regular.tint(.cyan.opacity(0.25)) : .regular,
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    // MARK: - 3. 画质与编码
-
-    private var qualitySection: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            header(
-                title: "画质与编码",
-                subtitle: "Apple Silicon VideoToolbox 硬件 HEVC + WebRTC TWCC 自适应码率"
-            )
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 14)], spacing: 14) {
-                ForEach(QualityPreset.allCases) { preset in
-                    let selected = state.qualityConfig.preset == preset
-                    Button {
-                        state.applyQualityPreset(preset)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Image(systemName: preset.systemImage)
-                                    .font(.title3)
-                                    .foregroundStyle(selected ? .cyan : .secondary)
-                                Spacer()
-                                if selected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.cyan)
-                                }
-                            }
-                            Text(preset.title)
-                                .font(.headline)
-                            Text(preset.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.leading)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
-                        .glassEffect(
-                            selected ? .regular.tint(.cyan.opacity(0.22)) : .regular,
-                            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            GlassCard {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("编码参数微调")
-                        .font(.headline)
-
-                    sliderRow(
-                        title: "最大码率上限",
-                        valueText: String(format: "%.0f Mbps", state.qualityConfig.maxBitrateMbps),
-                        value: $state.qualityConfig.maxBitrateMbps,
-                        range: 6...45,
-                        step: 1
-                    )
-                    sliderRow(
-                        title: "最小保底码率",
-                        valueText: String(format: "%.1f Mbps", state.qualityConfig.minBitrateMbps),
-                        value: $state.qualityConfig.minBitrateMbps,
-                        range: 1...12,
-                        step: 0.5
-                    )
-                    sliderRow(
-                        title: "分辨率缩放",
-                        valueText: String(format: "%.0f%%", state.qualityConfig.scale * 100),
-                        value: $state.qualityConfig.scale,
-                        range: 0.5...1.0,
-                        step: 0.05
-                    )
-
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), alignment: .leading)], spacing: 12) {
-                        Toggle("HiDPI 原生像素", isOn: $state.qualityConfig.hidpi)
-                        Toggle("Wi-Fi 突发平滑", isOn: $state.qualityConfig.wifiPacing)
-                        Toggle("优先 HEVC 4:4:4", isOn: $state.qualityConfig.prefer444)
-                        Toggle("优先 10-bit (Main10)", isOn: $state.qualityConfig.prefer10bit)
-                        Toggle("静止画面锐化低 QP", isOn: $state.qualityConfig.staticSharp)
-                    }
-                    .toggleStyle(.switch)
-
-                    HStack {
-                        capabilityPill("硬件 HEVC", ok: state.codecStatus.hardwareAccelerated)
-                        capabilityPill("Main10 10-bit", ok: state.codecStatus.supports10Bit)
-                        capabilityPill("HEVC 4:4:4", ok: state.codecStatus.supports444)
-                        Spacer()
-                        Button("应用设置") {
-                            state.applyQualityConfig(state.qualityConfig)
+                        Button(role: .destructive) {
+                            state.disconnectHostPeer()
+                        } label: {
+                            Text("断开")
                         }
                         .buttonStyle(.glassProminent)
+                        .tint(.red)
+                    }
+                }
+            }
+
+            if state.hostPrivacyActive && !(state.isHosting && state.sessionState == "connected") {
+                HStack(spacing: 10) {
+                    Image(systemName: "eye.slash.fill").foregroundStyle(.cyan)
+                    Text("本机防窥黑屏已开启，双击 Esc 可立即退出。")
+                        .font(.callout)
+                    Spacer()
+                    Button("关闭") { state.toggleHostPrivacyShield() }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                }
+                .padding(12)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            if !state.hasScreenPermission || !state.hasAccessibilityPermission {
+                HStack(spacing: 12) {
+                    Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                    Text("作为被控端需要授予「屏幕录制」与「辅助功能」权限。")
+                        .font(.callout)
+                    Spacer()
+                    if !state.hasScreenPermission {
+                        Button("授权录屏") { state.requestScreenPermission() }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                    }
+                    if !state.hasAccessibilityPermission {
+                        Button("授权控制") { state.requestAccessibilityPermission() }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                    }
+                }
+                .padding(12)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            if state.discoveredDevices.isEmpty {
+                GlassCard(padding: 36) {
+                    VStack(spacing: 14) {
+                        Image(systemName: "macbook.and.macmini")
+                            .font(.system(size: 40))
+                            .foregroundStyle(.secondary)
+                        Text("正在自动发现局域网与 Tailscale 上的 TailDesk")
+                            .font(.headline)
+                        Text("另一台 Mac 打开 TailDesk 后会自动出现在这里（已过滤 Linux 等不支持的设备）。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("手动添加 IP") {
+                            showAddSheet = true
+                        }
+                        .buttonStyle(.glass)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], spacing: 16) {
+                    ForEach(state.discoveredDevices) { entry in
+                        DeviceCard(
+                            entry: entry,
+                            isConnecting: state.connectingHostKey == entry.id,
+                            isSessionOpen: state.sessions[entry.id] != nil,
+                            onConnect: { state.requestConnect(to: entry) },
+                            onDisconnect: { state.closeSession(id: entry.id) },
+                            onEdit: { state.editingMachine = entry.machine },
+                            onDelete: entry.isSaved ? { state.removeMachine(entry.machine) } : nil
+                        )
                     }
                 }
             }
         }
     }
 
-    private func sliderRow(title: String, valueText: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double) -> some View {
-        HStack(spacing: 14) {
-            Text(title)
-                .frame(width: 110, alignment: .leading)
-                .font(.callout)
-            Slider(value: value, in: range, step: step)
-            Text(valueText)
-                .font(.callout.monospacedDigit())
-                .frame(width: 80, alignment: .trailing)
-        }
-    }
-
-    private func capabilityPill(_ name: String, ok: Bool) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: ok ? "checkmark.seal.fill" : "xmark.circle")
-                .foregroundStyle(ok ? .green : .secondary)
-            Text(name)
-                .font(.caption.weight(.medium))
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .glassEffect(.regular, in: Capsule())
-    }
-
-    // MARK: - 4. 文件传输
+    // MARK: - 2. 传输
 
     private var filesSection: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            header(
-                title: "文件传输",
-                subtitle: "通过 WebRTC SCTP 可靠 DataChannel 分片直传，自动 SHA-256 校验"
-            )
-
+        VStack(alignment: .leading, spacing: 16) {
             GlassCard {
-                HStack(spacing: 18) {
+                HStack(spacing: 16) {
                     Image(systemName: "tray.and.arrow.up.fill")
-                        .font(.largeTitle)
+                        .font(.title)
                         .foregroundStyle(.cyan)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("发送文件到对端")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("拖拽文件或文件夹到这里发送")
                             .font(.headline)
                         Text("接收目录：\(state.downloadDir)")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("打开接收目录") {
+                    Button("打开目录") {
                         try? FileManager.default.createDirectory(atPath: state.downloadDir, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(URL(fileURLWithPath: state.downloadDir))
                     }
                     .buttonStyle(.glass)
-                    Button("选择文件发送") {
+                    Button("选择文件 / 文件夹") {
                         state.pickAndSendFiles()
                     }
                     .buttonStyle(.glassProminent)
@@ -621,11 +324,11 @@ struct MainContentView: View {
             }
 
             if state.transfers.isEmpty {
-                GlassCard {
-                    Text(state.stats.filesOpen ? "拖拽文件到上方卡片（或远程画面窗口）即可极速传输。" : "建立 WebRTC 连接后即可双向传输文件。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
+                Text(state.stats.filesOpen ? "暂无传输记录，支持远程画面内直接 ⌘C / ⌘V 粘贴文件发送。" : "连接设备后即可双向高速传输。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
             } else {
                 ForEach(state.transfers) { item in
                     GlassCard(padding: 14) {
@@ -638,16 +341,34 @@ struct MainContentView: View {
                                 Spacer()
                                 if item.completed {
                                     if let err = item.error {
-                                        Text(err).font(.caption).foregroundStyle(.red)
+                                        HStack(spacing: 8) {
+                                            Text(err).font(.caption).foregroundStyle(.red)
+                                            if item.direction == "send", item.sourcePath != nil {
+                                                Button("重试") {
+                                                    state.retryFileTransfer(item)
+                                                }
+                                                .buttonStyle(.glass)
+                                                .controlSize(.small)
+                                            }
+                                        }
                                     } else {
-                                        Label(item.verified ? "SHA-256 已校验" : "完成", systemImage: "checkmark.seal.fill")
+                                        Label("已完成", systemImage: "checkmark.circle.fill")
                                             .font(.caption)
                                             .foregroundStyle(.green)
                                     }
                                 } else {
-                                    Text(String(format: "%.1f Mbps", item.speedMbps))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 8) {
+                                        Text(String(format: "%.1f Mbps", item.speedMbps))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        Button {
+                                            state.cancelFileTransfer(item.id)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
                             }
                             ProgressView(value: item.progress)
@@ -672,147 +393,104 @@ struct MainContentView: View {
         }
     }
 
-    // MARK: - 5. 性能诊断
-
-    private var diagnosticsSection: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            header(
-                title: "性能诊断",
-                subtitle: "Rust str0m WebRTC 核心遥测 · Tailscale MTU 1200 分片保护"
-            )
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 14)], spacing: 14) {
-                metricCard("RTT", String(format: "%.1f ms", state.stats.rttMs), "timer")
-                metricCard("TWCC 估计带宽", String(format: "%.1f Mbps", state.stats.bweMbps), "speedometer")
-                metricCard("目标编码码率", String(format: "%.1f Mbps", state.stats.targetBitrateMbps), "gauge.with.dots.needle.67percent")
-                metricCard("丢包率", String(format: "%.2f%%", state.stats.lossPct), "exclamationmark.triangle")
-                metricCard("上行 / 下行", String(format: "%.1f / %.1f", state.stats.txMbps, state.stats.rxMbps), "arrow.up.arrow.down")
-                metricCard("编码 / 解码", String(format: "%.1f / %.1f ms", state.encodeMs, state.decodeMs), "cpu")
-                metricCard("已发 / 已收帧", "\(state.stats.framesSent) / \(state.stats.framesReceived)", "film")
-                metricCard("关键帧请求", "\(state.stats.keyframeRequests)", "key.fill")
-            }
-
-            GlassCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("运行日志")
-                            .font(.headline)
-                        Spacer()
-                        Button("清空") { state.logs.removeAll() }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
-                    }
-                    Divider().opacity(0.35)
-                    if state.logs.isEmpty {
-                        Text("暂无日志")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(state.logs.prefix(30), id: \.self) { line in
-                            Text(line)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
-            }
+    private var hostActiveDetail: String {
+        var parts: [String] = []
+        if state.codecStatus.width > 0 {
+            parts.append("\(state.codecStatus.width)×\(state.codecStatus.height)")
         }
+        if state.stats.txMbps > 0.05 {
+            parts.append(String(format: "上行 %.1fM", state.stats.txMbps))
+        }
+        if state.stats.rttMs > 0 {
+            parts.append(String(format: "延迟 %.0fms", state.stats.rttMs))
+        }
+        return parts.isEmpty ? "远端会话已建立（DTLS-SRTP 加密）" : parts.joined(separator: " · ")
     }
 
-    private func metricCard(_ title: String, _ value: String, _ icon: String) -> some View {
-        GlassCard(cornerRadius: 16, padding: 14) {
-            VStack(alignment: .leading, spacing: 6) {
-                Label(title, systemImage: icon)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(value)
-                    .font(.title3.monospacedDigit().weight(.semibold))
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func header(title: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.largeTitle.weight(.bold))
-            Text(subtitle)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
+    private func formatBytes(_ n: UInt64) -> String {
+        let b = Double(n)
+        if b < 1024 { return "\(n) B" }
+        if b < 1024 * 1024 { return String(format: "%.1f KB", b / 1024) }
+        if b < 1024 * 1024 * 1024 { return String(format: "%.1f MB", b / (1024 * 1024)) }
+        return String(format: "%.2f GB", b / (1024 * 1024 * 1024))
     }
 }
 
-private struct MachineCard: View {
-    var machine: MachineRecord
-    var probe: ProbeResult?
+private struct DeviceCard: View {
+    var entry: DiscoveredHostEntry
+    var isConnecting: Bool
+    var isSessionOpen: Bool
     var onConnect: () -> Void
+    var onDisconnect: () -> Void
     var onEdit: () -> Void
-    var onDelete: () -> Void
+    var onDelete: (() -> Void)?
 
     var body: some View {
         GlassCard(cornerRadius: 20, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            StatusDot(active: probe?.ok == true, color: .green)
-                            Text(machine.name)
+                        HStack(spacing: 7) {
+                            StatusDot(active: entry.isOnline, color: .green)
+                            Text(entry.name)
                                 .font(.headline)
                                 .lineLimit(1)
-                            if probe?.health?.pinRequired == true {
-                                Image(systemName: "lock.fill")
+                            if entry.pinRequired {
+                                Image(systemName: entry.machine.pin.isEmpty ? "lock.fill" : "lock.open.fill")
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(entry.machine.pin.isEmpty ? Color.secondary : Color.green)
+                                    .help(entry.machine.pin.isEmpty ? "需要 PIN" : "已记住 PIN")
                             }
                         }
-                        Text("\(machine.host):\(String(machine.port))")
-                            .font(.caption.monospaced())
+                        Text("\(entry.host) · \(entry.source)")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if let rtt = probe?.rttMs, probe?.ok == true {
+                    if let rtt = entry.rttMs, entry.isOnline {
                         Text(String(format: "%.0f ms", rtt))
                             .font(.caption2.monospacedDigit().weight(.medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(.green.opacity(0.18), in: Capsule())
-                    } else if probe != nil {
-                        Text("离线 / 未开服务")
+                    } else if !entry.isOnline {
+                        Text("离线")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                if let health = probe?.health {
-                    Text("\(health.arch) · \(health.displays.count) 个显示器 · v\(health.version)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } else if !machine.notes.isEmpty {
-                    Text(machine.notes)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                HStack {
+                HStack(spacing: 8) {
                     Button(action: onConnect) {
-                        Label("连接", systemImage: "play.fill")
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 6) {
+                            if isConnecting {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("连接中…")
+                            } else if isSessionOpen {
+                                Text("查看窗口")
+                            } else {
+                                Text("连接")
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.glassProminent)
+                    .disabled(!entry.isOnline || isConnecting)
 
-                    Button(action: onEdit) {
-                        Image(systemName: "pencil")
+                    Menu {
+                        if isSessionOpen {
+                            Button("断开连接", role: .destructive, action: onDisconnect)
+                            Divider()
+                        }
+                        Button("编辑", action: onEdit)
+                        if let onDelete {
+                            Button("删除", role: .destructive, action: onDelete)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
                     .buttonStyle(.glass)
-                    .help("编辑机器")
-
-                    Button(role: .destructive, action: onDelete) {
-                        Image(systemName: "trash")
-                    }
-                    .buttonStyle(.glass)
-                    .help("删除机器")
                 }
             }
         }
@@ -853,11 +531,11 @@ private struct MachineFormSheet: View {
             Text(title)
                 .font(.title2.weight(.bold))
             Form {
-                TextField("名称", text: $name, prompt: Text("例如 office-mac"))
-                TextField("IP / 主机名", text: $host, prompt: Text("100.64.0.10"))
-                TextField("端口", value: $port, format: .number)
-                SecureField("PIN（可选）", text: $pin)
-                TextField("备注", text: $notes, prompt: Text("例如 办公电脑"))
+                TextField("名称", text: $name, prompt: Text("例如 Mac mini"))
+                TextField("IP / 主机名", text: $host, prompt: Text("192.168.x.x 或 Tailscale IP"))
+                TextField("端口", value: $port, format: .number.grouping(.never))
+                SecureField("PIN", text: $pin, prompt: Text("可选"))
+                TextField("备注", text: $notes)
             }
             .formStyle(.grouped)
 
@@ -874,7 +552,7 @@ private struct MachineFormSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 400)
     }
 }
 
@@ -891,7 +569,7 @@ private struct PinPromptSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("输入连接 PIN")
                 .font(.title2.weight(.bold))
-            Text("「\(machineName)」已开启连接校验。")
+            Text("「\(machineName)」需要验证连接口令。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if let errorHint {
@@ -901,7 +579,7 @@ private struct PinPromptSheet: View {
             }
             SecureField("PIN 口令", text: $pin)
                 .textFieldStyle(.roundedBorder)
-            Toggle("记住该机器的 PIN", isOn: $saveToMachine)
+            Toggle("记住该设备的 PIN", isOn: $saveToMachine)
                 .toggleStyle(.checkbox)
 
             HStack {

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-pub type OfferHandler = Arc<dyn Fn(OfferRequest) -> AnswerResponse + Send + Sync + 'static>;
+pub type OfferHandler = Arc<dyn Fn(OfferRequest, Option<std::net::IpAddr>) -> AnswerResponse + Send + Sync + 'static>;
 
 pub struct SignalingServer {
     stop: Arc<AtomicBool>,
@@ -20,6 +20,8 @@ impl SignalingServer {
         bind_addr: &str,
         port: u16,
         pin_required: bool,
+        device_id: Arc<Mutex<String>>,
+        trusted_ids: Arc<Mutex<Vec<String>>>,
         displays: Arc<Mutex<Vec<DisplayInfo>>>,
         on_offer: OfferHandler,
     ) -> Result<Self, String> {
@@ -43,9 +45,11 @@ impl SignalingServer {
                     match listener.accept() {
                         Ok((stream, _addr)) => {
                             let disp = displays.clone();
+                            let dev_id = device_id.clone();
+                            let trusted = trusted_ids.clone();
                             let handler = on_offer.clone();
                             thread::spawn(move || {
-                                handle_http(stream, pin_required, disp, handler);
+                                handle_http(stream, pin_required, dev_id, trusted, disp, handler);
                             });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -83,25 +87,34 @@ impl Drop for SignalingServer {
 fn handle_http(
     mut stream: TcpStream,
     pin_required: bool,
+    device_id: Arc<Mutex<String>>,
+    trusted_ids: Arc<Mutex<Vec<String>>>,
     displays: Arc<Mutex<Vec<DisplayInfo>>>,
     on_offer: OfferHandler,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let Some((method, path, body)) = read_http_request(&mut stream) else {
+    let Some((method, path, query, body)) = read_http_request(&mut stream) else {
         return;
     };
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => {
+            let cid = query_param(&query, "client_id").unwrap_or_default();
+            let is_trusted = !cid.is_empty()
+                && trusted_ids
+                    .lock()
+                    .map(|list| list.iter().any(|id| id == &cid))
+                    .unwrap_or(false);
             let resp = HealthResponse {
                 ok: true,
                 name: local_hostname(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 arch: std::env::consts::ARCH.to_string(),
                 displays: displays.lock().map(|d| d.clone()).unwrap_or_default(),
-                pin_required,
+                pin_required: pin_required && !is_trusted,
+                device_id: device_id.lock().map(|s| s.clone()).unwrap_or_default(),
             };
             let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
             write_http_json(&mut stream, 200, "OK", &json);
@@ -120,7 +133,8 @@ fn handle_http(
                     return;
                 }
             };
-            let ans = on_offer(req);
+            let local_ip = stream.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified());
+            let ans = on_offer(req, local_ip);
             let status = if ans.ok {
                 (200, "OK")
             } else {
@@ -135,7 +149,7 @@ fn handle_http(
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let header_end;
@@ -159,7 +173,11 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
     let req_line = lines.next()?;
     let mut parts = req_line.split_whitespace();
     let method = parts.next()?.to_string();
-    let path = parts.next()?.split('?').next()?.to_string();
+    let raw_target = parts.next()?;
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
 
     let mut content_len = 0usize;
     for line in lines {
@@ -182,7 +200,18 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_len);
-    Some((method, path, body))
+    Some((method, path, query, body))
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn write_http_json(stream: &mut TcpStream, code: u16, reason: &str, body: &str) {
@@ -228,23 +257,32 @@ pub fn post_offer(host: &str, port: u16, req: &OfferRequest) -> Result<AnswerRes
     Ok(ans)
 }
 
-pub fn get_health(host: &str, port: u16) -> Result<HealthResponse, String> {
+pub fn get_health_for_client(host: &str, port: u16, client_id: &str) -> Result<HealthResponse, String> {
     let addr = format!("{host}:{port}")
         .to_socket_addrs()
         .map_err(|e| format!("resolve {host}:{port} failed: {e}"))?
         .next()
         .ok_or_else(|| format!("cannot resolve {host}:{port}"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1))
         .map_err(|e| format!("connect failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let path = if client_id.is_empty() {
+        "/health".to_string()
+    } else {
+        format!("/health?client_id={client_id}")
+    };
     let http = format!(
-        "GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(http.as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     let pos = find_bytes(&raw, b"\r\n\r\n").ok_or_else(|| "bad HTTP response".to_string())?;
     serde_json::from_slice(&raw[pos + 4..]).map_err(|e| e.to_string())
+}
+
+pub fn get_health(host: &str, port: u16) -> Result<HealthResponse, String> {
+    get_health_for_client(host, port, "")
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {

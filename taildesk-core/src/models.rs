@@ -98,23 +98,23 @@ impl QualityConfig {
         match preset {
             QualityPreset::Auto => Self {
                 preset,
-                max_bitrate_mbps: 32.0,
-                min_bitrate_mbps: 3.0,
+                max_bitrate_mbps: 40.0,
+                min_bitrate_mbps: 4.0,
                 target_fps: 60,
                 scale: 1.0,
                 prefer_444: false,
                 prefer_10bit: false,
                 static_sharp: true,
-                hidpi: false,
+                hidpi: true,
                 wifi_pacing: true,
             },
             QualityPreset::Sharp => Self {
                 preset,
-                max_bitrate_mbps: 38.0,
-                min_bitrate_mbps: 8.0,
+                max_bitrate_mbps: 50.0,
+                min_bitrate_mbps: 10.0,
                 target_fps: 60,
                 scale: 1.0,
-                prefer_444: true,
+                prefer_444: false,
                 prefer_10bit: true,
                 static_sharp: true,
                 hidpi: true,
@@ -122,20 +122,20 @@ impl QualityConfig {
             },
             QualityPreset::Balanced => Self {
                 preset,
-                max_bitrate_mbps: 22.0,
-                min_bitrate_mbps: 4.0,
+                max_bitrate_mbps: 28.0,
+                min_bitrate_mbps: 5.0,
                 target_fps: 60,
                 scale: 1.0,
                 prefer_444: false,
                 prefer_10bit: false,
                 static_sharp: true,
-                hidpi: false,
+                hidpi: true,
                 wifi_pacing: true,
             },
             QualityPreset::LowLatency => Self {
                 preset,
-                max_bitrate_mbps: 14.0,
-                min_bitrate_mbps: 2.5,
+                max_bitrate_mbps: 16.0,
+                min_bitrate_mbps: 3.0,
                 target_fps: 60,
                 scale: 0.75,
                 prefer_444: false,
@@ -199,6 +199,9 @@ pub enum ControlMsg {
         saved_path: Option<String>,
         error: Option<String>,
     },
+    FileCancel {
+        transfer_id: u64,
+    },
     Message {
         text: String,
     },
@@ -252,6 +255,8 @@ pub struct HealthResponse {
     pub arch: String,
     pub displays: Vec<DisplayInfo>,
     pub pin_required: bool,
+    #[serde(default)]
+    pub device_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +266,8 @@ pub struct OfferRequest {
     pub pin: String,
     #[serde(default)]
     pub client_name: String,
+    #[serde(default)]
+    pub client_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

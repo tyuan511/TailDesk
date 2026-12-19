@@ -19,10 +19,10 @@ pub struct AdaptiveBitrateController {
 impl AdaptiveBitrateController {
     pub fn new(config: QualityConfig) -> Self {
         let initial = match config.preset {
-            QualityPreset::Auto => (config.max_bitrate_mbps * 0.5).clamp(config.min_bitrate_mbps, 16.0),
-            QualityPreset::Sharp => (config.max_bitrate_mbps * 0.75).clamp(config.min_bitrate_mbps, 28.0),
-            QualityPreset::Balanced => (config.max_bitrate_mbps * 0.7).clamp(config.min_bitrate_mbps, 16.0),
-            QualityPreset::LowLatency => (config.max_bitrate_mbps * 0.7).clamp(config.min_bitrate_mbps, 10.0),
+            QualityPreset::Auto => (config.max_bitrate_mbps * 0.6).clamp(config.min_bitrate_mbps, 24.0),
+            QualityPreset::Sharp => (config.max_bitrate_mbps * 0.75).clamp(config.min_bitrate_mbps, 36.0),
+            QualityPreset::Balanced => (config.max_bitrate_mbps * 0.7).clamp(config.min_bitrate_mbps, 20.0),
+            QualityPreset::LowLatency => (config.max_bitrate_mbps * 0.7).clamp(config.min_bitrate_mbps, 12.0),
         };
         Self {
             config,

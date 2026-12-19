@@ -76,29 +76,41 @@ final class HEVCEncoder: @unchecked Sendable {
     var probedCapabilities: HEVCProbe.Capabilities { capabilities }
 
     func configure(width: Int32, height: Int32, config: QualityConfig) {
-        lock.lock()
-        defer { lock.unlock() }
         let target10 = config.prefer10bit && capabilities.supports10Bit
-        let target444 = config.prefer444 && capabilities.supports444
+        // ScreenCaptureEngine outputs bi-planar 4:2:0 (NV12 / P010); keep encoder strictly 4:2:0 to avoid 4:4:4 chroma corruption.
+        let target444 = false
+        let newW = max(64, width & ~1)
+        let newH = max(64, height & ~1)
+
+        var oldSession: VTCompressionSession?
+        lock.lock()
         self.staticSharp = config.staticSharp
         self.currentFps = Int32(max(15, min(120, config.targetFps)))
 
-        if session == nil || self.width != width || self.height != height || self.use10Bit != target10 || self.use444 != target444 {
-            invalidateLocked()
-            self.width = max(64, width & ~1)
-            self.height = max(64, height & ~1)
+        if session == nil || self.width != newW || self.height != newH || self.use10Bit != target10 || self.use444 != target444 {
+            oldSession = session
+            session = nil
+            self.width = newW
+            self.height = newH
             self.use10Bit = target10
             self.use444 = target444
+            lock.unlock()
+            if let old = oldSession {
+                VTCompressionSessionInvalidate(old)
+            }
+            lock.lock()
             createSessionLocked()
+            lock.unlock()
         } else {
             applyDynamicPropertiesLocked()
+            lock.unlock()
         }
     }
 
     func updateBitrate(mbps: Double, fps: UInt32) {
         lock.lock()
         defer { lock.unlock() }
-        currentBitrateMbps = max(1.0, min(60.0, mbps))
+        currentBitrateMbps = max(1.0, min(100.0, mbps))
         currentFps = Int32(max(15, min(120, fps)))
         applyDynamicPropertiesLocked()
     }
@@ -125,6 +137,23 @@ final class HEVCEncoder: @unchecked Sendable {
         }
         lock.unlock()
 
+        // Preserve existing SCK color attachments (present on 8-bit 420v). On 10-bit x420/xf20,
+        // SCK ignores colorMatrix, omits all three attachments, and encodes with BT.601 coefficients;
+        // missing attachments also trigger a VT sRGB->BT.709 darkening pass (Y=502 -> 463).
+        let pf = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let is10BitBuf = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                          pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) == nil {
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        }
+        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) == nil {
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        }
+        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) == nil {
+            let mat = is10BitBuf ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, mat, .shouldPropagate)
+        }
+
         let frameProps: CFDictionary? = kf ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary) : nil
         let ref = Unmanaged.passUnretained(self).toOpaque()
         VTCompressionSessionEncodeFrame(
@@ -140,15 +169,11 @@ final class HEVCEncoder: @unchecked Sendable {
 
     func invalidate() {
         lock.lock()
-        invalidateLocked()
+        let old = session
+        session = nil
         lock.unlock()
-    }
-
-    private func invalidateLocked() {
-        if let s = session {
-            VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
-            VTCompressionSessionInvalidate(s)
-            session = nil
+        if let old {
+            VTCompressionSessionInvalidate(old)
         }
     }
 
@@ -199,6 +224,13 @@ final class HEVCEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (currentFps * 10) as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 10.0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
+        // Tag bitstream matrix to match actual SCK output (8-bit 420v = BT.709; 10-bit x420 = BT.601).
+        let targetMatrix: CFString = use10Bit
+            ? kCVImageBufferYCbCrMatrix_ITU_R_601_4
+            : kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: targetMatrix)
         // Spatial AQ sharpens desktop text/UI edges without hurting encode speed (requires LLRC disabled).
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, value: kVTQPModulationLevel_Default as CFNumber)
         applyDynamicPropertiesLocked()
@@ -222,12 +254,13 @@ final class HEVCEncoder: @unchecked Sendable {
         guard let s = session else { return }
         let bps = Int(currentBitrateMbps * 1_000_000.0)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
-        // Soft burst cap prevents 100ms Wi-Fi beacon queue bloat.
-        let peakBytesPerSec = Int((currentBitrateMbps * 1.2 * 1_000_000.0) / 8.0)
+        // Soft burst cap prevents 100ms Wi-Fi beacon queue bloat; allow slightly higher headroom for >=90fps.
+        let burstMult = currentFps >= 90 ? 1.45 : 1.25
+        let peakBytesPerSec = Int((currentBitrateMbps * burstMult * 1_000_000.0) / 8.0)
         let limits: [CFNumber] = [peakBytesPerSec as CFNumber, 1.0 as CFNumber]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: currentFps as CFNumber)
-        let q: Double = staticSharp ? 0.85 : 0.65
+        let q: Double = staticSharp ? 0.95 : 0.72
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
     }
 
@@ -292,6 +325,10 @@ final class HEVCEncoder: @unchecked Sendable {
         lock.unlock()
 
         if let payload {
+            if isKeyframe && ProcessInfo.processInfo.environment["TAILDESK_LOG"] == "1" {
+                let line = "[ENC] KF \(width)x\(height) \(use10Bit ? "10b" : "8b") bytes=\(payload.count)\n"
+                try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+            }
             onEncodedFrame?(payload, isKeyframe, ptsUs, encodeMs)
         }
     }
@@ -309,6 +346,26 @@ final class HEVCDecoder: @unchecked Sendable {
     private let lock = NSLock()
     private var decodeStartByPts: [UInt64: UInt64] = [:]
     private var hvccBuffer = Data(capacity: 256 * 1024)
+    private var expect10Bit = false
+    private var decodeLogOnce = false
+
+    func setExpected10Bit(_ is10Bit: Bool) {
+        lock.lock()
+        let changed = (expect10Bit != is10Bit)
+        expect10Bit = is10Bit
+        if changed {
+            decodeLogOnce = false
+            let old = session
+            session = nil
+            formatDesc = nil
+            lock.unlock()
+            if let old {
+                VTDecompressionSessionInvalidate(old)
+            }
+            return
+        }
+        lock.unlock()
+    }
 
     deinit {
         invalidate()
@@ -429,13 +486,16 @@ final class HEVCDecoder: @unchecked Sendable {
 
     func invalidate() {
         lock.lock()
-        if let s = session {
-            VTDecompressionSessionWaitForAsynchronousFrames(s)
-            VTDecompressionSessionInvalidate(s)
-            session = nil
-        }
+        let old = session
+        session = nil
         formatDesc = nil
+        vps = nil
+        sps = nil
+        pps = nil
         lock.unlock()
+        if let old {
+            VTDecompressionSessionInvalidate(old)
+        }
     }
 
     private func rebuildSessionLocked(vps: Data, sps: Data, pps: Data) {
@@ -474,9 +534,13 @@ final class HEVCDecoder: @unchecked Sendable {
         let dims = CMVideoFormatDescriptionGetDimensions(desc)
         onResolution?(Int(dims.width), Int(dims.height))
 
-        // Zero-copy native bi-planar YUV output (NV12 / P010):
-        // Avoids full-frame BGRA conversion and cuts memory bandwidth by up to 62.5%!
+        // Zero-copy uncompressed bi-planar YUV output (explicitly NV12 420v or P010 x420).
+        // Without kCVPixelBufferPixelFormatTypeKey, Apple Silicon macOS 26 picks lossy `&8v0` at 4K+!
+        let targetPixFmt = expect10Bit
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let dstAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: targetPixFmt,
             kCVPixelBufferMetalCompatibilityKey: true,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
         ]
@@ -491,6 +555,23 @@ final class HEVCDecoder: @unchecked Sendable {
                     decodeMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
                 }
                 dec.lock.unlock()
+                if !dec.decodeLogOnce && ProcessInfo.processInfo.environment["TAILDESK_LOG"] == "1" {
+                    dec.decodeLogOnce = true
+                    let pf = CVPixelBufferGetPixelFormatType(pb)
+                    let chars = [
+                        Character(UnicodeScalar((pf >> 24) & 0xFF)!),
+                        Character(UnicodeScalar((pf >> 16) & 0xFF)!),
+                        Character(UnicodeScalar((pf >> 8) & 0xFF)!),
+                        Character(UnicodeScalar(pf & 0xFF)!),
+                    ]
+                    let fcc = String(chars)
+                    let planes = CVPixelBufferGetPlaneCount(pb)
+                    let w = CVPixelBufferGetWidth(pb)
+                    let h = CVPixelBufferGetHeight(pb)
+                    let mat = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil).map { "\($0)" } ?? "nil"
+                    let line = "[DEC] \(w)x\(h) fmt=\(fcc) planes=\(planes) mat=\(mat)\n"
+                    try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                }
                 dec.onDecodedFrame?(pb, ptsUs, decodeMs)
             },
             decompressionOutputRefCon: nil

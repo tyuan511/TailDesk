@@ -17,6 +17,7 @@ final class TailDeskBridge: @unchecked Sendable {
     var onInputJSON: ((String) -> Void)?
     var onFileEventJSON: ((String) -> Void)?
     var onStats: ((SessionStats) -> Void)?
+    var onAudioFrame: ((Data) -> Void)?
 
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
@@ -71,6 +72,11 @@ final class TailDeskBridge: @unchecked Sendable {
                let stats = try? me.decoder.decode(SessionStats.self, from: data) {
                 me.onStats?(stats)
             }
+        }
+        cbs.on_audio_frame = { ptr, dataPtr, len in
+            guard let ptr, let dataPtr, len > 0 else { return }
+            let me = Unmanaged<TailDeskBridge>.fromOpaque(ptr).takeUnretainedValue()
+            me.onAudioFrame?(Data(bytes: dataPtr, count: len))
         }
         handle = td_engine_create(cbs)
     }
@@ -140,6 +146,14 @@ final class TailDeskBridge: @unchecked Sendable {
         }
     }
 
+    func sendAudio(_ data: Data) {
+        guard let h = handle else { return }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            td_send_audio(h, base, data.count)
+        }
+    }
+
     func requestKeyframe() {
         guard let h = handle else { return }
         td_request_keyframe(h)
@@ -159,6 +173,18 @@ final class TailDeskBridge: @unchecked Sendable {
         str.withCString { td_set_quality_json(h, $0) }
     }
 
+    func setDeviceID(_ id: String) {
+        guard let h = handle else { return }
+        id.withCString { td_set_device_id(h, $0) }
+    }
+
+    func setTrustedIDs(_ ids: [String]) {
+        guard let h = handle,
+              let data = try? encoder.encode(ids),
+              let str = String(data: data, encoding: .utf8) else { return }
+        str.withCString { td_set_trusted_ids_json(h, $0) }
+    }
+
     func sendControlJSON(_ json: String) {
         guard let h = handle else { return }
         json.withCString { td_send_control_json(h, $0) }
@@ -174,6 +200,11 @@ final class TailDeskBridge: @unchecked Sendable {
     func sendFile(path: String) {
         guard let h = handle else { return }
         path.withCString { td_send_file(h, $0) }
+    }
+
+    func cancelFile(transferID: UInt64) {
+        guard let h = handle else { return }
+        td_cancel_file(h, transferID)
     }
 
     func setDownloadDir(path: String) {
@@ -215,11 +246,13 @@ final class TailDeskBridge: @unchecked Sendable {
         return str.withCString { td_save_machines_json($0) }
     }
 
-    static func probeHost(host: String, port: UInt16) -> ProbeResult {
+    static func probeHost(host: String, port: UInt16, clientID: String = "") -> ProbeResult {
         let json: String = host.withCString { hPtr in
-            guard let ptr = td_probe_host_json(hPtr, port) else { return "{}" }
-            defer { td_free_string(ptr) }
-            return String(cString: ptr)
+            clientID.withCString { cPtr in
+                guard let ptr = td_probe_host_for_client_json(hPtr, port, cPtr) else { return "{}" }
+                defer { td_free_string(ptr) }
+                return String(cString: ptr)
+            }
         }
         guard let data = json.data(using: .utf8),
               let res = try? JSONDecoder().decode(ProbeResult.self, from: data) else {

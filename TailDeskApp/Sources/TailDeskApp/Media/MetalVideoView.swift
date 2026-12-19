@@ -15,6 +15,7 @@ final class MetalRemoteCanvasView: NSView {
     var onInputEvent: ((RemoteInputEvent) -> Void)?
     var onFileDrop: (([URL]) -> Void)?
     var onTopEdgeHover: ((Bool) -> Void)?
+    var onSelectDisplayIndex: ((Int) -> Void)?
 
     var inputEnabled: Bool = true {
         didSet {
@@ -171,6 +172,19 @@ final class MetalRemoteCanvasView: NSView {
                 return event
             }
 
+            // Ctrl+Option+1..9 switches remote display directly.
+            if event.type == .keyDown,
+               let idx = Self.displayHotkeyIndex(for: event) {
+                self.onSelectDisplayIndex?(idx)
+                return nil
+            }
+
+            // Cmd+V with Finder file URLs on local pasteboard transfers files directly.
+            if event.type == .keyDown,
+               self.tryHandlePasteFiles(event) {
+                return nil
+            }
+
             // Intercept Command/Control system combinations that AppKit menus would otherwise swallow.
             let hasSysModifier = flags.contains(.command) || flags.contains(.control)
             let isCmdKeyCombo = hasSysModifier && (event.type == .keyDown || event.type == .keyUp)
@@ -191,6 +205,7 @@ final class MetalRemoteCanvasView: NSView {
         guard let device else { return }
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         metalLayer.framebufferOnly = true
         metalLayer.presentsWithTransaction = false
         // Double-buffered swapchain minimizes display queuing latency.
@@ -224,22 +239,47 @@ final class MetalRemoteCanvasView: NSView {
             out.uv = uvs[vid];
             return out;
         }
-        // Zero-copy BT.709 video-range bi-planar YUV (NV12 / P010) -> RGB on GPU.
+        // Zero-copy BT.709 / BT.601 bi-planar YUV (NV12 / P010) -> RGB on GPU.
+        // flags: bit 0 = fullRange, bit 1 = bt601, bit 2 = 10-bit (P010)
         fragment float4 fs_yuv(
             VertexOut in [[stage_in]],
             texture2d<float> yTex [[texture(0)]],
             texture2d<float> uvTex [[texture(1)]],
             sampler samp [[sampler(0)]],
-            constant uint *is10Bit [[buffer(0)]]
+            constant uint *flags [[buffer(0)]]
         ) {
             float y = yTex.sample(samp, in.uv).r;
-            float2 uv = uvTex.sample(samp, in.uv).rg;
-            // Video range scaling for both 8-bit NV12 and MSB-aligned 10-bit P010.
-            y = clamp((y - 0.062745) * 1.164383, 0.0, 1.0);
-            uv = uv - 0.5;
-            float r = y + 1.792741 * uv.y;
-            float g = y - 0.213249 * uv.x - 0.532909 * uv.y;
-            float b = y + 2.112402 * uv.x;
+            bool fullRange = ((*flags) & 1u) != 0u;
+            bool isBT601 = ((*flags) & 2u) != 0u;
+            bool is10Bit = ((*flags) & 4u) != 0u;
+            float uvMid = is10Bit ? (32768.0 / 65535.0) : (128.0 / 255.0);
+            float2 uv = uvTex.sample(samp, in.uv).rg - uvMid;
+            float r, g, b;
+            if (fullRange) {
+                y = clamp(y, 0.0, 1.0);
+                if (isBT601) {
+                    r = y + 1.402000 * uv.y;
+                    g = y - 0.344136 * uv.x - 0.714136 * uv.y;
+                    b = y + 1.772000 * uv.x;
+                } else {
+                    r = y + 1.574800 * uv.y;
+                    g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+                    b = y + 1.855600 * uv.x;
+                }
+            } else {
+                float yMin = is10Bit ? (4096.0 / 65535.0) : (16.0 / 255.0);
+                float yScale = is10Bit ? (65535.0 / 56064.0) : (255.0 / 219.0);
+                y = clamp((y - yMin) * yScale, 0.0, 1.0);
+                if (isBT601) {
+                    r = y + 1.596027 * uv.y;
+                    g = y - 0.391762 * uv.x - 0.812968 * uv.y;
+                    b = y + 2.017232 * uv.x;
+                } else {
+                    r = y + 1.792741 * uv.y;
+                    g = y - 0.213249 * uv.x - 0.532909 * uv.y;
+                    b = y + 2.112402 * uv.x;
+                }
+            }
             return float4(saturate(float3(r, g, b)), 1.0);
         }
         fragment float4 fs_bgra(
@@ -343,7 +383,11 @@ final class MetalRemoteCanvasView: NSView {
 
         let pixFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let planeCount = CVPixelBufferGetPlaneCount(pixelBuffer)
-        let isBiPlanar = planeCount >= 2
+        let isNV12OrP010 = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                            pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                            pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                            pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+        let isBiPlanar = planeCount == 2 && isNV12OrP010
 
         guard let drawable = metalLayer.nextDrawable(),
               let cmdBuf = queue.makeCommandBuffer() else { return }
@@ -397,8 +441,14 @@ final class MetalRemoteCanvasView: NSView {
             enc.setFragmentTexture(yTex, index: 0)
             enc.setFragmentTexture(uvTex, index: 1)
             enc.setFragmentSamplerState(sampler, index: 0)
-            var tenFlag: UInt32 = is10Bit ? 1 : 0
-            enc.setFragmentBytes(&tenFlag, length: MemoryLayout<UInt32>.stride, index: 0)
+            let isFullRange = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                               pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+            var isBT601 = false
+            if let mat = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) {
+                isBT601 = CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4)
+            }
+            var yuvFlags: UInt32 = (isFullRange ? 1 : 0) | (isBT601 ? 2 : 0) | (is10Bit ? 4 : 0)
+            enc.setFragmentBytes(&yuvFlags, length: MemoryLayout<UInt32>.stride, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             enc.endEncoding()
 
@@ -407,7 +457,7 @@ final class MetalRemoteCanvasView: NSView {
             cmdBuf.addCompletedHandler { _ in
                 withExtendedLifetime(hold) {}
             }
-        } else if let pipeline = bgraPipeline {
+        } else if pixFmt == kCVPixelFormatType_32BGRA, let pipeline = bgraPipeline {
             var cvTex: CVMetalTexture?
             guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &cvTex) == kCVReturnSuccess,
                   let cv = cvTex,
@@ -556,9 +606,36 @@ final class MetalRemoteCanvasView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if let idx = Self.displayHotkeyIndex(for: event) {
+            onSelectDisplayIndex?(idx)
+            return
+        }
+        if tryHandlePasteFiles(event) {
+            return
+        }
         guard inputEnabled else { return }
         let flags = InputModifierSanitizer.cgFlags(from: event.modifierFlags)
         onInputEvent?(.keyDown(keyCode: event.keyCode, flags: flags))
+    }
+
+    private func tryHandlePasteFiles(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Cmd+V (keyCode 9)
+        guard event.keyCode == 9 && flags == [.command] else { return false }
+        let pb = NSPasteboard.general
+        guard let types = pb.types, types.contains(.fileURL),
+              let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              !urls.isEmpty else { return false }
+        onFileDrop?(urls)
+        return true
+    }
+
+    private static func displayHotkeyIndex(for event: NSEvent) -> Int? {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags == [.control, .option] else { return nil }
+        // ANSI number key codes 1..9
+        let map: [UInt16: Int] = [18: 0, 19: 1, 20: 2, 21: 3, 23: 4, 22: 5, 26: 6, 28: 7, 25: 8]
+        return map[event.keyCode]
     }
 
     override func keyUp(with event: NSEvent) {
@@ -595,6 +672,7 @@ struct MetalVideoView: NSViewRepresentable {
     var onInputEvent: (RemoteInputEvent) -> Void
     var onFileDrop: ([URL]) -> Void
     var onTopEdgeHover: (Bool) -> Void
+    var onSelectDisplayIndex: (Int) -> Void
 
     func makeNSView(context: Context) -> MetalRemoteCanvasView {
         let view = MetalRemoteCanvasView(frame: .zero)
@@ -606,6 +684,7 @@ struct MetalVideoView: NSViewRepresentable {
         view.onInputEvent = onInputEvent
         view.onFileDrop = onFileDrop
         view.onTopEdgeHover = onTopEdgeHover
+        view.onSelectDisplayIndex = onSelectDisplayIndex
         frameRelay.attach(view)
         return view
     }
@@ -619,6 +698,7 @@ struct MetalVideoView: NSViewRepresentable {
         nsView.onInputEvent = onInputEvent
         nsView.onFileDrop = onFileDrop
         nsView.onTopEdgeHover = onTopEdgeHover
+        nsView.onSelectDisplayIndex = onSelectDisplayIndex
     }
 }
 

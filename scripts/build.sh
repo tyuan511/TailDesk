@@ -51,6 +51,10 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>TailDesk 需要访问局域网或 Tailscale 网络以建立 WebRTC 远程桌面连接。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_taildesk._tcp</string>
+    </array>
     <key>NSScreenCaptureUsageDescription</key>
     <string>TailDesk 需要屏幕录制权限以通过 ScreenCaptureKit 捕获并串流本机画面。</string>
     <key>NSAccessibilityUsageDescription</key>
@@ -59,5 +63,17 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+# Prefer a real signing identity (preserves macOS Screen Recording / Accessibility TCC across rebuilds).
+# Override with TAILDESK_CODESIGN_IDENTITY="..." or pass "-" for ad-hoc.
+SIGN_ID="${TAILDESK_CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p; s/.*"\(Apple Development: [^"]*\)".*/\1/p' \
+        | head -n 1 || true)"
+fi
+if [[ -z "$SIGN_ID" ]]; then
+    SIGN_ID="-"
+fi
+echo "==> Signing with: $SIGN_ID"
+codesign --force --deep --sign "$SIGN_ID" "$APP"
 echo "==> Done: $APP"

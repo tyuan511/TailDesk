@@ -1,6 +1,6 @@
 use crate::models::{DisplayInfo, MachineRecord, QualityConfig};
 use crate::rtc_engine::{EngineCallbacks, TailDeskEngine};
-use crate::signaling::get_health;
+use crate::signaling::{get_health, get_health_for_client};
 use crate::store::{
     default_store_path, discover_tailscale_peers, load_machines, local_hostname,
     local_ipv4_addresses, save_machines,
@@ -31,6 +31,7 @@ pub struct TDCallbacks {
     pub on_input_json: Option<extern "C" fn(*mut c_void, *const c_char)>,
     pub on_file_event_json: Option<extern "C" fn(*mut c_void, *const c_char)>,
     pub on_stats_json: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    pub on_audio_frame: Option<extern "C" fn(*mut c_void, *const u8, usize)>,
 }
 
 pub struct TDEngineHandle {
@@ -106,6 +107,11 @@ pub extern "C" fn td_engine_create(cbs: TDCallbacks) -> *mut TDEngineHandle {
                 let cj = CString::new(json).unwrap_or_default();
                 f(ctx.ptr(), cj.as_ptr());
             }
+        }));
+    }
+    if let Some(f) = cbs.on_audio_frame {
+        ec.on_audio_frame = Some(Arc::new(move |data| {
+            f(ctx.ptr(), data.as_ptr(), data.len());
         }));
     }
 
@@ -197,6 +203,16 @@ pub extern "C" fn td_send_hevc_frame(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn td_send_audio(handle: *mut TDEngineHandle, data: *const u8, len: usize) {
+    if handle.is_null() || data.is_null() || len == 0 {
+        return;
+    }
+    let h = unsafe { &*handle };
+    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+    h.engine.send_audio(slice);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn td_request_keyframe(handle: *mut TDEngineHandle) {
     if !handle.is_null() {
         let h = unsafe { &*handle };
@@ -227,6 +243,26 @@ pub extern "C" fn td_set_quality_json(handle: *mut TDEngineHandle, json: *const 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn td_set_device_id(handle: *mut TDEngineHandle, device_id: *const c_char) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &*handle };
+    h.engine.set_device_id(cstr_to_str(device_id).to_string());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn td_set_trusted_ids_json(handle: *mut TDEngineHandle, json: *const c_char) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &*handle };
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(cstr_to_str(json)) {
+        h.engine.set_trusted_ids(list);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn td_send_control_json(handle: *mut TDEngineHandle, json: *const c_char) {
     if !handle.is_null() {
         let h = unsafe { &*handle };
@@ -250,6 +286,14 @@ pub extern "C" fn td_send_file(handle: *mut TDEngineHandle, path: *const c_char)
         if !s.is_empty() {
             h.engine.send_file(PathBuf::from(s));
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn td_cancel_file(handle: *mut TDEngineHandle, transfer_id: u64) {
+    if !handle.is_null() {
+        let h = unsafe { &*handle };
+        h.engine.cancel_file(transfer_id);
     }
 }
 
@@ -297,8 +341,23 @@ pub extern "C" fn td_save_machines_json(json: *const c_char) -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn td_probe_host_json(host: *const c_char, port: u16) -> *mut c_char {
+    td_probe_host_for_client_json(host, port, std::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn td_probe_host_for_client_json(
+    host: *const c_char,
+    port: u16,
+    client_id: *const c_char,
+) -> *mut c_char {
     let t0 = Instant::now();
-    match get_health(cstr_to_str(host), port) {
+    let cid = cstr_to_str(client_id);
+    let res = if cid.is_empty() {
+        get_health(cstr_to_str(host), port)
+    } else {
+        get_health_for_client(cstr_to_str(host), port, cid)
+    };
+    match res {
         Ok(h) => {
             let rtt_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
             to_c_string(

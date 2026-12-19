@@ -91,13 +91,13 @@ enum QualityPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     func defaultConfig() -> QualityConfig {
         switch self {
         case .auto:
-            QualityConfig(preset: .auto, maxBitrateMbps: 32, minBitrateMbps: 3, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: false, wifiPacing: true)
+            QualityConfig(preset: .auto, maxBitrateMbps: 40, minBitrateMbps: 4, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: true, wifiPacing: true)
         case .sharp:
-            QualityConfig(preset: .sharp, maxBitrateMbps: 38, minBitrateMbps: 8, targetFps: 60, scale: 1.0, prefer444: true, prefer10bit: true, staticSharp: true, hidpi: true, wifiPacing: true)
+            QualityConfig(preset: .sharp, maxBitrateMbps: 50, minBitrateMbps: 10, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: true, staticSharp: true, hidpi: true, wifiPacing: true)
         case .balanced:
-            QualityConfig(preset: .balanced, maxBitrateMbps: 22, minBitrateMbps: 4, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: false, wifiPacing: true)
+            QualityConfig(preset: .balanced, maxBitrateMbps: 28, minBitrateMbps: 5, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: true, wifiPacing: true)
         case .lowLatency:
-            QualityConfig(preset: .lowLatency, maxBitrateMbps: 14, minBitrateMbps: 2.5, targetFps: 60, scale: 0.75, prefer444: false, prefer10bit: false, staticSharp: false, hidpi: false, wifiPacing: false)
+            QualityConfig(preset: .lowLatency, maxBitrateMbps: 16, minBitrateMbps: 3, targetFps: 60, scale: 0.75, prefer444: false, prefer10bit: false, staticSharp: false, hidpi: false, wifiPacing: false)
         }
     }
 }
@@ -268,6 +268,7 @@ struct FileTransferItem: Identifiable, Sendable {
     var verified: Bool
     var savedPath: String?
     var error: String?
+    var sourcePath: String? = nil
 
     var progress: Double {
         guard totalBytes > 0 else { return completed ? 1.0 : 0.0 }
@@ -313,29 +314,59 @@ struct ProbeHealth: Codable, Sendable {
     var arch: String
     var displays: [DisplayInfo]
     var pinRequired: Bool
+    var deviceID: String
 
     enum CodingKeys: String, CodingKey {
         case ok, name, version, arch, displays
         case pinRequired = "pin_required"
+        case deviceID = "device_id"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        name = try c.decode(String.self, forKey: .name)
+        version = try c.decode(String.self, forKey: .version)
+        arch = try c.decode(String.self, forKey: .arch)
+        displays = try c.decode([DisplayInfo].self, forKey: .displays)
+        pinRequired = try c.decode(Bool.self, forKey: .pinRequired)
+        deviceID = try c.decodeIfPresent(String.self, forKey: .deviceID) ?? ""
     }
 }
 
+struct TrustedDevice: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var addedAt: UInt64
+}
+
+struct DiscoveredHostEntry: Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var host: String
+    var port: UInt16
+    var deviceID: String
+    var source: String
+    var rttMs: Double?
+    var pinRequired: Bool
+    var isOnline: Bool
+    var isSaved: Bool
+    var isTrusted: Bool
+    var machine: MachineRecord
+}
+
 enum SidebarSection: String, CaseIterable, Identifiable {
-    case machines = "远程机器"
-    case host = "被控服务"
-    case quality = "画质与编码"
-    case files = "文件传输"
-    case diagnostics = "性能诊断"
+    case devices = "设备"
+    case files = "传输"
+    case settings = "设置"
 
     var id: String { rawValue }
 
     var systemImage: String {
         switch self {
-        case .machines: "desktopcomputer.and.macbook"
-        case .host: "antenna.radiowaves.left.and.right"
-        case .quality: "slider.horizontal.below.rectangle"
+        case .devices: "desktopcomputer"
         case .files: "arrow.up.arrow.down.circle"
-        case .diagnostics: "waveform.path.ecg"
+        case .settings: "gearshape"
         }
     }
 }

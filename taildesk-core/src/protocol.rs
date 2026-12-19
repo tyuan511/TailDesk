@@ -172,6 +172,21 @@ impl IncomingFiles {
         self.download_dir = dir;
     }
 
+    pub fn cancel(&mut self, transfer_id: u64) -> Option<FileEvent> {
+        let entry = self.entries.remove(&transfer_id)?;
+        drop(entry.file);
+        let _ = fs::remove_file(&entry.tmp_path);
+        Some(FileEvent::Completed {
+            transfer_id,
+            direction: "receive".to_string(),
+            file_name: entry.file_name,
+            total_bytes: entry.expected_size,
+            saved_path: None,
+            verified: false,
+            error: Some("已取消".to_string()),
+        })
+    }
+
     pub fn register_offer(
         &mut self,
         transfer_id: u64,

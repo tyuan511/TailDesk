@@ -24,6 +24,26 @@ struct TailDeskApp: App {
             CommandGroup(replacing: .newItem) {}
         }
 
+        WindowGroup("远程桌面", id: "viewer", for: String.self) { $sessionID in
+            if let sid = sessionID, let session = appState.sessions[sid] {
+                RemoteViewerView(
+                    session: session,
+                    onDisconnect: {
+                        appState.closeSession(id: sid)
+                    }
+                )
+                .frame(minWidth: 800, minHeight: 520)
+                .navigationTitle(session.machine.name)
+            } else {
+                Text("会话已结束")
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 420, minHeight: 280)
+            }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1280, height: 820)
+        .restorationBehavior(.disabled)
+
         MenuBarExtra {
             TailDeskMenuBarContent(state: appState)
         } label: {
@@ -38,7 +58,7 @@ struct TailDeskApp: App {
         if appState.isHosting {
             return "antenna.radiowaves.left.and.right"
         }
-        if appState.isViewingRemote {
+        if !appState.sessions.isEmpty {
             return "display"
         }
         return "macmini"
@@ -66,6 +86,11 @@ private struct TailDeskMenuBarContent: View {
         }
 
         Toggle("被控期间防休眠", isOn: $state.preventSleepWhileHosting)
+        Toggle("被控期间静音本机", isOn: $state.muteHostSpeaker)
+        Toggle("断开后自动锁屏", isOn: $state.autoLockOnDisconnect)
+        Button(state.hostPrivacyActive ? "关闭本机防窥黑屏" : "开启本机防窥黑屏") {
+            state.toggleHostPrivacyShield()
+        }
         Toggle(
             "开机自启动",
             isOn: Binding(
@@ -85,18 +110,18 @@ private struct TailDeskMenuBarContent: View {
 
         Button("退出 TailDesk") {
             state.stopHosting()
-            state.disconnectSession()
+            state.disconnectAllSessions()
             NSApp.terminate(nil)
         }
         .keyboardShortcut("q")
     }
 
     private var statusLine: String {
+        if !state.sessions.isEmpty {
+            return "TailDesk · 已连接 \(state.sessions.count) 台设备"
+        }
         if state.isHosting {
             return state.sessionState == "connected" ? "TailDesk · 正在被控中" : "TailDesk · 等待远端连接"
-        }
-        if state.isViewingRemote {
-            return state.isReconnecting ? "TailDesk · 正在重连 \(state.activeRemoteName)" : "TailDesk · 已连接 \(state.activeRemoteName)"
         }
         return "TailDesk · 就绪"
     }

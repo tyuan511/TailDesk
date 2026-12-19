@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpOffer, SdpPendingOffer};
-use str0m::channel::{ChannelConfig, ChannelId};
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
@@ -24,6 +24,7 @@ use str0m::{Candidate, Event, Input, Output, Rtc};
 const CH_CONTROL: &str = "control";
 const CH_INPUT: &str = "input";
 const CH_FILES: &str = "files";
+const CH_AUDIO: &str = "audio";
 
 /// Maximum file chunks buffered in SCTP send queue before applying backpressure.
 const FILE_BUFFER_HIGH_WATER: usize = 384 * 1024;
@@ -39,6 +40,7 @@ pub struct EngineCallbacks {
     pub on_input_json: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     pub on_file_event: Option<Arc<dyn Fn(&FileEvent) + Send + Sync>>,
     pub on_stats: Option<Arc<dyn Fn(&SessionStats) + Send + Sync>>,
+    pub on_audio_frame: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
 }
 
 struct EncodedFrame {
@@ -51,6 +53,8 @@ enum EngineCmd {
     SendControl(String),
     SendInput(String),
     SendFile(PathBuf),
+    CancelFile(u64),
+    SendAudio(Vec<u8>),
     SetQuality(QualityConfig),
     RequestKeyframe,
     SetDownloadDir(PathBuf),
@@ -140,6 +144,8 @@ pub struct TailDeskEngine {
     worker: Arc<Mutex<Option<ActiveWorker>>>,
     next_transfer_id: Arc<AtomicU64>,
     host_pin: Arc<Mutex<String>>,
+    device_id: Arc<Mutex<String>>,
+    trusted_ids: Arc<Mutex<Vec<String>>>,
 }
 
 impl TailDeskEngine {
@@ -153,6 +159,20 @@ impl TailDeskEngine {
             worker: Arc::new(Mutex::new(None)),
             next_transfer_id: Arc::new(AtomicU64::new(1)),
             host_pin: Arc::new(Mutex::new(String::new())),
+            device_id: Arc::new(Mutex::new(String::new())),
+            trusted_ids: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn set_device_id(&self, id: String) {
+        if let Ok(mut d) = self.device_id.lock() {
+            *d = id;
+        }
+    }
+
+    pub fn set_trusted_ids(&self, ids: Vec<String>) {
+        if let Ok(mut t) = self.trusted_ids.lock() {
+            *t = ids;
         }
     }
 
@@ -196,17 +216,27 @@ impl TailDeskEngine {
         let quality = self.quality.clone();
         let worker_slot = self.worker.clone();
         let host_pin = self.host_pin.clone();
+        let device_id = self.device_id.clone();
+        let trusted_ids = self.trusted_ids.clone();
         let next_tid = self.next_transfer_id.clone();
 
         let pin_required = !pin.is_empty();
+        let trusted_for_offer = trusted_ids.clone();
         let srv = SignalingServer::start(
             bind_addr,
             port,
             pin_required,
+            device_id,
+            trusted_ids,
             displays.clone(),
-            Arc::new(move |req: OfferRequest| {
+            Arc::new(move |req: OfferRequest, local_ip: Option<IpAddr>| {
+                let is_trusted = !req.client_id.is_empty()
+                    && trusted_for_offer
+                        .lock()
+                        .map(|list| list.iter().any(|id| id == &req.client_id))
+                        .unwrap_or(false);
                 let expected = host_pin.lock().map(|p| p.clone()).unwrap_or_default();
-                if !expected.is_empty() && req.pin != expected {
+                if !is_trusted && !expected.is_empty() && req.pin != expected {
                     return AnswerResponse {
                         ok: false,
                         answer_sdp: String::new(),
@@ -228,9 +258,10 @@ impl TailDeskEngine {
                     .unwrap_or_else(|_| default_download_dir());
                 let disp_snapshot = displays.lock().map(|v| v.clone()).unwrap_or_default();
 
+                let host_bind_ip = local_ip.filter(|ip| ip.is_ipv4());
                 match spawn_host_worker(
                     req.offer_sdp,
-                    None,
+                    host_bind_ip,
                     callbacks.clone(),
                     q,
                     dl,
@@ -284,11 +315,14 @@ impl TailDeskEngine {
             .map(|v| v.clone())
             .unwrap_or_else(|_| default_download_dir());
 
-        let (offer_sdp, setup) = create_client_offer(None, q.clone())?;
+        let route_ip = discover_route_local_ip(host, port).filter(|ip| ip.is_ipv4());
+        let (offer_sdp, setup) = create_client_offer(route_ip, q.clone())?;
+        let client_id = self.device_id.lock().map(|s| s.clone()).unwrap_or_default();
         let req = OfferRequest {
             offer_sdp,
             pin: pin.to_string(),
             client_name: local_hostname(),
+            client_id,
         };
         let ans = post_offer(host, port, &req)?;
         if !ans.ok {
@@ -384,6 +418,24 @@ impl TailDeskEngine {
             }
         }
     }
+
+    pub fn cancel_file(&self, transfer_id: u64) {
+        if let Ok(slot) = self.worker.lock() {
+            if let Some(w) = slot.as_ref() {
+                let _ = w.cmd_tx.send(EngineCmd::CancelFile(transfer_id));
+                w.wake.wake();
+            }
+        }
+    }
+
+    pub fn send_audio(&self, data: &[u8]) {
+        if let Ok(slot) = self.worker.lock() {
+            if let Some(w) = slot.as_ref() {
+                let _ = w.cmd_tx.send(EngineCmd::SendAudio(data.to_vec()));
+                w.wake.wake();
+            }
+        }
+    }
 }
 
 impl Drop for TailDeskEngine {
@@ -401,6 +453,7 @@ struct ClientOfferSetup {
     ch_ctrl: ChannelId,
     ch_input: ChannelId,
     ch_files: ChannelId,
+    ch_audio: ChannelId,
 }
 
 fn build_rtc(quality: &QualityConfig) -> Rtc {
@@ -419,6 +472,19 @@ fn build_rtc(quality: &QualityConfig) -> Rtc {
         .set_sctp_max_buffered_amount(2 * 1024 * 1024)
         .set_stats_interval(Some(Duration::from_millis(500)))
         .build(Instant::now())
+}
+
+fn discover_route_local_ip(host: &str, port: u16) -> Option<IpAddr> {
+    use std::net::ToSocketAddrs;
+    let remote = format!("{host}:{port}").to_socket_addrs().ok()?.next()?;
+    let probe = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).ok()?;
+    probe.connect(remote).ok()?;
+    let local = probe.local_addr().ok()?.ip();
+    if local.is_unspecified() {
+        None
+    } else {
+        Some(local)
+    }
 }
 
 fn bind_udp(bind_ip: Option<IpAddr>) -> Result<(UdpSocket, SocketAddr, Vec<Candidate>), String> {
@@ -481,10 +547,8 @@ fn bind_udp(bind_ip: Option<IpAddr>) -> Result<(UdpSocket, SocketAddr, Vec<Candi
                     }
                 }
             }
-            if cands.is_empty() {
-                if let Ok(c) = Candidate::host(SocketAddr::from(([127, 0, 0, 1], port)), "udp") {
-                    cands.push(c);
-                }
+            if let Ok(c) = Candidate::host(SocketAddr::from(([127, 0, 0, 1], port)), "udp") {
+                cands.push(c);
             }
         }
     }
@@ -518,6 +582,12 @@ fn create_client_offer(
         ordered: true,
         ..Default::default()
     });
+    let ch_audio = change.add_channel_with_config(ChannelConfig {
+        label: CH_AUDIO.into(),
+        ordered: false,
+        reliability: Reliability::MaxRetransmits { retransmits: 0 },
+        ..Default::default()
+    });
 
     let (offer, pending) = change
         .apply()
@@ -535,6 +605,7 @@ fn create_client_offer(
             ch_ctrl,
             ch_input,
             ch_files,
+            ch_audio,
         },
     ))
 }
@@ -581,6 +652,8 @@ fn spawn_host_worker(
                 ch_ctrl: None,
                 ch_input: None,
                 ch_files: None,
+                ch_audio: None,
+                audio_open: false,
                 callbacks,
                 adaptive: AdaptiveBitrateController::new(quality),
                 incoming_files: IncomingFiles::new(download_dir),
@@ -664,6 +737,8 @@ fn spawn_client_worker(
                 ch_ctrl: Some(setup.ch_ctrl),
                 ch_input: Some(setup.ch_input),
                 ch_files: Some(setup.ch_files),
+                ch_audio: Some(setup.ch_audio),
+                audio_open: false,
                 callbacks,
                 adaptive: AdaptiveBitrateController::new(quality),
                 incoming_files: IncomingFiles::new(download_dir),
@@ -799,6 +874,8 @@ struct SessionLoopState {
     ch_ctrl: Option<ChannelId>,
     ch_input: Option<ChannelId>,
     ch_files: Option<ChannelId>,
+    ch_audio: Option<ChannelId>,
+    audio_open: bool,
     callbacks: Arc<EngineCallbacks>,
     adaptive: AdaptiveBitrateController,
     incoming_files: IncomingFiles,
@@ -828,6 +905,19 @@ impl SessionLoopState {
             while let Ok(cmd) = self.cmd_rx.try_recv() {
                 match cmd {
                     EngineCmd::Stop => {
+                        if self.stats.control_open {
+                            self.write_text_channel(self.ch_ctrl, r#"{"type":"bye"}"#);
+                            // Flush the SCTP bye packet onto UDP before closing socket.
+                            for _ in 0..8 {
+                                match self.rtc.poll_output() {
+                                    Ok(Output::Transmit(t)) => {
+                                        let _ = self.socket.send_to(&t.contents, t.destination);
+                                    }
+                                    Ok(Output::Event(_)) => {}
+                                    _ => break,
+                                }
+                            }
+                        }
                         self.rtc.disconnect();
                         self.stop.store(true, Ordering::Relaxed);
                         break;
@@ -850,6 +940,43 @@ impl SessionLoopState {
                     }
                     EngineCmd::SetDownloadDir(dir) => {
                         self.incoming_files.set_download_dir(dir);
+                    }
+                    EngineCmd::CancelFile(tid) => {
+                        let mut cancelled_evt: Option<FileEvent> = None;
+                        if let Some(pos) = self.outgoing_queue.iter().position(|o| o.transfer_id == tid) {
+                            let bad = self.outgoing_queue.remove(pos).unwrap();
+                            cancelled_evt = Some(FileEvent::Completed {
+                                transfer_id: tid,
+                                direction: "send".into(),
+                                file_name: bad.file_name,
+                                total_bytes: bad.total_bytes,
+                                saved_path: None,
+                                verified: false,
+                                error: Some("已取消".into()),
+                            });
+                        } else if let Some(evt) = self.incoming_files.cancel(tid) {
+                            cancelled_evt = Some(evt);
+                        }
+                        if let Ok(json) = serde_json::to_string(&ControlMsg::FileCancel { transfer_id: tid }) {
+                            self.write_text_channel(self.ch_ctrl, &json);
+                        }
+                        if let Some(evt) = cancelled_evt {
+                            if let Some(cb) = &self.callbacks.on_file_event {
+                                cb(&evt);
+                            }
+                        }
+                    }
+                    EngineCmd::SendAudio(pcm) => {
+                        if self.audio_open {
+                            if let Some(id) = self.ch_audio {
+                                if let Some(mut ch) = self.rtc.channel(id) {
+                                    // Drop stale audio packets instead of building jitter/latency.
+                                    if ch.buffered_amount() < 16 * 1024 {
+                                        let _ = ch.write(true, &pcm);
+                                    }
+                                }
+                            }
+                        }
                     }
                     EngineCmd::SendFile(path) => {
                         let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
@@ -1157,9 +1284,13 @@ impl SessionLoopState {
                 }
             }
             Event::MediaData(md) => {
+                if !md.contiguous {
+                    self.send_pli();
+                    return;
+                }
                 self.stats.frames_received += 1;
                 if let Some(cb) = &self.callbacks.on_video_frame {
-                    let is_kf = md.contiguous && md.data.len() > 4 && is_hevc_keyframe(&md.data);
+                    let is_kf = md.data.len() > 4 && is_hevc_keyframe(&md.data);
                     let pts_us = (md.time.as_seconds() * 1_000_000.0) as u64;
                     cb(&md.data, is_kf, pts_us);
                 }
@@ -1181,16 +1312,23 @@ impl SessionLoopState {
                             ch.set_buffered_amount_low_threshold(FILE_BUFFER_LOW_WATER);
                         }
                     }
+                    CH_AUDIO => {
+                        self.ch_audio = Some(id);
+                        self.audio_open = true;
+                    }
                     _ => {}
                 }
             }
             Event::ChannelClose(id) => {
                 if self.ch_ctrl == Some(id) {
                     self.stats.control_open = false;
+                    self.stop.store(true, Ordering::Relaxed);
                 } else if self.ch_input == Some(id) {
                     self.stats.input_open = false;
                 } else if self.ch_files == Some(id) {
                     self.stats.files_open = false;
+                } else if self.ch_audio == Some(id) {
+                    self.audio_open = false;
                 }
             }
             Event::ChannelBufferedAmountLow(id) => {
@@ -1208,6 +1346,10 @@ impl SessionLoopState {
                         if let Some(cb) = &self.callbacks.on_input_json {
                             cb(text);
                         }
+                    }
+                } else if self.ch_audio == Some(cd.id) {
+                    if let Some(cb) = &self.callbacks.on_audio_frame {
+                        cb(&cd.data);
                     }
                 } else if self.ch_files == Some(cd.id) {
                     if let Some((tid, idx, body)) = decode_file_chunk(&cd.data) {
@@ -1306,6 +1448,10 @@ impl SessionLoopState {
     }
 
     fn handle_control_message(&mut self, text: &str) {
+        if text.contains("\"type\":\"bye\"") || text.contains("\"type\": \"bye\"") {
+            self.stop.store(true, Ordering::Relaxed);
+            return;
+        }
         if let Ok(msg) = serde_json::from_str::<ControlMsg>(text) {
             match &msg {
                 ControlMsg::KeyframeReq => {
@@ -1338,6 +1484,26 @@ impl SessionLoopState {
                         *file_size,
                         sha256.clone(),
                     ) {
+                        if let Some(cb) = &self.callbacks.on_file_event {
+                            cb(&evt);
+                        }
+                    }
+                }
+                ControlMsg::FileCancel { transfer_id } => {
+                    if let Some(pos) = self.outgoing_queue.iter().position(|o| o.transfer_id == *transfer_id) {
+                        let bad = self.outgoing_queue.remove(pos).unwrap();
+                        if let Some(cb) = &self.callbacks.on_file_event {
+                            cb(&FileEvent::Completed {
+                                transfer_id: *transfer_id,
+                                direction: "send".into(),
+                                file_name: bad.file_name,
+                                total_bytes: bad.total_bytes,
+                                saved_path: None,
+                                verified: false,
+                                error: Some("对端已取消".into()),
+                            });
+                        }
+                    } else if let Some(evt) = self.incoming_files.cancel(*transfer_id) {
                         if let Some(cb) = &self.callbacks.on_file_event {
                             cb(&evt);
                         }

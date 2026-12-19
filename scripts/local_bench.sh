@@ -67,10 +67,17 @@ while kill -0 "$CLIENT_PID" 2>/dev/null; do
   fi
   sleep 0.25
 done
-wait "$CLIENT_PID" || true
+wait "$CLIENT_PID"
 
 if [[ -f "$OUT_JSON" ]]; then
   cat "$OUT_JSON"
+  # A successful handshake and an all-zero summary used to mask a blocked
+  # VideoToolbox callback. Require an actual Metal presentation after warmup.
+  frames=$(plutil -extract frames raw -o - "$OUT_JSON")
+  if [[ ! "$frames" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: No video frames presented after warmup (see /tmp/td_bench_{host,client}.log)" >&2
+    exit 1
+  fi
 else
   echo "ERROR: Missing output JSON $OUT_JSON" >&2
   cat /tmp/td_bench_host.log /tmp/td_bench_client.log >&2

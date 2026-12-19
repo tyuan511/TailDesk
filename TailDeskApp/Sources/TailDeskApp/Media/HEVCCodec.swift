@@ -66,7 +66,13 @@ final class HEVCEncoder: @unchecked Sendable {
     private var congestionTightCap = false
     private var dynamicStaticMode = false
     private var lastQualitySwitchNs: UInt64 = 0
-    private let lock = NSLock()
+    // Only submission/configuration take sessionLock. VideoToolbox can wait for
+    // its output callback during ANY session call, including SetProperty.
+    // Never acquire sessionLock from that callback or from TailLink's I/O loop.
+    private let sessionLock = NSLock()
+    private let controlLock = NSLock()
+    private let outputLock = NSLock()
+    private var pendingRate: (mbps: Double, fps: Int32, congested: Bool)?
     private let capabilities: HEVCProbe.Capabilities
 
     private var lastEncodeStartNs: [UInt64: (startNs: UInt64, displayNs: UInt64, dirtyRatio: Double)] = [:]
@@ -90,77 +96,71 @@ final class HEVCEncoder: @unchecked Sendable {
         let newW = max(64, width & ~1)
         let newH = max(64, height & ~1)
 
-        var oldSession: VTCompressionSession?
-        lock.lock()
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
         self.staticSharp = config.staticSharp
         self.currentFps = Int32(max(15, min(120, config.targetFps)))
 
         if session == nil || self.width != newW || self.height != newH || self.use10Bit != target10 || self.use444 != target444 {
-            oldSession = session
+            let oldSession = session
             session = nil
             self.width = newW
             self.height = newH
             self.use10Bit = target10
             self.use444 = target444
-            lock.unlock()
-            if let old = oldSession {
-                VTCompressionSessionInvalidate(old)
-            }
-            lock.lock()
+            if let old = oldSession { VTCompressionSessionInvalidate(old) }
+            outputLock.withLock { lastEncodeStartNs.removeAll(keepingCapacity: true) }
             createSessionLocked()
-            lock.unlock()
         } else {
             applyDynamicPropertiesLocked()
-            lock.unlock()
         }
     }
 
     func updateBitrate(mbps: Double, fps: UInt32, congested: Bool = false) {
-        lock.lock()
-        defer { lock.unlock() }
-        currentBitrateMbps = max(1.0, min(100.0, mbps))
-        currentFps = Int32(max(15, min(120, fps)))
-        congestionTightCap = congested
-        applyDynamicPropertiesLocked()
+        // Coalesce ABR changes. The capture thread applies the latest value
+        // before submitting the next frame, never on the heartbeat thread.
+        controlLock.withLock {
+            pendingRate = (max(1.0, min(100.0, mbps)), Int32(max(15, min(120, fps))), congested)
+        }
     }
 
     func requestKeyframe() {
-        lock.lock()
-        forceNextKeyframe = true
-        lock.unlock()
+        controlLock.withLock { forceNextKeyframe = true }
     }
 
     func acknowledgeLTR(token: UInt32) {
         guard token != 0 else { return }
-        lock.lock()
-        lastAckedLTRToken = token
-        lock.unlock()
+        controlLock.withLock { lastAckedLTRToken = token }
     }
 
     /// Requests a small LTR refresh frame referencing the receiver's last acknowledged LTR frame;
     /// automatically falls back to a full IDR keyframe if LTR is inactive or no token has been acknowledged yet.
     func requestLTRRefresh() {
-        lock.lock()
-        if ltrActive && lastAckedLTRToken != 0 {
-            forceNextLTRRefresh = true
-        } else {
-            forceNextKeyframe = true
-        }
-        lock.unlock()
+        controlLock.withLock { forceNextLTRRefresh = true }
     }
 
     func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, dirtyRatio: Double = 1.0, displayTimeNs: UInt64 = 0) {
-        lock.lock()
-        guard let s = session else {
-            lock.unlock()
-            return
-        }
-        let kf = forceNextKeyframe
-        forceNextKeyframe = false
-        let ltrRefresh = forceNextLTRRefresh
-        forceNextLTRRefresh = false
-        let ackTok = lastAckedLTRToken
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        guard let s = session else { return }
+        controlLock.lock()
+        let rate = pendingRate
+        pendingRate = nil
         let isLTR = ltrActive
+        let ackTok = lastAckedLTRToken
+        let ltrRefresh = forceNextLTRRefresh
+        let kf = forceNextKeyframe || (ltrRefresh && (!isLTR || ackTok == 0))
+        forceNextKeyframe = false
+        forceNextLTRRefresh = false
+        controlLock.unlock()
+
+        if let rate {
+            let fpsChanged = currentFps != rate.fps
+            currentBitrateMbps = rate.mbps
+            currentFps = rate.fps
+            congestionTightCap = rate.congested
+            applyDynamicPropertiesLocked(rateOnly: !fpsChanged)
+        }
         let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
         let nowNs = tailDeskUptimeNs()
         // Dynamic static/motion QP switching with 300ms hysteresis: razor-sharp text when static, smooth when scrolling.
@@ -174,11 +174,10 @@ final class HEVCEncoder: @unchecked Sendable {
                 VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
             }
         }
-        lastEncodeStartNs[ptsUs] = (nowNs, displayTimeNs > 0 ? displayTimeNs : nowNs, dirtyRatio)
-        if lastEncodeStartNs.count > 64 {
-            lastEncodeStartNs.removeAll(keepingCapacity: true)
+        outputLock.withLock {
+            if lastEncodeStartNs.count >= 64 { lastEncodeStartNs.removeAll(keepingCapacity: true) }
+            lastEncodeStartNs[ptsUs] = (nowNs, displayTimeNs > 0 ? displayTimeNs : nowNs, dirtyRatio)
         }
-        lock.unlock()
 
         // Preserve existing SCK color attachments (present on 8-bit 420v). On 10-bit x420/xf20,
         // SCK ignores colorMatrix, omits all three attachments, and encodes with BT.601 coefficients;
@@ -210,7 +209,7 @@ final class HEVCEncoder: @unchecked Sendable {
         }
         let frameProps: CFDictionary? = props.isEmpty ? nil : (props as CFDictionary)
         let ref = Unmanaged.passUnretained(self).toOpaque()
-        VTCompressionSessionEncodeFrame(
+        let result = VTCompressionSessionEncodeFrame(
             s,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
@@ -219,15 +218,25 @@ final class HEVCEncoder: @unchecked Sendable {
             sourceFrameRefcon: ref,
             infoFlagsOut: nil
         )
+        if result != noErr {
+            _ = outputLock.withLock { lastEncodeStartNs.removeValue(forKey: ptsUs) }
+            requestKeyframe()
+        }
     }
 
     func invalidate() {
-        lock.lock()
-        let old = session
-        session = nil
-        lock.unlock()
-        if let old {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let old = session {
+            session = nil
             VTCompressionSessionInvalidate(old)
+        }
+        outputLock.withLock { lastEncodeStartNs.removeAll(keepingCapacity: true) }
+        controlLock.withLock {
+            pendingRate = nil
+            lastAckedLTRToken = 0
+            forceNextLTRRefresh = false
+            forceNextKeyframe = true
         }
     }
 
@@ -243,8 +252,10 @@ final class HEVCEncoder: @unchecked Sendable {
             spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
         }
         ltrActive = false
-        lastAckedLTRToken = 0
-        forceNextLTRRefresh = false
+        controlLock.withLock {
+            lastAckedLTRToken = 0
+            forceNextLTRRefresh = false
+        }
         var out: VTCompressionSession?
         let callback: VTCompressionOutputCallback = { _, sourceFrameRefCon, status, _, sampleBuffer in
             guard status == noErr, let ref = sourceFrameRefCon, let sb = sampleBuffer else { return }
@@ -308,7 +319,7 @@ final class HEVCEncoder: @unchecked Sendable {
         }
         applyDynamicPropertiesLocked()
         VTCompressionSessionPrepareToEncodeFrames(s)
-        forceNextKeyframe = true
+        requestKeyframe()
 
         let info = CodecStatus(
             codec: "HEVC (H.265)",
@@ -323,7 +334,7 @@ final class HEVCEncoder: @unchecked Sendable {
         onCodecInfo?(info)
     }
 
-    private func applyDynamicPropertiesLocked() {
+    private func applyDynamicPropertiesLocked(rateOnly: Bool = false) {
         guard let s = session else { return }
         let bps = Int(currentBitrateMbps * 1_000_000.0)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
@@ -333,6 +344,7 @@ final class HEVCEncoder: @unchecked Sendable {
         let peakBytesPerWindow = Int((currentBitrateMbps * burstMult * 1_000_000.0 / 8.0) * windowSec)
         let limits: [CFNumber] = [peakBytesPerWindow as CFNumber, windowSec as CFNumber]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+        if rateOnly { return }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: currentFps as CFNumber)
         let baseFps = Double(max(15, currentFps / 2))
         _ = VTSessionSetProperty(s, key: kVTCompressionPropertyKey_BaseLayerFrameRate, value: baseFps as CFNumber)
@@ -364,7 +376,7 @@ final class HEVCEncoder: @unchecked Sendable {
         var encodeMs = 0.0
         var displayNs: UInt64 = encDoneNs
         var dirtyRatio = 1.0
-        lock.lock()
+        outputLock.lock()
         if let meta = lastEncodeStartNs.removeValue(forKey: ptsUs) {
             encodeMs = Double(encDoneNs &- meta.startNs) / 1_000_000.0
             displayNs = meta.displayNs
@@ -392,7 +404,7 @@ final class HEVCEncoder: @unchecked Sendable {
         var rawPtr: UnsafeMutablePointer<CChar>?
         guard CMBlockBufferGetDataPointer(dataBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr) == noErr,
               let base = rawPtr else {
-            lock.unlock()
+            outputLock.unlock()
             return
         }
 
@@ -412,12 +424,12 @@ final class HEVCEncoder: @unchecked Sendable {
         }
 
         let payload = annexBBuffer.isEmpty ? nil : Data(annexBBuffer)
-        lock.unlock()
+        outputLock.unlock()
 
         if let payload {
             FrameTraceRecorder.shared.record(bytes: payload.count, isKeyframe: isKeyframe, isDroppable: isDroppable, dirtyRatio: dirtyRatio)
             if isKeyframe && ProcessInfo.processInfo.environment["TAILDESK_LOG"] == "1" {
-                let line = "[ENC] KF \(width)x\(height) \(use10Bit ? "10b" : "8b") bytes=\(payload.count)\n"
+                let line = "[ENC] KF bytes=\(payload.count)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
             }
             let st = FrameStageTimestamps(displayNs: displayNs, encodeDoneNs: encDoneNs)
@@ -536,7 +548,15 @@ final class HEVCDecoder: @unchecked Sendable {
             flush(n)
         }
 
+        // Retire the old decoder after releasing the callback's metadata lock.
+        var retired: VTDecompressionSession?
+        defer {
+            if let retired { VTDecompressionSessionInvalidate(retired) }
+        }
         if paramsChanged || formatDesc == nil, let v = vps, let s = sps, let p = pps {
+            retired = session
+            session = nil
+            formatDesc = nil
             rebuildSessionLocked(vps: v, sps: s, pps: p)
         }
         guard let fd = formatDesc, let sess = session, hasVCL, !hvccBuffer.isEmpty else {
@@ -645,10 +665,6 @@ final class HEVCDecoder: @unchecked Sendable {
         }
         guard status == noErr, let desc = newDesc else { return }
 
-        if let s = session {
-            VTDecompressionSessionInvalidate(s)
-            session = nil
-        }
         formatDesc = desc
         let dims = CMVideoFormatDescriptionGetDimensions(desc)
         onResolution?(Int(dims.width), Int(dims.height))

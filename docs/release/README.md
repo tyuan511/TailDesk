@@ -33,11 +33,11 @@ gh run list --workflow release.yml
 - `vX.Y.Z` → 正式版。不要重写已发布标签。
 - 仅支持 macOS 26+ 的 Apple 芯片 Mac。发布附件为公证并装订票据的应用 ZIP 和同名 `.sha256`。解压后验证：`xcrun stapler validate TailDesk.app`、`spctl -a -t exec -vv TailDesk.app`。
 
-## 云签名权限不足时 / Locally notarized builds
+## 独立云端构建 / Hosted builds
 
-If Apple denies cloud signing, leave the original annotated version tag in place. Only use a build from that exact source. Sign locally with Developer ID, notarize, staple, verify Gatekeeper and run `scripts/test-updater.sh "$zip" "$version"`. Upload the ZIP and its matching `.zip.sha256` to a **draft** on the existing version tag, using the same reviewed notes and preview flags. Never upload signing keys.
+Push the reviewed version tag after its commit is reachable from main. The macOS runner checks out the tag, tests, compiles, signs with Developer ID, notarizes, staples, verifies the real ZIP and signs its update metadata. No local ZIP, Mac, self-hosted runner or Apple cloud-signing permission is required after setup. For a new workflow, push main first and confirm GitHub has registered it before pushing the tag.
 
-After checking the draft and obtaining release approval, push a separate annotated build tag `vVERSION+notarized.SHA256` on main (replace SHA256 with the full lowercase ZIP digest). This tag is a verification request, not a new app version. For a tooling correction before publication, append a numeric attempt suffix (e.g. `.2`) without moving any existing tag. The workflow checks the source, notes and digest, validates the exact archive on macOS, signs the metadata in the release environment, then publishes only the matching draft and updates the feed. A failed public-feed step must be retried from the existing publish job, not a new build.
+To exercise the same build without publishing, push a unique annotated `vVERSION+verify.N` tag (positive N) on a main commit matching VERSION. The verification run submits to Apple and stores the signed ZIP and checksum as Actions artifacts for five days. It neither publishes a Release nor changes the feed. Do not use a verification artifact as a public release or move a public tag.
 
 ## 应用内更新 / In-app updates
 
@@ -53,6 +53,6 @@ The fifth environment secret `UPDATE_SIGNING_KEY` is a dedicated base64-encoded 
 
 The GitHub environment **release** accepts only matching version tags (`v*.*.*`). Restrict tag creation to trusted maintainers. The four Apple environment secrets are `APPLE_TEAM_ID`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, and `ASC_PRIVATE_KEY` (raw multiline App Store Connect team API key, not base64). Never commit key files or put their contents in workflow logs.
 
-The macOS runner builds ad hoc, then Xcode exports a Developer ID Application using automatic signing. On a clean runner the API key must have permission for **cloud-managed Developer ID signing** as well as notarization. A successful local export with a keychain certificate does not prove cloud signing access. No local signing private key is exported. The release fails if the signing identity, team, runtime, timestamp, notarization, stapling, Gatekeeper or checksum verification fails.
+The remaining two release environment secrets are `DEVELOPER_ID_P12_BASE64` (base64 of one password-protected Developer ID Application identity) and `DEVELOPER_ID_P12_PASSWORD`. Import only into a temporary keychain on the hosted macOS runner; the job removes the keychain on exit. The App Store Connect key is used only for notarization. Rotate both P12 secrets before certificate expiry and run a verification build. Never upload the P12 as a repository file or artifact.
 
-公证 API 可用不代表一定有云签名权限。若导出失败，先检查 Apple 团队协议、云签名权限及 Xcode 版本。临时故障修复后可用 `gh run rerun RUN_ID --failed` 重试；若已有同名草稿先核对其状态，不覆盖公开版本。需要改源码时准备新版本。公证超时后 Apple 可能仍在处理，重试前先查提交记录。
+签名、公证、装订或 Gatekeeper 检查失败时停止发布，不接受本机 ZIP 替代。公证超时后先确认 Apple 提交状态。仅在临时故障或配置已修复后重跑失败任务；已公开版本只能用原产物重试发布更新清单。

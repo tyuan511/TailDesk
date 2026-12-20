@@ -1,59 +1,53 @@
 #!/usr/bin/env bash
-# Re-sign the ad-hoc SwiftPM bundle with Xcode's cloud-managed Developer ID.
+# Sign only the SwiftPM app built by this isolated GitHub-hosted macOS job.
 set -euo pipefail
-: "${APPLE_TEAM_ID:?}" "${ASC_KEY_ID:?}" "${ASC_ISSUER_ID:?}" "${ASC_KEY_PATH:?}"
-[[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ && -s "$ASC_KEY_PATH" ]] || exit 1
+set +x
+: "${RUNNER_TEMP:?}" "${APPLE_TEAM_ID:?}" "${DEVELOPER_ID_P12_BASE64:?}" "${DEVELOPER_ID_P12_PASSWORD:?}"
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == macOS && "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || exit 1
 cd "$(dirname "$0")/.."
 version="$(scripts/version.sh)"
 app=TailDesk.app
 plist="$app/Contents/Info.plist"
-[[ "$(plutil -extract TailDeskVersion raw "$plist")" == "$version" ]] || exit 1
-build="$(plutil -extract CFBundleVersion raw "$plist")"
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-archive="$work/TailDesk.xcarchive"
-mkdir -p "$archive/Products/Applications"
-ditto "$app" "$archive/Products/Applications/$app"
-# SwiftPM produces a binary, not an Xcode archive. Supply the metadata used
-# by the Developer ID export pipeline without maintaining a second project.
-cat > "$archive/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-  <key>ArchiveVersion</key><integer>2</integer>
-  <key>CreationDate</key><date>$(date -u +%FT%TZ)</date>
-  <key>Name</key><string>TailDesk</string>
-  <key>SchemeName</key><string>TailDesk</string>
-  <key>ApplicationProperties</key><dict>
-    <key>ApplicationPath</key><string>Applications/TailDesk.app</string>
-    <key>CFBundleIdentifier</key><string>dev.fastvibe.taildesk</string>
-    <key>CFBundleShortVersionString</key><string>${version%%-*}</string>
-    <key>CFBundleVersion</key><string>$build</string>
-    <key>Team</key><string>$APPLE_TEAM_ID</string>
-  </dict>
-</dict></plist>
-PLIST
-cat > "$work/export.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-  <key>method</key><string>developer-id</string>
-  <key>teamID</key><string>$APPLE_TEAM_ID</string>
-  <key>signingStyle</key><string>automatic</string>
-  <key>manageAppVersionAndBuildNumber</key><false/>
-</dict></plist>
-PLIST
-xcodebuild -exportArchive -archivePath "$archive" -exportPath "$work/export" \
-    -exportOptionsPlist "$work/export.plist" -allowProvisioningUpdates \
-    -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" \
-    -authenticationKeyIssuerID "$ASC_ISSUER_ID"
-signed="$work/export/$app"
-codesign --verify --deep --strict --verbose=2 "$signed"
-info="$(codesign -dvvv "$signed" 2>&1)"
+[[ "$(plutil -extract CFBundleIdentifier raw "$plist")" == dev.fastvibe.taildesk ]]
+[[ "$(plutil -extract TailDeskVersion raw "$plist")" == "$version" ]]
+lipo "$app/Contents/MacOS/TailDesk" -verify_arch arm64
+
+work="$(mktemp -d "$RUNNER_TEMP/signing.XXXXXXXX")"
+keychain="$work/build.keychain-db"
+cleanup() {
+    security delete-keychain "$keychain" >/dev/null 2>&1 || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+(umask 077; printf '%s' "$DEVELOPER_ID_P12_BASE64" | /usr/bin/base64 -D > "$work/identity.p12")
+unset DEVELOPER_ID_P12_BASE64
+password="$(openssl rand -hex 32)"
+printf '::add-mask::%s\n' "$password"
+security create-keychain -p "$password" "$keychain"
+security set-keychain-settings -lut 900 "$keychain"
+security unlock-keychain -p "$password" "$keychain"
+security import "$work/identity.p12" -k "$keychain" -f pkcs12 -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+unset DEVELOPER_ID_P12_PASSWORD
+rm -f "$work/identity.p12"
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+unset password
+# The runner is disposable. Only the newly created keychain participates in signing.
+security list-keychains -d user -s "$keychain"
+identity="$(security find-identity -v -p codesigning "$keychain" | awk -v team="($APPLE_TEAM_ID)" '/"Developer ID Application: / && index($0,team) {print $2}')"
+if ! [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+    echo 'Expected exactly one valid Developer ID Application identity for the release team.' >&2
+    exit 1
+fi
+codesign --force --timestamp --options runtime --keychain "$keychain" --sign "$identity" \
+    --entitlements scripts/TailDesk.entitlements "$app"
+requirement="anchor apple generic and identifier \"dev.fastvibe.taildesk\" and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+codesign --verify --deep --strict --verbose=2 -R="${requirement}" "$app"
+info="$(codesign -dvvv "$app" 2>&1)"
 grep -q '^Authority=Developer ID Application:' <<< "$info"
 grep -qx "TeamIdentifier=$APPLE_TEAM_ID" <<< "$info"
 grep -q 'flags=.*runtime' <<< "$info"
 grep -q '^Timestamp=' <<< "$info"
-[[ "$(plutil -extract TailDeskVersion raw "$signed/Contents/Info.plist")" == "$version" ]]
-lipo "$signed/Contents/MacOS/TailDesk" -verify_arch arm64
 mkdir -p dist
 rm -rf dist/TailDesk.app
-ditto "$signed" dist/TailDesk.app
+ditto "$app" dist/TailDesk.app

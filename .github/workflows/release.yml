@@ -17,8 +17,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.source.outputs.tag }}
-      commit: ${{ steps.source.outputs.commit }}
-      digest: ${{ steps.source.outputs.digest }}
+      publish: ${{ steps.source.outputs.publish }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -29,72 +28,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME%%+notarized.*}"
-          scripts/release-notes.sh "$tag" >/dev/null
           git merge-base --is-ancestor HEAD origin/main
-          digest=''
-          if [[ "$tag" != "$GITHUB_REF_NAME" ]]; then
-            digest="${GITHUB_REF_NAME#*+notarized.}"
-            [[ "$digest" =~ ^[0-9a-f]{64}([.][1-9][0-9]*)?$ ]]
-            digest="${digest%%.*}"
-            git merge-base --is-ancestor "refs/tags/$tag" HEAD
-            # Local builds use the original source, not the cloud export script.
-            git diff --exit-code "refs/tags/$tag" HEAD -- VERSION docs/release/"$tag" TailDeskApp scripts assets benchmarks ':!scripts/export-developer-id.sh'
+          tag="v$(scripts/version.sh)"
+          scripts/release-notes.sh "$tag" >/dev/null
+          if [[ "$GITHUB_REF_NAME" == "$tag" ]]; then
+            publish=true
+          elif [[ "${GITHUB_REF_NAME%+verify.*}" == "$tag" && "$GITHUB_REF_NAME" =~ \+verify\.[1-9][0-9]*$ ]]; then
+            publish=false
+          else
+            echo 'Expected the exact VERSION tag or its +verify.N build tag.' >&2
+            exit 1
           fi
-          commit=$(git rev-parse "refs/tags/$tag^{commit}")
           {
             echo "tag=$tag"
-            echo "commit=$commit"
-            echo "digest=$digest"
+            echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
 
-  # Only maintainers can read draft releases. Keep the write token out of
-  # the build, verification and signing job. Never fetch a URL from a tag.
-  local-archive:
-    needs: validate
-    if: needs.validate.outputs.digest != ''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    timeout-minutes: 5
-    steps:
-      - name: Fetch the exact notarized build from the unpublished draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.validate.outputs.tag }}
-          DIGEST: ${{ needs.validate.outputs.digest }}
-        run: |
-          set -euo pipefail
-          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
-          zip="TailDesk-${TAG#v}-macOS-arm64.zip"
-          gh release download "$TAG" --pattern "$zip" --dir input
-          cd input
-          echo "$DIGEST  $zip" | sha256sum -c -
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: local-archive
-          path: input/*.zip
-          retention-days: 1
-          if-no-files-found: error
-
   package:
-    needs: [validate, local-archive]
-    if: >-
-      !cancelled() && needs.validate.result == 'success' &&
-      (needs.local-archive.result == 'success' || needs.validate.outputs.digest == '')
-    env:
-      TAG: ${{ needs.validate.outputs.tag }}
-      DIGEST: ${{ needs.validate.outputs.digest }}
+    needs: validate
     runs-on: macos-26
     environment: release
     timeout-minutes: 60
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ needs.validate.outputs.commit }}
           persist-credentials: false
-      - name: Test the tagged source and prepare notes
+      - name: Test and build from tagged source
         env:
           TAILDESK_CODESIGN_IDENTITY: '-'
           TAILDESK_BUILD_NUMBER: ${{ github.run_number }}
@@ -104,11 +65,16 @@ jobs:
           xcodebuild -version
           swift --version
           scripts/test-release.sh "$TAG"
-          if [[ -z "$DIGEST" ]]; then ./scripts/build.sh; fi
+          ./scripts/build.sh
           mkdir -p dist
           scripts/release-notes.sh "$TAG" > dist/release.md
-      - name: Developer ID export, notarization and Gatekeeper verification
-        if: env.DIGEST == ''
+      - name: Sign with Developer ID in a temporary keychain
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: scripts/export-developer-id.sh
+      - name: Notarize, staple and verify Gatekeeper
         shell: bash
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -117,34 +83,12 @@ jobs:
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          umask 077
           keys="$(mktemp -d "$RUNNER_TEMP/apple.XXXXXXXX")"
           trap 'rm -rf "$keys"' EXIT
           export ASC_KEY_PATH="$keys/AuthKey_${ASC_KEY_ID}.p8"
-          printf '%s\n' "${ASC_PRIVATE_KEY:?}" > "$ASC_KEY_PATH"
+          (umask 077; printf '%s\n' "${ASC_PRIVATE_KEY:?}" > "$ASC_KEY_PATH")
           unset ASC_PRIVATE_KEY
-          scripts/export-developer-id.sh
           scripts/notarize.sh
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        if: env.DIGEST != ''
-        with:
-          name: local-archive
-          path: dist
-      - name: Verify the pinned ZIP, stapled ticket, arm64 and hardened runtime
-        if: env.DIGEST != ''
-        run: |
-          set -euo pipefail
-          cd dist
-          zip="TailDesk-${TAG#v}-macOS-arm64.zip"
-          echo "$DIGEST  $zip" > "$zip.sha256"
-          shasum -a 256 -c "$zip.sha256"
-          ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
-          app="$RUNNER_TEMP/unpacked/TailDesk.app"
-          xcrun stapler validate "$app"
-          lipo "$app/Contents/MacOS/TailDesk" -verify_arch arm64
-          info="$(codesign -dvvv "$app" 2>&1)"
-          grep -q 'flags=.*runtime' <<< "$info"
-          grep -q '^Timestamp=' <<< "$info"
       - name: Test the actual notarized ZIP in an isolated directory
         run: scripts/test-updater.sh "dist/TailDesk-${TAG#v}-macOS-arm64.zip" "${TAG#v}"
       - name: Sign and verify the update metadata
@@ -156,6 +100,7 @@ jobs:
             TailDeskApp/Sources/TailDeskApp/Core/{UpdateChecker,Localization}.swift \
             scripts/sign-update.swift -o "$RUNNER_TEMP/sign-update"
           "$RUNNER_TEMP/sign-update" "${TAG#v}"
+          if [[ "$GITHUB_REF_NAME" != "$TAG" ]]; then rm dist/update.json; fi
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: signed-release
@@ -169,7 +114,7 @@ jobs:
 
   publish:
     needs: [validate, package]
-    if: "!cancelled() && needs.package.result == 'success'"
+    if: needs.validate.outputs.publish == 'true' && github.ref_name == needs.validate.outputs.tag
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -188,7 +133,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME%%+notarized.*}"
+          tag="$GITHUB_REF_NAME"
           zip="TailDesk-${tag#v}-macOS-arm64.zip"
           test -s "$zip"
           test -s release.md
@@ -198,28 +143,15 @@ jobs:
             flags+=(--prerelease --latest=false)
           fi
           test -s update.json
-          draft=false
-          if [[ "$tag" != "$GITHUB_REF_NAME" ]]; then
-            draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
-          fi
-          if [[ "$draft" == true ]]; then
-            # Only publish a draft containing the exact files verified on macOS.
-            gh release download "$tag" --dir draft
-            cmp "$zip" "draft/$zip"
-            cmp "$zip.sha256" "draft/$zip.sha256"
-            if [[ ! -e draft/update.json ]]; then gh release upload "$tag" update.json; fi
-            gh release download "$tag" --pattern update.json --dir signed
-            cmp update.json signed/update.json
-            test "$(gh release view "$tag" --json assets --jq '.assets | length')" = 3
-            gh release edit "$tag" --draft=false --notes-file release.md "${flags[@]}"
-          elif gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # Retry a failed feed publication only for the exact same published asset.
-            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern update.json --dir existing
-            cmp update.json existing/update.json
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # A retry may only finish the feed for the same published bytes.
             test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir existing
+            cmp update.json existing/update.json
+            cmp "$zip" "existing/$zip"
+            cmp "$zip.sha256" "existing/$zip.sha256"
           else
-            test "$tag" = "$GITHUB_REF_NAME"
             gh release create "$tag" "$zip" "$zip.sha256" update.json --repo "$GITHUB_REPOSITORY" \
               --verify-tag --title "TailDesk $tag" --notes-file release.md "${flags[@]}"
           fi
-          GITHUB_REF_NAME="$tag" python3 scripts/publish-update.py
+          python3 scripts/publish-update.py

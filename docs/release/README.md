@@ -37,7 +37,7 @@ gh run list --workflow release.yml
 
 If Apple denies cloud signing, leave the original annotated version tag in place. Only use a build from that exact source. Sign locally with Developer ID, notarize, staple, verify Gatekeeper and run `scripts/test-updater.sh "$zip" "$version"`. Upload the ZIP and its matching `.zip.sha256` to a **draft** on the existing version tag, using the same reviewed notes and preview flags. Never upload signing keys.
 
-After checking the draft and obtaining release approval, push a separate annotated build tag `vVERSION+notarized.SHA256` on main (replace SHA256 with the full lowercase ZIP digest). This tag is a verification request, not a new app version. The workflow checks the source, notes and digest, validates the exact archive on macOS, signs the metadata in the release environment, then publishes only the matching draft and updates the feed. A failed public-feed step must be retried from the existing publish job, not a new build.
+After checking the draft and obtaining release approval, push a separate annotated build tag `vVERSION+notarized.SHA256` on main (replace SHA256 with the full lowercase ZIP digest). This tag is a verification request, not a new app version. For a tooling correction before publication, append a numeric attempt suffix (e.g. `.2`) without moving any existing tag. The workflow checks the source, notes and digest, validates the exact archive on macOS, signs the metadata in the release environment, then publishes only the matching draft and updates the feed. A failed public-feed step must be retried from the existing publish job, not a new build.
 
 ## 应用内更新 / In-app updates
 

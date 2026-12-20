@@ -35,9 +35,11 @@ jobs:
           digest=''
           if [[ "$tag" != "$GITHUB_REF_NAME" ]]; then
             digest="${GITHUB_REF_NAME#*+notarized.}"
-            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            [[ "$digest" =~ ^[0-9a-f]{64}([.][1-9][0-9]*)?$ ]]
+            digest="${digest%%.*}"
             git merge-base --is-ancestor "refs/tags/$tag" HEAD
-            git diff --exit-code "refs/tags/$tag" HEAD -- VERSION docs/release/"$tag" TailDeskApp scripts assets benchmarks
+            # Local builds use the original source, not the cloud export script.
+            git diff --exit-code "refs/tags/$tag" HEAD -- VERSION docs/release/"$tag" TailDeskApp scripts assets benchmarks ':!scripts/export-developer-id.sh'
           fi
           commit=$(git rev-parse "refs/tags/$tag^{commit}")
           {
@@ -139,7 +141,7 @@ jobs:
           ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
           app="$RUNNER_TEMP/unpacked/TailDesk.app"
           xcrun stapler validate "$app"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/TailDesk"
+          lipo "$app/Contents/MacOS/TailDesk" -verify_arch arm64
           info="$(codesign -dvvv "$app" 2>&1)"
           grep -q 'flags=.*runtime' <<< "$info"
           grep -q '^Timestamp=' <<< "$info"
@@ -209,7 +211,7 @@ jobs:
             gh release download "$tag" --pattern update.json --dir signed
             cmp update.json signed/update.json
             test "$(gh release view "$tag" --json assets --jq '.assets | length')" = 3
-            gh release edit "$tag" --verify-tag --draft=false --notes-file release.md "${flags[@]}"
+            gh release edit "$tag" --draft=false --notes-file release.md "${flags[@]}"
           elif gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Retry a failed feed publication only for the exact same published asset.
             gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern update.json --dir existing

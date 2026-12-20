@@ -53,7 +53,7 @@ grep -qx "TeamIdentifier=$APPLE_TEAM_ID" <<< "$info"
 grep -q 'flags=.*runtime' <<< "$info"
 grep -q '^Timestamp=' <<< "$info"
 [[ "$(plutil -extract TailDeskVersion raw "$signed/Contents/Info.plist")" == "$version" ]]
-lipo -verify_arch arm64 "$signed/Contents/MacOS/TailDesk"
+lipo "$signed/Contents/MacOS/TailDesk" -verify_arch arm64
 mkdir -p dist
 rm -rf dist/TailDesk.app
 ditto "$signed" dist/TailDesk.app

@@ -120,6 +120,17 @@ struct SettingsView: View {
 
                 SettingsDivider()
 
+                SettingsToggleRow(
+                    title: L10n.t("YUV 4:4:4 Chroma", "YUV 4:4:4 全色度"),
+                    subtitle: L10n.t("Crisp colored text & UI edges for coding and design (~2ms extra latency, higher bandwidth; best on LAN)", "保留完整色度采样，让代码与红蓝小字边缘更锐利（约增加 2ms 延迟与较高码率，建议局域网开启）"),
+                    isOn: Binding(
+                        get: { state.qualityConfig.prefer444 },
+                        set: { _ in state.toggle444Color() }
+                    )
+                )
+
+                SettingsDivider()
+
                 SettingsRow(
                     title: L10n.t("Text Sharpness (CAS)", "画面锐化增强 (CAS)"),
                     subtitle: L10n.t("Contrast-adaptive luma sharpening for crisp code & UI text", "自适应对比度亮度锐化，让代码与小字体更锐利")

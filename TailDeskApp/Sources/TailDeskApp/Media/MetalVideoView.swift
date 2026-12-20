@@ -615,11 +615,15 @@ final class MetalRemoteCanvasView: NSView {
 
         let pixFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let planeCount = CVPixelBufferGetPlaneCount(pixelBuffer)
-        let isNV12OrP010 = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-                            pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
-                            pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-                            pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
-        let isBiPlanar = planeCount == 2 && isNV12OrP010
+        let isBiPlanarYUV = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                             pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                             pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                             pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+                             pixFmt == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ||
+                             pixFmt == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange ||
+                             pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange ||
+                             pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange)
+        let isBiPlanar = planeCount == 2 && isBiPlanarYUV
 
         guard let cmdBuf = queue.makeCommandBuffer() else { return false }
 
@@ -664,7 +668,9 @@ final class MetalRemoteCanvasView: NSView {
 
         if isBiPlanar, let pipeline = yuvPipeline {
             let is10Bit = (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-                           pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+                           pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+                           pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange ||
+                           pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange)
             let yFmt: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
             let uvFmt: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
             let uvW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
@@ -687,7 +693,9 @@ final class MetalRemoteCanvasView: NSView {
             enc.setFragmentTexture(uvTex, index: 1)
             enc.setFragmentSamplerState(sampler, index: 0)
             let isFullRange = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
-                               pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+                               pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+                               pixFmt == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange ||
+                               pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange)
             var isBT601 = false
             if let mat = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) {
                 isBT601 = CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4)

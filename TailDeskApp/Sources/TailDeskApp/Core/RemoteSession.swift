@@ -689,6 +689,15 @@ final class RemoteSession: Identifiable {
         showToast(cfg.prefer10bit ? L10n.t("10-bit color enabled", "已开启 10-bit 色彩") : L10n.t("Switched to 8-bit color", "已切换为 8-bit 色彩"))
     }
 
+    func toggle444Color() {
+        var cfg = qualityConfig
+        cfg.prefer444.toggle()
+        applyQualityConfig(cfg)
+        showToast(cfg.prefer444
+                  ? L10n.t("4:4:4 chroma enabled (higher text sharpness, ~2ms extra latency)", "已开启 YUV 4:4:4（文字更锐利，约增加 2ms 延迟）")
+                  : L10n.t("Switched to 4:2:0 chroma", "已切换为 YUV 4:2:0"))
+    }
+
     func toggleInputControl() {
         if inputControlEnabled {
             bridge.sendInput(.releaseAll)
@@ -1230,10 +1239,11 @@ final class RemoteSession: Identifiable {
         case "codec_info":
             if let c = obj["codec"] as? String { codecStatus.codec = c }
             if let ch = obj["chroma"] as? String { codecStatus.chroma = ch }
-            if let bd = obj["bit_depth"] as? NSNumber {
-                codecStatus.bitDepth = bd.uint32Value
-                decoder.setExpected10Bit(bd.uint32Value >= 10)
-            }
+            if let bd = obj["bit_depth"] as? NSNumber { codecStatus.bitDepth = bd.uint32Value }
+            decoder.setExpectedFormat(
+                is10Bit: codecStatus.bitDepth >= 10,
+                is444: codecStatus.chroma == "4:4:4"
+            )
             if let w = obj["width"] as? NSNumber { codecStatus.width = w.uint32Value }
             if let h = obj["height"] as? NSNumber { codecStatus.height = h.uint32Value }
         case "cursor_shape":

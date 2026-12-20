@@ -254,6 +254,7 @@ final class AudioPlayerEngine: @unchecked Sendable {
     private var queuedBuffers = 0
     private var prefillQueue: [AVAudioPCMBuffer] = []
     private var isBuffering = true
+    private var highWaterStreak = 0
     private var lastArrivalNs: UInt64 = 0
     private var jitterMs: Double = 0
     private var lastGoodL: [Float32] = []
@@ -315,6 +316,7 @@ final class AudioPlayerEngine: @unchecked Sendable {
             self.started = false
             self.prefillQueue.removeAll()
             self.isBuffering = true
+            self.highWaterStreak = 0
             self.lastArrivalNs = 0
             self.jitterMs = 0
             self.aacDecoder?.reset()
@@ -351,6 +353,7 @@ final class AudioPlayerEngine: @unchecked Sendable {
             let targetPrefill = self.jitterMs > 20.0 ? 5 : (self.jitterMs > 8.0 ? 3 : 2)
 
             if self.isBuffering {
+                self.highWaterStreak = 0
                 self.prefillQueue.append(buffer)
                 if self.prefillQueue.count >= targetPrefill {
                     self.isBuffering = false
@@ -360,9 +363,40 @@ final class AudioPlayerEngine: @unchecked Sendable {
                     self.prefillQueue.removeAll(keepingCapacity: true)
                 }
             } else {
+                // Smooth clock-drift / burst recovery: trim one frame (preferring silence)
+                // before the buffer hits the hard drop cap (> 120 ms).
+                self.lock.lock()
+                let depth = self.queuedBuffers
+                self.lock.unlock()
+                if depth >= targetPrefill + 3 {
+                    self.highWaterStreak += 1
+                    let rms = self.bufferRMS(buffer)
+                    if (rms < 0.002 && self.highWaterStreak >= 8) || self.highWaterStreak >= 80 {
+                        self.highWaterStreak = 0
+                        return
+                    }
+                } else {
+                    self.highWaterStreak = 0
+                }
                 self.scheduleOneBuffer(buffer)
             }
         }
+    }
+
+    private func bufferRMS(_ buf: AVAudioPCMBuffer) -> Float {
+        let n = Int(buf.frameLength)
+        guard n > 0, let l = buf.floatChannelData?[0], let r = buf.floatChannelData?[1] else { return 0 }
+        var sum: Float = 0
+        let step = max(1, n / 48)
+        var count = 0
+        var i = 0
+        while i < n {
+            let lv = l[i], rv = r[i]
+            sum += lv * lv + rv * rv
+            count += 1
+            i += step
+        }
+        return count > 0 ? sqrtf(sum / Float(count * 2)) : 0
     }
 
     private func decodeToPCMBuffer(_ data: Data) -> AVAudioPCMBuffer? {

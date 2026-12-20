@@ -135,7 +135,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         CGRequestScreenCaptureAccess()
     }
 
-    private func buildStreamConfig(display: SCDisplay, config: QualityConfig, use10Bit: Bool, showsCursor: Bool, capturesAudio: Bool) -> (SCStreamConfiguration, UInt32, Bool) {
+    private func buildStreamConfig(display: SCDisplay, config: QualityConfig, use10Bit: Bool, use444: Bool = false, showsCursor: Bool, capturesAudio: Bool) -> (SCStreamConfiguration, UInt32, Bool) {
         let streamCfg = SCStreamConfiguration()
         let backingScale = cachedBackingScales[display.displayID] ?? Self.backingScale(for: display.displayID)
         let (outW, outH) = Self.outputSize(for: display, backingScale: backingScale, config: config)
@@ -160,13 +160,16 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         streamCfg.showsCursor = showsCursor
         // Lock capture colorspace to sRGB; per SCStream.h, colorMatrix only applies to 420v/420f (8-bit).
         streamCfg.colorSpaceName = CGColorSpace.sRGB
-        if !use10Bit {
+        if !use10Bit && !use444 {
             streamCfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         }
-        // Zero-copy IOSurface: true 10-bit P010 (x420) when Main10 active, otherwise 8-bit NV12 (420v).
-        streamCfg.pixelFormat = use10Bit
-            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        // Zero-copy IOSurface: BGRA when HEVC 4:4:4 active (VideoToolbox encodes BGRA directly with full chroma),
+        // true 10-bit P010 (x420) when Main10 active, otherwise 8-bit NV12 (420v).
+        streamCfg.pixelFormat = use444
+            ? kCVPixelFormatType_32BGRA
+            : (use10Bit
+               ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+               : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         streamCfg.capturesAudio = capturesAudio
         streamCfg.sampleRate = Int(AudioPCMCodec.sampleRate)
         streamCfg.channelCount = Int(AudioPCMCodec.channels)
@@ -192,7 +195,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         guard let target = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
             return nil
         }
-        let (streamCfg, fps, _) = buildStreamConfig(display: target, config: config, use10Bit: config.prefer10bit, showsCursor: showsCursor, capturesAudio: false)
+        let (streamCfg, fps, _) = buildStreamConfig(display: target, config: config, use10Bit: config.prefer10bit, use444: config.prefer444, showsCursor: showsCursor, capturesAudio: false)
         var outW = streamCfg.width
         var outH = streamCfg.height
         if let wid = targetWindowID, let scWin = content.windows.first(where: { $0.windowID == wid }) {
@@ -224,7 +227,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         return (Int32(outW), Int32(outH), fps)
     }
 
-    func start(displayID: CGDirectDisplayID, config: QualityConfig, use10Bit: Bool = false, showsCursor: Bool = true, capturesAudio: Bool = false, targetWindowID: CGWindowID? = nil) async throws -> (width: Int32, height: Int32, fps: UInt32) {
+    func start(displayID: CGDirectDisplayID, config: QualityConfig, use10Bit: Bool = false, use444: Bool = false, showsCursor: Bool = true, capturesAudio: Bool = false, targetWindowID: CGWindowID? = nil) async throws -> (width: Int32, height: Int32, fps: UInt32) {
         let tStart = tailDeskUptimeNs()
         await stop()
 
@@ -257,7 +260,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             self.capturesAudio = capturesAudio
 
             let filter: SCContentFilter
-            let (streamCfg, fps, isNative) = buildStreamConfig(display: target, config: config, use10Bit: use10Bit, showsCursor: showsCursor, capturesAudio: capturesAudio)
+            let (streamCfg, fps, isNative) = buildStreamConfig(display: target, config: config, use10Bit: use10Bit, use444: use444, showsCursor: showsCursor, capturesAudio: capturesAudio)
             if let wid = targetWindowID, let scWin = content.windows.first(where: { $0.windowID == wid }) {
                 // Single-window capture for deterministic local benchmark (eliminates hall-of-mirrors!)
                 filter = SCContentFilter(desktopIndependentWindow: scWin)
@@ -314,7 +317,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     @discardableResult
-    func updateConfig(config: QualityConfig, use10Bit: Bool = false, showsCursor: Bool? = nil, capturesAudio: Bool? = nil) async -> (width: Int32, height: Int32, fps: UInt32)? {
+    func updateConfig(config: QualityConfig, use10Bit: Bool = false, use444: Bool = false, showsCursor: Bool? = nil, capturesAudio: Bool? = nil) async -> (width: Int32, height: Int32, fps: UInt32)? {
         if let showsCursor {
             self.showsCursor = showsCursor
         }
@@ -323,7 +326,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
         guard let sc = stream,
               let target = cachedDisplays.first(where: { $0.displayID == activeDisplayID }) else { return nil }
-        let (streamCfg, fps, isNative) = buildStreamConfig(display: target, config: config, use10Bit: use10Bit, showsCursor: self.showsCursor, capturesAudio: self.capturesAudio)
+        let (streamCfg, fps, isNative) = buildStreamConfig(display: target, config: config, use10Bit: use10Bit, use444: use444, showsCursor: self.showsCursor, capturesAudio: self.capturesAudio)
         if let winSize = activeWindowSize {
             streamCfg.width = winSize.width
             streamCfg.height = winSize.height
@@ -338,9 +341,9 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
     }
 
-    func setShowsCursor(_ show: Bool, config: QualityConfig, use10Bit: Bool) async {
+    func setShowsCursor(_ show: Bool, config: QualityConfig, use10Bit: Bool, use444: Bool = false) async {
         guard showsCursor != show else { return }
-        _ = await updateConfig(config: config, use10Bit: use10Bit, showsCursor: show)
+        _ = await updateConfig(config: config, use10Bit: use10Bit, use444: use444, showsCursor: show)
     }
 
     func stop() async {

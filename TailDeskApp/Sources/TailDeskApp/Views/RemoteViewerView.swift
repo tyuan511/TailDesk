@@ -467,6 +467,10 @@ struct RemoteViewerView: View {
                         get: { session.qualityConfig.prefer10bit },
                         set: { _ in session.toggle10BitColor() }
                     ))
+                    Toggle(L10n.t("YUV 4:4:4 Chroma", "YUV 4:4:4 全色度"), isOn: Binding(
+                        get: { session.qualityConfig.prefer444 },
+                        set: { _ in session.toggle444Color() }
+                    ))
                     Picker(L10n.t("Scaling", "缩放"), selection: $session.videoScaleMode) {
                         ForEach(VideoScaleMode.allCases) { mode in
                             Text(mode.title).tag(mode)

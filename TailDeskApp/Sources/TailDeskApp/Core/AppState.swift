@@ -639,7 +639,7 @@ final class AppState {
                             self.encoder.requestKeyframe()
                         }
                         await self.capture.stop()
-                        if self.autoLockOnDisconnect {
+                        if self.autoLockOnDisconnect && self.devHostPort == nil && self.benchScene == nil && self.benchConnectTarget == nil {
                             PrivacyShield.lockHostScreen()
                             self.appendLog(L10n.t("Remote disconnected; locked local screen", "远端已断开，已自动锁定本机屏幕"))
                         }
@@ -1471,8 +1471,9 @@ final class AppState {
             await startup?.value
             guard let self, !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
             let cfg = self.effectiveHostQuality
+            let use444 = cfg.prefer444 && self.codecStatus.supports444
             let use10 = cfg.prefer10bit && self.codecStatus.supports10Bit
-            if let dims = await self.capture.updateConfig(config: cfg, use10Bit: use10, showsCursor: !self.hostHideCursor) {
+            if let dims = await self.capture.updateConfig(config: cfg, use10Bit: use10, use444: use444, showsCursor: !self.hostHideCursor) {
                 guard !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
                 if self.encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps) {
                     self.encoder.requestKeyframe()
@@ -1524,12 +1525,14 @@ final class AppState {
                 let currentDisplayID = hostActiveDisplayID
                 let targetDisplayID = hostDisplays.contains(where: { $0.id == currentDisplayID }) ? currentDisplayID : (hostDisplays.first?.id ?? currentDisplayID)
                 hostActiveDisplayID = targetDisplayID
+                let use444 = cfg.prefer444 && codecStatus.supports444
                 let use10 = cfg.prefer10bit && codecStatus.supports10Bit
                 encoder.requestKeyframe()
                 let dims = try await capture.start(
                     displayID: targetDisplayID,
                     config: cfg,
                     use10Bit: use10,
+                    use444: use444,
                     showsCursor: !hideCursor,
                     capturesAudio: benchWindowID == nil,
                     targetWindowID: benchWindowID
@@ -1548,7 +1551,8 @@ final class AppState {
                     FileHandle.standardError.write(Data(String(format: "[startup] host_capture_ready=%.1fms (recreated=%@)\n", ms, recreated ? "yes" : "no").utf8))
                 }
                 let modeLabel = cfg.hidpi ? "HiDPI" : "1x"
-                appendLog(L10n.t("Capturing display \(targetDisplayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), stereo audio)", "开始采集显示器 \(targetDisplayID) (\(dims.width)×\(dims.height) \(modeLabel), \(use10 ? "10-bit P010" : "8-bit NV12"), 立体声音频)"))
+                let fmtLabel = use444 ? (use10 ? "10-bit 4:4:4" : "8-bit 4:4:4") : (use10 ? "10-bit P010" : "8-bit NV12")
+                appendLog(L10n.t("Capturing display \(targetDisplayID) (\(dims.width)×\(dims.height) \(modeLabel), \(fmtLabel), stereo audio)", "开始采集显示器 \(targetDisplayID) (\(dims.width)×\(dims.height) \(modeLabel), \(fmtLabel), 立体声音频)"))
                 sendDisplaysToClient()
             } catch {
                 let msg = L10n.t("Failed to start capture: \(error.localizedDescription)", "屏幕采集启动失败: \(error.localizedDescription)")
@@ -2044,6 +2048,15 @@ final class AppState {
         showToast(cfg.prefer10bit ? L10n.t("10-bit color enabled", "已开启 10-bit 色彩") : L10n.t("Switched to 8-bit color", "已切换为 8-bit 色彩"))
     }
 
+    func toggle444Color() {
+        var cfg = qualityConfig
+        cfg.prefer444.toggle()
+        applyQualityConfig(cfg)
+        showToast(cfg.prefer444
+                  ? L10n.t("4:4:4 chroma enabled (higher text sharpness, ~2ms extra latency)", "已开启 YUV 4:4:4（文字更锐利，约增加 2ms 延迟）")
+                  : L10n.t("Switched to 4:2:0 chroma", "已切换为 YUV 4:2:0"))
+    }
+
     func showToast(_ message: String) {
         toastTask?.cancel()
         transientToast = message
@@ -2201,11 +2214,12 @@ final class AppState {
         case "codec_info":
             if let c = obj["codec"] as? String { codecStatus.codec = c }
             if let ch = obj["chroma"] as? String { codecStatus.chroma = ch }
-            if let bd = obj["bit_depth"] as? NSNumber {
-                codecStatus.bitDepth = bd.uint32Value
-                if !isHostRoleActive {
-                    decoder.setExpected10Bit(bd.uint32Value >= 10)
-                }
+            if let bd = obj["bit_depth"] as? NSNumber { codecStatus.bitDepth = bd.uint32Value }
+            if !isHostRoleActive {
+                decoder.setExpectedFormat(
+                    is10Bit: codecStatus.bitDepth >= 10,
+                    is444: codecStatus.chroma == "4:4:4"
+                )
             }
             if let w = obj["width"] as? NSNumber { codecStatus.width = w.uint32Value }
             if let h = obj["height"] as? NSNumber { codecStatus.height = h.uint32Value }

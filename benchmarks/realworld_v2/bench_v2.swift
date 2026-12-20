@@ -458,6 +458,7 @@ func runSingle(
     let host = TailLinkEngine(identity: DeviceIdentityManager(ephemeral: true), trustStore: TrustedPeerStore(storageKey: nil))
     let client = TailLinkEngine(identity: DeviceIdentityManager(ephemeral: true), trustStore: TrustedPeerStore(storageKey: nil))
     host.setAllowLoopbackAutoPair(true)
+    client.setAllowLoopbackAutoPair(true)
     var q = QualityConfig()
     q.wifiPacing = true
     q.minBitrateMbps = 4.0
@@ -501,6 +502,10 @@ func runSingle(
         }
     }
 
+    if withFileBytes > 0 {
+        client.onFileEventJSON = { _ in }
+    }
+    let gopSec = Int(ProcessInfo.processInfo.environment["TAILDESK_GOP_SEC"] ?? "5") ?? 5
     // REAL recovery cost modeling: respond to `onKeyframeReq` by emitting an actual IDR next frame!
     host.onKeyframeReq = {
         lock.lock()
@@ -545,9 +550,11 @@ func runSingle(
         lock.unlock()
     }
 
-    guard case .success(let realPort) = host.startHost(port: 0, pin: "") else { exit(1) }
+    let hostRes = host.startHost(port: 0, pin: "")
+    guard case .success(let realPort) = hostRes else { fputs("startHost failed: \(hostRes)\n", stderr); exit(1) }
     let emu = LinkEmulatorV2(realHostSigPort: realPort, profile: profile, seed: seed)
-    guard case .success = client.connectClient(host: "127.0.0.1", port: emu.sigPort, pin: "", encrypt: true) else { exit(1) }
+    let clientRes = client.connectClient(host: "127.0.0.1", port: emu.sigPort, pin: "", encrypt: true)
+    guard case .success = clientRes else { fputs("connectClient failed: \(clientRes)\n", stderr); exit(1) }
     usleep(120_000)
 
     // Warmup
@@ -613,7 +620,7 @@ func runSingle(
         lock.unlock()
 
         let scale = max(0.25, min(2.0, abrMbps / max(4.0, traceBaseMbps)))
-        let isKF = needRecIDR || (sentFrames == 0) || (sentFrames % UInt64(5 * fps) == 0)
+        let isKF = needRecIDR || (sentFrames == 0) || (sentFrames % UInt64(max(1, gopSec) * fps) == 0)
         let isDrop = !isKF && tf.isDroppable
         let sz = isKF ? min(320_000, max(80_000, Int(Double(idrRefBytes) * min(1.3, scale)))) : max(2500, min(95_000, Int(Double(tf.bytes) * scale)))
 
@@ -641,6 +648,19 @@ func runSingle(
     let rf = rxFrames
     let frz = freezes
     let idrs = recoveryIDRs
+    if withFileBytes > 0 {
+        let fm = FileManager.default
+        var rxDiskBytes: UInt64 = 0
+        if let items = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: [.fileSizeKey]) {
+            for u in items where u.lastPathComponent != "bench.bin" {
+                if let sz = (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                    rxDiskBytes &+= UInt64(max(0, sz))
+                }
+            }
+        }
+        let fMbps = (Double(rxDiskBytes) * 8.0) / (Double(durationMs) / 1000.0 * 1_000_000.0)
+        print(String(format: "  [file_rx] %llu / %d bytes (%.2f Mbps)", rxDiskBytes, withFileBytes, fMbps))
+    }
     if stressClipboard {
         let key = firstKeyMs.map { String(format: "%.1f", $0) } ?? "missing"
         let postStartup = percentile(warmP99.sorted(), 0.99)

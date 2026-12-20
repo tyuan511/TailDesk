@@ -8,13 +8,15 @@ enum HEVCProbe {
         var supportsHEVC: Bool
         var supports10Bit: Bool
         var supports444: Bool
+        var supports44410: Bool
     }
 
     static func probe() -> Capabilities {
         let hw = testSession(profile: kVTProfileLevel_HEVC_Main_AutoLevel, pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         let main10 = testSession(profile: kVTProfileLevel_HEVC_Main10_AutoLevel, pixelFormat: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
-        let main444 = testSession(profile: "HEVC_Main444_10_AutoLevel" as CFString, pixelFormat: kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange)
-        return Capabilities(supportsHEVC: hw, supports10Bit: main10, supports444: main444)
+        let main444 = testSession(profile: "HEVC_Main444_AutoLevel" as CFString, pixelFormat: kCVPixelFormatType_32BGRA)
+        let main44410 = testSession(profile: "HEVC_Main44410_AutoLevel" as CFString, pixelFormat: kCVPixelFormatType_32BGRA)
+        return Capabilities(supportsHEVC: hw, supports10Bit: main10, supports444: main444, supports44410: main44410)
     }
 
     private static func testSession(profile: CFString, pixelFormat: OSType) -> Bool {
@@ -94,9 +96,8 @@ final class HEVCEncoder: @unchecked Sendable {
 
     @discardableResult
     func configure(width: Int32, height: Int32, config: QualityConfig, captureFPS: UInt32) -> Bool {
-        let target10 = config.prefer10bit && capabilities.supports10Bit
-        // ScreenCaptureEngine outputs bi-planar 4:2:0 (NV12 / P010); keep encoder strictly 4:2:0 to avoid 4:4:4 chroma corruption.
-        let target444 = false
+        let target444 = config.prefer444 && capabilities.supports444
+        let target10 = config.prefer10bit && (target444 ? capabilities.supports44410 : capabilities.supports10Bit)
         let newW = max(64, width & ~1)
         let newH = max(64, height & ~1)
 
@@ -137,9 +138,11 @@ final class HEVCEncoder: @unchecked Sendable {
         }
         let w = Int(self.width)
         let h = Int(self.height)
-        let pf: OSType = self.use10Bit
-            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let pf: OSType = self.use444
+            ? kCVPixelFormatType_32BGRA
+            : (self.use10Bit
+               ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+               : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         var pb: CVPixelBuffer?
         let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:]]
         guard CVPixelBufferCreate(nil, w, h, pf, attrs as CFDictionary, &pb) == kCVReturnSuccess,
@@ -147,10 +150,12 @@ final class HEVCEncoder: @unchecked Sendable {
             sessionLock.unlock()
             return
         }
-        let mat = self.use10Bit ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
         CVBufferSetAttachment(dummy, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
         CVBufferSetAttachment(dummy, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(dummy, kCVImageBufferYCbCrMatrixKey, mat, .shouldPropagate)
+        if !self.use444 {
+            let mat = self.use10Bit ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            CVBufferSetAttachment(dummy, kCVImageBufferYCbCrMatrixKey, mat, .shouldPropagate)
+        }
 
         let warmPts = CMTime(value: 1, timescale: 1_000_000)
         outputLock.withLock { warmupPtsUs = 1 }
@@ -348,7 +353,7 @@ final class HEVCEncoder: @unchecked Sendable {
         session = s
 
         let profile: CFString = use444
-            ? ("HEVC_Main444_10_AutoLevel" as CFString)
+            ? ((use10Bit ? "HEVC_Main44410_AutoLevel" : "HEVC_Main444_AutoLevel") as CFString)
             : (use10Bit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
         if VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: profile) != noErr {
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
@@ -366,8 +371,8 @@ final class HEVCEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (currentFps * 10) as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 10.0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
-        // Tag bitstream matrix to match actual SCK output (8-bit 420v = BT.709; 10-bit x420 = BT.601).
-        let targetMatrix: CFString = use10Bit
+        // Tag bitstream matrix to match actual output (BGRA->4:4:4 and 8-bit 420v = BT.709; SCK 10-bit x420 = BT.601).
+        let targetMatrix: CFString = (!use444 && use10Bit)
             ? kCVImageBufferYCbCrMatrix_ITU_R_601_4
             : kCVImageBufferYCbCrMatrix_ITU_R_709_2
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
@@ -392,7 +397,7 @@ final class HEVCEncoder: @unchecked Sendable {
         let info = CodecStatus(
             codec: "HEVC (H.265)",
             chroma: use444 ? "4:4:4" : "4:2:0",
-            bitDepth: (use10Bit || use444) ? 10 : 8,
+            bitDepth: use10Bit ? 10 : 8,
             width: UInt32(width),
             height: UInt32(height),
             supports444: capabilities.supports444,
@@ -565,6 +570,7 @@ final class HEVCDecoder: @unchecked Sendable {
     private var decodeStartByPts: [UInt64: (startNs: UInt64, token: UInt32, timing: FrameStageTimestamps?)] = [:]
     private var hvccBuffer = Data(capacity: 256 * 1024)
     private var expect10Bit = false
+    private var expect444 = false
     private var decodeLogOnce = false
     // A token asks for an acknowledgement; it does not identify a clean refresh.
     private var awaitingCleanRefresh = false
@@ -621,9 +627,14 @@ final class HEVCDecoder: @unchecked Sendable {
     }
 
     func setExpected10Bit(_ is10Bit: Bool) {
+        setExpectedFormat(is10Bit: is10Bit, is444: lock.withLock { expect444 })
+    }
+
+    func setExpectedFormat(is10Bit: Bool, is444: Bool) {
         lock.lock()
-        let changed = (expect10Bit != is10Bit)
+        let changed = (expect10Bit != is10Bit) || (expect444 != is444)
         expect10Bit = is10Bit
+        expect444 = is444
         if changed {
             decodeLogOnce = false
             let old = session
@@ -824,11 +835,18 @@ final class HEVCDecoder: @unchecked Sendable {
         let dims = CMVideoFormatDescriptionGetDimensions(desc)
         onResolution?(Int(dims.width), Int(dims.height))
 
-        // Zero-copy uncompressed bi-planar YUV output (explicitly NV12 420v or P010 x420).
+        // Zero-copy uncompressed bi-planar YUV output (420v / x420 / 444v / x444).
         // Without kCVPixelBufferPixelFormatTypeKey, Apple Silicon macOS 26 picks lossy `&8v0` at 4K+!
-        let targetPixFmt = expect10Bit
-            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let targetPixFmt: OSType
+        if expect444 {
+            targetPixFmt = expect10Bit
+                ? kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+                : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+        } else {
+            targetPixFmt = expect10Bit
+                ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
         let dstAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: targetPixFmt,
             kCVPixelBufferMetalCompatibilityKey: true,

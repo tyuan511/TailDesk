@@ -2658,9 +2658,11 @@ final class TailLinkEngine: @unchecked Sendable {
             let cwndBlocked = probeBlocked || (inflightActive && inflight > maxInflightBytes)
             let hasVideo = !cwndBlocked && (pacerVideoHead < pacerVideoQ.count)
             let hasBulk = !cwndBlocked && (pacerBulkHead < pacerBulkQ.count)
+            // Keep video responsive during concurrent file transfers: yield bulk traffic
+            // once queue RTT rises to 10ms and interleave at most 1 bulk packet per 4 video packets.
             let allowBulk = hasBulk && (
                 !hasVideo ||
-                (pacerVideoBurstCounter >= 2 && rttQ < 28.0 && now >= drainUntilNs)
+                (pacerVideoBurstCounter >= 4 && rttQ < 10.0 && now >= drainUntilNs)
             )
             let item: PacedItem
             if hasRetx {
@@ -2674,7 +2676,7 @@ final class TailLinkEngine: @unchecked Sendable {
                     pacerRetxQ.removeFirst(pacerRetxHead)
                     pacerRetxHead = 0
                 }
-            } else if allowBulk && (!hasVideo || pacerVideoBurstCounter >= 2) {
+            } else if allowBulk && (!hasVideo || pacerVideoBurstCounter >= 4) {
                 // Priority 2 fair-share: Lane 1 file packets interleave cleanly without starving video or files
                 pacerVideoBurstCounter = 0
                 item = pacerBulkQ[pacerBulkHead]

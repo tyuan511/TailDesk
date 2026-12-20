@@ -25,6 +25,7 @@ final class TailDeskTransport: @unchecked Sendable {
     var onSessionApprovalTimeout: ((String) -> Void)?
 
     private let tailLink: TailLinkEngine
+    var sessionTraffic: BenchTraffic? { tailLink.sessionTraffic }
 
     init(identity: DeviceIdentityManager = .shared, trustStore: TrustedPeerStore = .shared) {
         self.tailLink = TailLinkEngine(identity: identity, trustStore: trustStore)

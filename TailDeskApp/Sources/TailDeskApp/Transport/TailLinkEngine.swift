@@ -291,6 +291,24 @@ private final class TLIncomingFile {
     }
 }
 
+/// A gap in a paced burst doesn't imply that every shard after it was lost.
+/// Data precedes parity on the wire. Until the tail is known, repair only
+/// holes below the highest data index and reserve the retry for the tail.
+struct TLVideoRepairWindow {
+    let end: Int
+    let retryNs: UInt64
+
+    init(total: Int, dataEnd: Int, hasParity: Bool, newerComplete: Bool,
+         idleNs: UInt64, quiet: Bool, retryNs: UInt64, paced: Bool) {
+        let tailSeen = dataEnd == total || hasParity || newerComplete
+        // Large frames can span an entire Wi-Fi sleep interval. Bound the
+        // wait even on a static desktop with no next frame or parity.
+        let graceNs: UInt64 = total >= 8 ? 32_000_000 : 12_000_000
+        end = paced && !tailSeen && idleNs < graceNs ? dataEnd : total
+        self.retryNs = quiet && !(paced && tailSeen) ? max(retryNs, 110_000_000) : retryNs
+    }
+}
+
 /// Reusable pre-allocated frame reassembly buffer (eliminates per-frame `malloc` + 350 KB `memset`!).
 private final class TLFrameBuffer {
     var inUse = false
@@ -305,6 +323,7 @@ private final class TLFrameBuffer {
     var nStripes = 0
     var mtu = 1420
     var receivedCount = 0
+    var dataEnd = 0  // Exclusive upper bound of observed data indices (not a count).
     var createdNs: UInt64 = 0
     var firstPktUptimeNs: UInt64 = 0
     var lastPktNs: UInt64 = 0
@@ -351,6 +370,7 @@ private final class TLFrameBuffer {
         self.nStripes = 0
         self.mtu = mtu
         self.receivedCount = 0
+        self.dataEnd = 0
         self.createdNs = now
         self.firstPktUptimeNs = tailDeskUptimeNs()
         self.lastPktNs = now
@@ -411,8 +431,38 @@ private final class TLFrameBuffer {
     }
 }
 
+/// One TX ring slot, IO thread only. Originals leave in shard order.
+/// Only coalesce queued work: a later NACK may be the receiver's last try.
+struct TLShardRepairs {
+    var sentEnd = 0
+    private var pending: Set<UInt16> = []
+
+    mutating func enqueue(_ shard: UInt16) -> Bool {
+        Int(shard) < sentEnd && pending.insert(shard).inserted
+    }
+
+    mutating func emitted(_ shard: UInt16) {
+        pending.remove(shard)
+    }
+
+    mutating func reset() {
+        sentEnd = 0
+        if !pending.isEmpty { pending.removeAll(keepingCapacity: true) }
+    }
+}
+
+/// Feedback timer fallback must not act twice on one loss report. The 50 ms
+/// reports normally drive ABR directly; the 150 ms timer consumes a final
+/// outstanding report if the peer stops sending during a stall.
+struct TLABRFeedback {
+    static func timerDue(now: UInt64, lastDecision: UInt64, lastFeedback: UInt64, paced: Bool) -> Bool {
+        now >= lastDecision && now - lastDecision >= 150_000_000 && (!paced || lastFeedback > lastDecision)
+    }
+}
+
 /// Reusable pre-allocated TX frame slab (32-slot ring, eliminates per-frame `Data` malloc/free & memcpy).
 private final class TLTxFrameSlot {
+    var repairs = TLShardRepairs()
     var fid: UInt32 = 0
     var wireLen: Int = 0
     var parityLen: Int = 0
@@ -774,6 +824,14 @@ final class TailLinkEngine: @unchecked Sendable {
     private var prevOwdTrendMs: Double = 0.0
     private var rttSamples: [(ns: UInt64, rtt: Double)] = []
     private var recent5Rtts: [Double] = []
+    // IO-thread counters are published at the existing loop lock, never locked
+    // per packet. Unlike ABR's txTotalBytesSession, include ACKs and probes.
+    private var sentDatagramBytes: UInt64 = 0
+    private var trafficSnapshot: (session: UInt32, rx: UInt64, tx: UInt64)?
+    var sessionTraffic: (session: UInt32, rx: UInt64, tx: UInt64)? {
+        lock.withLock { sessionActive ? trafficSnapshot : nil }
+    }
+
     private var txBytesLocal: UInt64 = 0
     private var rxBytesLocal: UInt64 = 0
     private var rxFeedbackBytes: UInt64 = 0
@@ -1620,6 +1678,7 @@ final class TailLinkEngine: @unchecked Sendable {
         udpFD = fd
         self.cipher = cipher
         self.sessionTag = tag
+        trafficSnapshot = nil
         self.ctrlKey0 = ctrlKey.0
         self.ctrlKey1 = ctrlKey.1
         maxPayload = max(800, min(1440, payloadMTU))
@@ -1717,6 +1776,7 @@ final class TailLinkEngine: @unchecked Sendable {
         rxBytesLocal = 0
         rxFeedbackBytes = 0
         txTotalBytesSession = 0
+        sentDatagramBytes = 0
         txAckedBytesSession = 0
         rxTotalBytesSession = 0
         confirmedBytes = 0
@@ -2212,6 +2272,7 @@ final class TailLinkEngine: @unchecked Sendable {
             let mtu = maxPayload
             let curQuality = quality
             let curToggles = toggles
+            trafficSnapshot = (tag, rxTotalBytesSession, sentDatagramBytes)
             lock.unlock()
             if !alive || fd < 0 { break }
             activeToggles = curToggles
@@ -2295,7 +2356,7 @@ final class TailLinkEngine: @unchecked Sendable {
             flushLane1(fd: fd, cipher: ciph, wifiPacing: curQuality.wifiPacing, aadHdr: aadHdr, txScratch: txScratch, now: now)
 
             // 3. Dual-attempt RTT-adaptive Fast NACK & expiration for incomplete video frames
-            checkIncompleteVideoFrames(fd: fd, ck0: ck0, ck1: ck1, now: now)
+            checkIncompleteVideoFrames(fd: fd, ck0: ck0, ck1: ck1, now: now, paced: curQuality.wifiPacing)
 
             // 4. Fast retransmit unacked reliable packets (Lane 0 urgent bypasses pacer; Lane 1 uses fast retx + safe RTO)
             retransmitLane(fd: fd, lane: 0, cipher: ciph, wifiPacing: curQuality.wifiPacing, aadHdr: aadHdr, txScratch: txScratch, now: now)
@@ -2333,7 +2394,8 @@ final class TailLinkEngine: @unchecked Sendable {
             }
 
             // 7. Periodic ABR (150ms fallback timer) + SessionStats (500ms)
-            if now &- lastAbrNs >= 150_000_000 {
+            if TLABRFeedback.timerDue(now: now, lastDecision: lastAbrNs, lastFeedback: lastFeedbackRxNs,
+                                      paced: curQuality.wifiPacing) {
                 runABR(cfg: curQuality, now: now)
             }
             if now &- lastStatsNs >= 500_000_000 {
@@ -2428,7 +2490,10 @@ final class TailLinkEngine: @unchecked Sendable {
         var tries = 0
         while tries < 8 {
             let r = Darwin.send(fd, buf, len, 0)
-            if r >= 0 { return }
+            if r >= 0 {
+                sentDatagramBytes &+= UInt64(r)
+                return
+            }
             let e = errno
             if e == EAGAIN || e == EWOULDBLOCK || e == ENOBUFS {
                 tries += 1
@@ -2501,7 +2566,10 @@ final class TailLinkEngine: @unchecked Sendable {
                 var tries = 0
                 while tries < 8 {
                     let r = Darwin.sendmsg(fd, &msg, 0)
-                    if r >= 0 { break }
+                    if r >= 0 {
+                        sentDatagramBytes &+= UInt64(r)
+                        break
+                    }
                     let e = errno
                     if e == EAGAIN || e == EWOULDBLOCK || e == ENOBUFS {
                         tries += 1
@@ -2717,6 +2785,11 @@ final class TailLinkEngine: @unchecked Sendable {
                     shard: shard, total: total, lastShardLen: lastLen,
                     payload: slot.wirePtr.advanced(by: off), len: len, txScratch: txScratch
                 )
+                if (flags & kTLFlagRetransmit) != 0 {
+                    slot.repairs.emitted(shard)
+                } else {
+                    slot.repairs.sentEnd = Int(shard) + 1
+                }
                 pacerTokensBytes -= Double(kTLHeader + len)
             case .videoFEC(let fid, let stripe, let nStripes, let total, let lastLen, let flags, let len):
                 pacerVideoBytes = max(0, pacerVideoBytes - len)
@@ -3150,6 +3223,7 @@ final class TailLinkEngine: @unchecked Sendable {
             }
 
             if !isDroppable { txReference = fid }
+            slot.repairs.reset()
             slot.fid = fid
             slot.wireLen = wireBodyLen
             slot.parityLen = totalParityShards * mtu
@@ -3192,6 +3266,7 @@ final class TailLinkEngine: @unchecked Sendable {
                         payload: slot.wirePtr.advanced(by: off), len: sLen, txScratch: txScratch
                     )
                 }
+                slot.repairs.sentEnd = totalShards
                 if totalParityShards > 0 {
                     let fecFlags = useRS ? (baseFlags | kTLFlagRSFEC) : baseFlags
                     for pIdx in 0..<totalParityShards {
@@ -3346,9 +3421,12 @@ final class TailLinkEngine: @unchecked Sendable {
             let isHeavy = rttQ > 28.0 || now < drainUntilNs
             let maxShards = min(count, isHeavy ? 8 : 32)
             if curQuality.wifiPacing {
-                for i in 0..<maxShards {
+                var accepted = 0
+                for i in 0..<min(count, 32) {
+                    if accepted >= maxShards { break }
                     let s = Int(UInt16(raw[kTLHeader + i * 2]) | (UInt16(raw[kTLHeader + i * 2 + 1]) << 8))
-                    guard s < totalShards else { continue }
+                    guard s < totalShards, slot.repairs.enqueue(UInt16(s)) else { continue }
+                    accepted += 1
                     let off = s * mtu
                     let sLen = min(mtu, wireLen - off)
                     pacerRetxQ.append(.videoShard(fid: id, shard: UInt16(s), total: UInt16(totalShards), lastLen: lastShardLen, flags: baseFlags, off: off, len: sLen))
@@ -3617,6 +3695,7 @@ final class TailLinkEngine: @unchecked Sendable {
         } else {
             guard shard < slot.totalShards, slot.shardsPresent[shard] == 0 else { return }
             slot.shardsPresent[shard] = 1
+            slot.dataEnd = max(slot.dataEnd, shard + 1)
             slot.receivedCount += 1
             rxVideoUniquePkts &+= 1
             let off = shard * mtu
@@ -3846,7 +3925,7 @@ final class TailLinkEngine: @unchecked Sendable {
         }
     }
 
-    private func checkIncompleteVideoFrames(fd: Int32, ck0: UInt64, ck1: UInt64, now: UInt64) {
+    private func checkIncompleteVideoFrames(fd: Int32, ck0: UInt64, ck1: UInt64, now: UInt64, paced: Bool) {
         let rtt = smoothedRttMs > 0 ? smoothedRttMs : 8.0
         let firstNackNs = UInt64(max(3.0, min(10.0, rtt * 0.25 + 1.0)) * 1_000_000)
         let expireNs = UInt64(max(55.0, min(340.0, rtt * 2.5 + 45.0)) * 1_000_000)
@@ -3891,19 +3970,24 @@ final class TailLinkEngine: @unchecked Sendable {
                 needIDR = true
                 continue
             }
+            let newerComplete = highestCompletedFrameID > slot.frameID
+            let window = TLVideoRepairWindow(total: slot.totalShards, dataEnd: slot.dataEnd,
+                                             hasParity: slot.nStripes > 0, newerComplete: newerComplete,
+                                             idleNs: idleNs, quiet: quiet, retryNs: retryNackNs, paced: paced)
+            guard slot.receivedCount < window.end else { continue }
             let shouldNack: Bool
             if slot.nackAttempts == 0 {
-                shouldNack = idleNs >= firstNackNs || (highestCompletedFrameID > slot.frameID && idleNs >= 1_000_000)
+                shouldNack = idleNs >= firstNackNs || (newerComplete && idleNs >= 1_000_000)
             } else if slot.nackAttempts == 1 {
-                shouldNack = idleNs >= firstNackNs && now >= slot.lastNackNs &&
-                    now - slot.lastNackNs >= (quiet ? max(retryNackNs, 110_000_000) : retryNackNs)
+                shouldNack = window.end == slot.totalShards && idleNs >= firstNackNs &&
+                    now >= slot.lastNackNs && now - slot.lastNackNs >= window.retryNs
             } else {
                 shouldNack = false
             }
             if shouldNack {
                 var miss: [UInt16] = []
                 miss.reserveCapacity(32)
-                for i in 0..<slot.totalShards where slot.shardsPresent[i] == 0 {
+                for i in 0..<window.end where slot.shardsPresent[i] == 0 {
                     miss.append(UInt16(i))
                     if miss.count >= 32 { break }
                 }

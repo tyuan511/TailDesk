@@ -522,6 +522,55 @@ struct Phase1Tests {
         print("  PASS: receiver cancellation, reconnect resume, byte equality, peer binding and negative receipt")
     }
 
+    static func testVideoRepairWindow() {
+        func window(_ total: Int, _ end: Int, _ idleMs: UInt64, parity: Bool = false,
+                    newer: Bool = false, paced: Bool = true) -> TLVideoRepairWindow {
+            TLVideoRepairWindow(total: total, dataEnd: end, hasParity: parity, newerComplete: newer,
+                                idleNs: idleMs * 1_000_000, quiet: idleMs > 15,
+                                retryNs: 11_000_000, paced: paced)
+        }
+        // Stalled after indices 0,1,3: request 2, not the entire unsent suffix.
+        let partial = window(155, 4, 18)
+        let received = Set([0, 1, 3])
+        precondition((0..<partial.end).filter { !received.contains($0) } == [2])
+        precondition(partial.retryNs == 110_000_000)
+        precondition(window(155, 4, 31).end == 4 && window(155, 4, 32).end == 155)
+        precondition(window(4, 2, 11).end == 2 && window(4, 2, 12).end == 4)
+        precondition(window(155, 4, 3, parity: true).end == 155)
+        precondition(window(155, 4, 1, newer: true).end == 155)
+        precondition(window(155, 155, 20).retryNs == 11_000_000)
+        precondition(window(155, 4, 20, parity: true).retryNs == 11_000_000)
+        precondition(window(155, 4, 3, paced: false).end == 155)
+        precondition(window(155, 155, 20, paced: false).retryNs == 110_000_000)
+        print("  PASS: paced NACK gaps, parity, late tails, bounded recovery and unpaced behavior")
+    }
+
+    static func testRecoveryPressure() {
+        var repairs = TLShardRepairs()
+        precondition(!repairs.enqueue(0))
+        repairs.sentEnd = 5
+        precondition(repairs.enqueue(4) && !repairs.enqueue(4))
+        precondition(!repairs.enqueue(5) && repairs.enqueue(0))
+        repairs.emitted(4)
+        precondition(repairs.enqueue(4)) // Don't suppress a real second attempt.
+        repairs.reset()
+        precondition(!repairs.enqueue(0))
+        repairs.sentEnd = 5
+        precondition(repairs.enqueue(0) && repairs.enqueue(4))
+
+        let t: UInt64 = 7_000_000_000
+        func due(_ age: UInt64, _ feedback: UInt64, paced: Bool = true) -> Bool {
+            TLABRFeedback.timerDue(now: t + age, lastDecision: t, lastFeedback: feedback, paced: paced)
+        }
+        precondition(!due(149_999_999, t + 1))
+        precondition(due(150_000_000, t + 1))
+        precondition(!due(150_000_000, t))
+        precondition(!due(300_000_000, t - 1))
+        precondition(!due(300_000_000, 0))
+        precondition(due(150_000_000, 0, paced: false))
+        print("  PASS: paced repair coalescing, unsent tail, ring reuse and fresh ABR feedback")
+    }
+
     static func testKeyBurstPacing() {
         let t: UInt64 = 1_000_000_000
         let sent: UInt64 = 7_000_000
@@ -580,6 +629,8 @@ struct Phase1Tests {
     }
 
     static func main() {
+        testVideoRepairWindow()
+        testRecoveryPressure()
         testKeyBurstPacing()
         testSecurityAndPairingA()
         testAACELDRoundtrip()

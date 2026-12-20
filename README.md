@@ -57,7 +57,7 @@ TailLink is designed from scratch in pure Swift specifically around those constr
 | **Encryption & Auth** | DTLS-SRTP handshake + SDP exchange + optional PIN | Always-on **X25519 + HKDF-SHA256 + hardware AES-256-GCM** (16-byte header AAD) + **SipHash-2-4** MACs on lightweight control packets; **Ed25519** device identity with zero SDP/ICE overhead |
 | **Input vs. Bulk Isolation** | Shared SCTP association; large clipboard screenshots or text bursts can contend with mouse/keyboard | Dedicated traffic lanes: **`motion`** (latest-position overwrite, never retried), reliable ordered **`input`/`control`**, real-time **`video`/`audio`**, and paced bulk **`clipboard`/`file*`** |
 | **Loss Recovery** | Primarily 1-RTT NACK / RTX and PLI full-keyframe resets | **0-RTT GF(2⁸) Cauchy Reed-Solomon FEC** (`SIMD16<UInt8>` NEON XOR fast path + 64 KB L1-resident multiply table) + selective Fast NACK + reference-dependency-aware recovery |
-| **Wi-Fi Keyframe Resilience** | Fixed conferencing congestion assumptions; oversized IDRs easily overflow router/Wi-Fi queues and trigger repeat PLIs | Initial-burst pacing + in-flight link probing for large keyframes, distinguishing brief Wi-Fi micro-freezes from sustained congestion, coalescing duplicate IDR requests |
+| **Wi-Fi Keyframe Resilience** | Fixed conferencing congestion assumptions; oversized IDRs easily overflow router/Wi-Fi queues and trigger repeat PLIs | Pace refreshes and restore bitrate in stages. The Wi-Fi bitrate timer only acts on new feedback. Repair known gaps first, coalesce queued retransmissions, and avoid resending unsent tails. Large keyframes also use in-flight link probes. |
 | **Congestion Control & Queuing** | Generic TWCC / GCC pacing targeting ~100–300 ms playout buffers | **50 ms** replay-safe encrypted feedback window (delivery rate + pre-FEC loss + OWD + inflight), BBR/GCC hybrid ABR, tight queue budgets (**85 ms** video / **30 ms** droppable enhancement) |
 | **Signaling & Pairing** | HTTP SDP offer/answer + ICE candidate exchange + static PIN | Lightweight HTTP/JSON signaling on `:7788` with **mandatory LAN Pairing A** (6-digit SAS or 8-char one-time code) and **automatic verified Tailscale pairing** (`tailscale status --json` `UserID` match) |
 | **Build & Footprint** | Typically requires third-party WebRTC library / C++ toolchain & wrappers | **Pure Swift 6.2** using only Apple system frameworks (`CryptoKit`, `Network`, `VideoToolbox`, `Metal`, `AudioToolbox`) |
@@ -187,7 +187,25 @@ swiftc -O -parse-as-library \
   -o /tmp/phase1_tests && /tmp/phase1_tests
 ```
 
-The single-Mac local network emulator (`benchmarks/tl_netem.swift`), real frame-size traces (`benchmarks/realworld_v2/traces/`), and end-to-end harness (`scripts/local_bench.sh`) are included for reproducible latency regression testing.
+### Frame pacing, bandwidth and process load
+
+```bash
+./scripts/build.sh
+TAILDESK_BENCH_FPS=60 ./scripts/local_bench.sh code wifi 15 /tmp/td-code.json
+./scripts/bench_v2.sh --scenario 7_pause --runs 5 --fps 60
+```
+
+Keep the Mac unlocked and the viewer visible. To diagnose jitter, set `TAILDESK_BENCH_STAGES=/tmp/td-stages.csv` to write one row per actual presentation in display order (monotonic nanoseconds: source display, encode completion, transport entry, first/last receive, decode completion, Metal presentation). The CSV is written after sampling and contains no image data. The single-Mac end-to-end harness measures Metal presentations after two seconds of warmup. Additional JSON fields:
+
+| Field | Meaning |
+|---|---|
+| `fps_1pct_low` | 1000 divided by the mean of the slowest 1% of frame intervals in ms (round sample count up). Higher is better. |
+| `interframe_p99_ms` | Nearest-rank 99th percentile of presentation intervals. Lower is better. Not the same as glass-to-glass latency (`g2g_p99_ms`). |
+| `rx_mbps` / `tx_mbps` / `bandwidth_mbps` | Viewer receive, transmit and combined average Mbps. Includes TailLink headers, FEC and retransmissions, not IP/UDP headers. This measures usage, not capacity. |
+| `client_cpu_pct` / `host_cpu_pct` | Mean CPU per process; one fully occupied core is 100%, so values can exceed 100%. |
+| `client_rss_mib` / `host_rss_mib` | Time-weighted mean resident memory sampled about every 250 ms. `client_peak_rss_mib` / `host_peak_rss_mib` are sampled peaks. |
+
+Unavailable new metrics are `null`. Repeat short runs because a single stall can dominate 1% low. Transport replay uses recorded frame sizes (`benchmarks/realworld_v2/traces/`) and complete frame arrivals rather than display timestamps. It reports medians across runs; CPU and RSS include both endpoints and the emulator in one process.
 
 ### 3. Connect Two Macs
 

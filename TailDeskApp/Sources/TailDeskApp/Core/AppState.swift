@@ -350,6 +350,9 @@ final class AppState {
             hostPin = ""
             autoStartHost = true
             bridge.setAllowLoopbackAutoPair(true)
+            if benchScene != nil, ProcessInfo.processInfo.environment["TAILDESK_BENCH_PRINT_PUBLIC_KEY"] == "1" {
+                FileHandle.standardOutput.write(Data((identity.publicKeyBase64 + "\n").utf8))
+            }
         } else {
             deviceID = identity.deviceID
             hostPort = prefs.hostPort
@@ -376,6 +379,7 @@ final class AppState {
         language = prefs.language
         AppLanguageObserver.shared.apply(prefs.language)
         qualityConfig = prefs.qualityConfig
+        frameRelay.setWiFiPacing(qualityConfig.wifiPacing)
         if benchScene != nil || benchConnectTarget != nil,
            let value = ProcessInfo.processInfo.environment["TAILDESK_BENCH_FPS"],
            let fps = UInt32(value), (30...120).contains(fps) {
@@ -776,8 +780,8 @@ final class AppState {
             }
         }
 
-        decoder.onDecodedFrame = { [weak self] pb, _, decMs, timing in
-            self?.frameRelay.render(pb, timing: timing)
+        decoder.onDecodedFrame = { [weak self] pb, ptsUs, decMs, timing in
+            self?.frameRelay.render(pb, ptsUs: ptsUs, timing: timing)
             guard let sample = self?.decodeMeter.record(decMs) else { return }
             Task { @MainActor in
                 self?.decodeMs = sample.ms
@@ -1617,12 +1621,25 @@ final class AppState {
         Task { @MainActor [weak self] in
             // Warmup 2s before resetting metrics so initial handshake/IDR settles
             try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let hostPID = ProcessInfo.processInfo.environment["TAILDESK_BENCH_HOST_PID"].flatMap(Int32.init)
+            var hostLoad = hostPID.flatMap { BenchProcessLoad(pid: $0) }
+            var clientLoad = BenchProcessLoad(pid: getpid())
+            let startTraffic = session.sessionTraffic
             let freshCollector = BenchMetricsCollector()
             session.frameRelay.measure(with: freshCollector)
-            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+            let clock = ContinuousClock()
+            let end = clock.now + .seconds(duration)
+            while clock.now < end {
+                try? await clock.sleep(until: min(end, clock.now + .milliseconds(250)))
+                clientLoad?.sample()
+                hostLoad?.sample()
+                if Task.isCancelled { break }
+            }
             session.frameRelay.measure(with: nil)
             // Freeze the measurement interval before closing the window.
-            var summary = freshCollector.summaryDict()
+            var summary = freshCollector.summaryDict(startTraffic: startTraffic, endTraffic: session.sessionTraffic,
+                                                     client: clientLoad, host: hostLoad,
+                                                     stagesPath: ProcessInfo.processInfo.environment["TAILDESK_BENCH_STAGES"])
             let early = startup.firstFrameMetrics(since: connectStart)
             let first = early.isEmpty ? freshCollector.firstFrameMetrics(since: connectStart) : early
             for (name, value) in first { summary[name] = value }
@@ -1783,8 +1800,21 @@ final class AppState {
             HostEnvironment.saveMachines(machines)
         }
 
+        // Pin only the dev-host launched by this benchmark. No network-reported
+        // identity is trusted, and the user's persistent trust store is untouched.
+        let trustStore: TrustedPeerStore
+        if let target = benchConnectTarget, target.host == "127.0.0.1", machine.host == target.host,
+           machine.port == target.port, sid == "bench-\(target.port)",
+           let key = ProcessInfo.processInfo.environment["TAILDESK_BENCH_HOST_PUBLIC_KEY"],
+           Data(base64Encoded: key)?.count == 32 {
+            trustStore = TrustedPeerStore(storageKey: nil)
+            _ = trustStore.trust(name: machine.name, pubKeyB64: key, viaTailscale: false)
+        } else {
+            trustStore = .shared
+        }
         let session = RemoteSession(
             id: sid,
+            trustStore: trustStore,
             machine: machine,
             deviceID: deviceID,
             downloadDir: downloadDir,
@@ -1937,6 +1967,7 @@ final class AppState {
 
     func applyQualityConfig(_ cfg: QualityConfig) {
         qualityConfig = cfg
+        frameRelay.setWiFiPacing(cfg.wifiPacing)
         savePreferences()
         if isHostRoleActive && sessionState == "connected" {
             applyIncomingHostQualityConfig(cfg)

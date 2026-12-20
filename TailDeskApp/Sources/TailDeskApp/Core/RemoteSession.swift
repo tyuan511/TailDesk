@@ -88,7 +88,8 @@ final class RemoteSession: Identifiable {
     var onPersistDevicePrefs: ((MachineRecord) -> Void)?
     var onThumbnailUpdated: (() -> Void)?
 
-    private let bridge = TailDeskTransport()
+    private let bridge: TailDeskTransport
+    var sessionTraffic: BenchTraffic? { bridge.sessionTraffic }
     private let decoder = HEVCDecoder()
     private let audioPlayer = AudioPlayerEngine()
     private let micCapture = MicrophoneCaptureEngine()
@@ -142,6 +143,7 @@ final class RemoteSession: Identifiable {
 
     init(
         id: String,
+        trustStore: TrustedPeerStore = .shared,
         machine: MachineRecord,
         deviceID: String,
         downloadDir: String,
@@ -156,6 +158,7 @@ final class RemoteSession: Identifiable {
         initialDisplayID: UInt32? = nil
     ) {
         self.id = id
+        self.bridge = TailDeskTransport(trustStore: trustStore)
         self.machine = machine
         self.activeHostAddress = machine.host
         self.deviceID = deviceID
@@ -183,6 +186,7 @@ final class RemoteSession: Identifiable {
         audioPlayer.setMuted(!self.audioEnabled)
         bridge.setDeviceID(deviceID)
         bridge.setDownloadDir(path: downloadDir)
+        frameRelay.setWiFiPacing(qualityConfig.wifiPacing)
         bridge.setQuality(self.qualityConfig)
         wireCallbacks()
     }
@@ -355,8 +359,8 @@ final class RemoteSession: Identifiable {
             self?.bridge.sendAudio(pkt)
         }
 
-        decoder.onDecodedFrame = { [weak self] pb, _, decMs, timing in
-            self?.frameRelay.render(pb, timing: timing)
+        decoder.onDecodedFrame = { [weak self] pb, ptsUs, decMs, timing in
+            self?.frameRelay.render(pb, ptsUs: ptsUs, timing: timing)
             guard let sample = self?.decodeMeter.record(decMs) else { return }
             Task { @MainActor in
                 guard let self else { return }
@@ -587,6 +591,7 @@ final class RemoteSession: Identifiable {
 
     func applyQualityConfig(_ cfg: QualityConfig) {
         qualityConfig = cfg
+        frameRelay.setWiFiPacing(cfg.wifiPacing)
         bridge.setQuality(cfg)
         if let str = encodeQualityConfigJSON(cfg) {
             bridge.sendControlJSON(str)

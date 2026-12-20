@@ -57,7 +57,7 @@ WebRTC 在跨平台浏览器与通用视频会议领域非常成熟，但**局�
 | **加密与认证** | DTLS-SRTP 握手 + SDP 协商 + 静态 PIN | 默认强制 **X25519 + HKDF-SHA256 + 硬件 AES-256-GCM**（16 字节帧头 AAD）+ 轻量控制包 **SipHash-2-4** MAC；**Ed25519** 设备身份，零 SDP/ICE 开销 |
 | **键鼠与大块数据隔离** | DataChannel 共用 SCTP 关联；大截图或长文本易阻塞键鼠 | 多通道严格隔离：**`motion`**（仅保留最新鼠标位置、永不重传）、可靠有序 **`input`/`control`**、实时 **`video`/`audio`**、平滑后台 **`clipboard`/`file*`** |
 | **丢包恢复** | 以 1-RTT NACK / RTX 和 PLI 全关键帧重置为主 | **0-RTT GF(2⁸) Cauchy Reed-Solomon FEC**（`SIMD16<UInt8>` NEON 异或快路径 + 64 KB L1 常驻乘法表）+ 选择性 Fast NACK + 参考帧依赖感知恢复 |
-| **Wi-Fi 大关键帧抗抖动** | 面向通用视频会议假设；大 IDR 易打爆 Wi-Fi 队列引发连续 PLI | 对大关键帧做初始额度平滑 + 链路探测，区分短暂 Wi-Fi 冻结与持续拥塞，合并重复 IDR 请求 |
+| **Wi-Fi 大关键帧抗抖动** | 面向通用视频会议假设；大 IDR 易打爆 Wi-Fi 队列引发连续 PLI | 关键帧前短暂限码并分段恢复，Wi-Fi 码率定时器仅在有新反馈时调整。优先修复帧内缺口，合并排队中的重复重传，不抢发尚未发送的帧尾；大关键帧同时进行链路探测。 |
 | **拥塞控制与排队预算** | 通用 TWCC / GCC，默认允许 100–300 ms 级缓冲 | **50 ms** 防重放加密反馈窗口（交付速率 + FEC 前丢包 + OWD + 在途量），BBR/GCC 混合自适应，收紧排队预算（普通视频 **85 ms** / 可丢增强帧 **30 ms**） |
 | **信令与配对** | HTTP SDP offer/answer + ICE 交换 + 手输 PIN | 轻量 HTTP/JSON 信令（默认 `:7788`）；**局域网强制配对 A**（6 位 SAS 确认或 8 位一次性配对码），**Tailscale 同账号设备自动校验免配对**（直读 `tailscale status --json` 比对 `UserID`） |
 | **构建与依赖** | 通常需要引入大型第三方 WebRTC 库或 C++ 工具链及封装层 | **纯 Swift 6.2**，仅依赖苹果系统框架（`CryptoKit`、`Network`、`VideoToolbox`、`Metal`、`AudioToolbox`） |
@@ -187,7 +187,25 @@ swiftc -O -parse-as-library \
   -o /tmp/phase1_tests && /tmp/phase1_tests
 ```
 
-仓库同时保留了单机弱网模拟器（`benchmarks/tl_netem.swift`）、真实帧大小轨迹（`benchmarks/realworld_v2/traces/`）和自动化基准脚本（`scripts/local_bench.sh`），便于持续回归验证。
+### 流畅度、带宽和资源负载
+
+```bash
+./scripts/build.sh
+TAILDESK_BENCH_FPS=60 ./scripts/local_bench.sh code wifi 15 /tmp/td-code.json
+./scripts/bench_v2.sh --scenario 7_pause --runs 5 --fps 60
+```
+
+请保持 Mac 解锁且测试窗口可见。排查抖动时可设置 `TAILDESK_BENCH_STAGES=/tmp/td-stages.csv`，采样结束后按实际上屏顺序写出每帧的源画面时间、编码完成、进入传输、首包、收齐、解码完成和 Metal 上屏时间（单调时钟，单位纳秒），不含图像数据。单机端到端测试预热 2 秒后，按 Metal 实际上屏时间统计。保留原有 JSON 字段，新增：
+
+| 字段 | 含义 |
+|---|---|
+| `fps_1pct_low` | 1000 除以最慢 1% 帧间隔的平均毫秒数（样本数向上取整），越高越好 |
+| `interframe_p99_ms` | 相邻上屏时间间隔的第 99 百分位（最近秩），越低越好；不同于端到端延迟 `g2g_p99_ms` |
+| `rx_mbps` / `tx_mbps` / `bandwidth_mbps` | 主控端实收、实发及双向合计平均 Mbps，含 TailLink 头、纠错和重传，不含 IP/UDP 头；不是带宽上限 |
+| `client_cpu_pct` / `host_cpu_pct` | 主控端 / 被控端进程平均 CPU 占用，单核满载为 100%，可超过 100% |
+| `client_rss_mib` / `host_rss_mib` | 两端进程的时间加权平均驻留内存，约每 250 ms 采样；`client_peak_rss_mib` / `host_peak_rss_mib` 为采样峰值 |
+
+数据不可用时新字段为 `null`。短测试的 1% low 容易受单次卡顿影响，建议多跑几轮。传输层回放使用真实帧大小轨迹（`benchmarks/realworld_v2/traces/`），按完整帧到达而非上屏计算帧间隔，CPU / RSS 是两端和模拟器所在进程的合计；多轮报告中位数。
 
 ### 3. 双机连接
 

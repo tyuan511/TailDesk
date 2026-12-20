@@ -66,6 +66,8 @@ final class HEVCEncoder: @unchecked Sendable {
     private var use444 = false
     private var staticSharp = true
     private var congestionTightCap = false
+    private var wifiPacing = true
+    private var keyframePacing = KeyframePacing()
     private var dynamicStaticMode = false
     private var lastQualitySwitchNs: UInt64 = 0
     private var warmedUp = false
@@ -104,6 +106,8 @@ final class HEVCEncoder: @unchecked Sendable {
         sessionLock.lock()
         defer { sessionLock.unlock() }
         self.staticSharp = config.staticSharp
+        if wifiPacing != config.wifiPacing { keyframePacing = KeyframePacing() }
+        self.wifiPacing = config.wifiPacing
         self.currentFps = Int32(max(15, min(120, captureFPS)))
 
         if session == nil || self.width != newW || self.height != newH || self.use10Bit != target10 || self.use444 != target444 {
@@ -114,6 +118,7 @@ final class HEVCEncoder: @unchecked Sendable {
             self.use10Bit = target10
             self.use444 = target444
             self.warmedUp = false
+            keyframePacing = KeyframePacing()
             if let old = oldSession { VTCompressionSessionInvalidate(old) }
             outputLock.withLock {
                 lastEncodeStartNs.removeAll(keepingCapacity: true)
@@ -219,14 +224,18 @@ final class HEVCEncoder: @unchecked Sendable {
         forceNextLTRRefresh = false
         controlLock.unlock()
 
+        let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
+        let previousBudget = keyframePacing.budget
+        let sync = keyframePacing.submit(ptsUs: ptsUs, fps: Int(currentFps), requested: kf,
+                                         paced: wifiPacing, settle: displayTimeNs == 0 && dirtyRatio == 0)
         if let rate {
-            // ABR carries the requested FPS, not the negotiated capture rate.
-            // Only a capture reconfiguration should adjust the HEVC frame budget.
+            // Keep ABR's actual target even during a bounded refresh.
             currentBitrateMbps = rate.mbps
             congestionTightCap = rate.congested
+        }
+        if rate != nil || keyframePacing.budget != previousBudget {
             applyDynamicPropertiesLocked(rateOnly: true)
         }
-        let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
         let nowNs = tailDeskUptimeNs()
         // Dynamic static/motion QP switching: razor-sharp text when static, smooth when scrolling.
         // Bypass the 300ms cooldown for an explicit post-scroll settle pass (dirtyRatio == 0.0)
@@ -265,7 +274,7 @@ final class HEVCEncoder: @unchecked Sendable {
         }
 
         var props: [CFString: Any] = [:]
-        if kf {
+        if sync {
             props[kVTEncodeFrameOptionKey_ForceKeyFrame] = true
         } else if isLTR {
             if ackTok != 0 {
@@ -368,8 +377,7 @@ final class HEVCEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         // Long GOP (10s) avoids periodic IDR Wi-Fi bursts; PLI triggers instant IDR on loss.
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (currentFps * 10) as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 10.0 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: KeyframePacing.gopSeconds as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
         // Tag bitstream matrix to match actual output (BGRA->4:4:4 and 8-bit 420v = BT.709; SCK 10-bit x420 = BT.601).
         let targetMatrix: CFString = (!use444 && use10Bit)
@@ -409,15 +417,18 @@ final class HEVCEncoder: @unchecked Sendable {
 
     private func applyDynamicPropertiesLocked(rateOnly: Bool = false) {
         guard let s = session else { return }
-        let bps = Int(currentBitrateMbps * 1_000_000.0)
+        let target = keyframePacing.targetMbps(currentBitrateMbps)
+        let bps = Int(target * 1_000_000.0)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
         // Sub-second 250ms burst cap prevents hardware encoder spikes from overflowing shallow Wi-Fi queues.
         let burstMult: Double = congestionTightCap ? 1.08 : (currentFps >= 90 ? 1.35 : 1.20)
         let windowSec = 0.25
-        let peakBytesPerWindow = Int((currentBitrateMbps * burstMult * 1_000_000.0 / 8.0) * windowSec)
+        let peakBytesPerWindow = Int((target * burstMult * 1_000_000.0 / 8.0) * windowSec)
         let limits: [CFNumber] = [peakBytesPerWindow as CFNumber, windowSec as CFNumber]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
         if rateOnly { return }
+        let gopFrames = Int(currentFps) * KeyframePacing.gopSeconds
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: gopFrames as CFNumber)
         // Hint >= 120 FPS to Apple Silicon AVE so power management does not clock down
         // to half speed (~15ms vs ~7.3ms) after ~3s of 60Hz streaming. VideoToolbox still
         // rate-controls against real PTS timestamps and keeps BaseLayerFrameRate = actualFps / 2.

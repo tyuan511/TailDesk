@@ -14,6 +14,88 @@ struct FrameCadence {
     }
 }
 
+/// Space back-to-back decoder completions after a network stall, without
+/// synchronizing clocks or accumulating delay across the stream. Called
+/// under the relay lock. The pending frame stays replaceable while waiting.
+struct DecodeBurstPacing {
+    private var lastPTS: UInt64?
+    private var lastStart: UInt64 = 0
+
+    mutating func submitted(ptsUs: UInt64?, at now: UInt64) {
+        lastPTS = ptsUs
+        lastStart = now
+    }
+
+    func deadline(ptsUs: UInt64?, now: UInt64) -> UInt64? {
+        guard let ptsUs, let lastPTS, ptsUs > lastPTS, now >= lastStart else { return nil }
+        let delta = ptsUs - lastPTS
+        guard delta <= 50_000 else { return nil }
+        // At most half a source frame and never more than 8 ms, even at 30 Hz.
+        let spacing = min(delta * 500, 8_000_000)
+        guard now - lastStart < spacing else { return nil }
+        return lastStart + spacing
+    }
+}
+
+/// A 250 ms encoder rate window can spend most of its credit on one IDR.
+/// Reserve a short Wi-Fi refresh budget just before the hardware GOP limit;
+/// never wait for the network or defer a decoder's explicit refresh request.
+struct KeyframePacing {
+    static let gopSeconds = 10
+    private static let refreshUs = UInt64(gopSeconds) * 1_000_000 - 50_000
+    private var lastSyncUs: UInt64?
+    private var deltaCount = 0
+
+    enum Budget { case normal, refresh, earlyRecovery, midRecovery, lateRecovery }
+    private(set) var budget: Budget = .normal
+
+    mutating func submit(ptsUs: UInt64, fps: Int, requested: Bool, paced: Bool,
+                         settle: Bool = false) -> Bool {
+        let age = lastSyncUs.flatMap { ptsUs >= $0 ? ptsUs - $0 : nil }
+        // Leave a frame of headroom before the hardware GOP limit. The rate
+        // controller needs about 33 ms of advance notice to shed IDR credit.
+        let framesLeft = fps * Self.gopSeconds - 2 - deltaCount
+        let due = framesLeft <= 0 || (age ?? 0) >= Self.refreshUs
+        let sync = requested || (paced && due)
+        if sync {
+            budget = paced && age != nil ? .refresh : .normal
+            lastSyncUs = ptsUs
+            deltaCount = 0
+            return true
+        }
+        deltaCount += 1
+        guard paced, let age, !settle else {
+            budget = .normal
+            return false
+        }
+        if framesLeft <= max(1, fps / 30) || age >= Self.refreshUs - 33_333 {
+            budget = .refresh
+        } else if budget != .normal {
+            // Don't let the first few P-frames spend a full rate window
+            // while the keyframe is still draining from the link.
+            switch age {
+            case ..<50_000: budget = .refresh
+            case ..<95_000: budget = .earlyRecovery
+            case ..<145_000: budget = .midRecovery
+            case ..<195_000: budget = .lateRecovery
+            default: budget = .normal
+            }
+        }
+        return false
+    }
+
+    func targetMbps(_ rate: Double) -> Double {
+        // Always use the latest ABR rate as the ceiling, including on recovery.
+        switch budget {
+        case .normal: return rate
+        case .refresh: return min(rate, max(2, rate * 0.05))
+        case .earlyRecovery: return min(rate, max(4, rate * 0.18))
+        case .midRecovery: return min(rate, max(6, rate * 0.28))
+        case .lateRecovery: return min(rate, max(8, rate * 0.48))
+        }
+    }
+}
+
 /// Aggregate on the codec callback thread. Only publish a sample to SwiftUI
 /// twice a second instead of scheduling a main-actor task on every frame.
 final class VideoMeter: @unchecked Sendable {

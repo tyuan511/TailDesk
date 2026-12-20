@@ -1287,6 +1287,8 @@ final class FrameRelay: @unchecked Sendable {
     private var pendingBuffer: CVPixelBuffer?
     private var lastDeliveredBuffer: CVPixelBuffer?
     private var pendingTiming: FrameStageTimestamps?
+    private var pendingPTS: UInt64?
+    private var burstPacing: DecodeBurstPacing?
     private var pendingCollector: BenchMetricsCollector?
     private var renderScheduled = false
     private var metrics: BenchMetricsCollector?
@@ -1313,6 +1315,7 @@ final class FrameRelay: @unchecked Sendable {
         }
         if pendingBuffer == nil {
             pendingBuffer = pb
+            pendingPTS = nil
             pendingTiming = nil
             pendingCollector = nil
         }
@@ -1329,17 +1332,27 @@ final class FrameRelay: @unchecked Sendable {
         lock.withLock { metrics = collector }
     }
 
+    func setWiFiPacing(_ enabled: Bool) {
+        lock.withLock {
+            if enabled != (burstPacing != nil) {
+                burstPacing = enabled ? DecodeBurstPacing() : nil
+            }
+        }
+    }
+
     func attach(_ view: MetalRemoteCanvasView) {
         lock.lock()
         self.view = view
+        burstPacing?.submitted(ptsUs: nil, at: 0)
         lock.unlock()
     }
 
-    func render(_ pixelBuffer: CVPixelBuffer, timing: FrameStageTimestamps? = nil) {
+    func render(_ pixelBuffer: CVPixelBuffer, ptsUs: UInt64, timing: FrameStageTimestamps? = nil) {
         lock.lock()
         // Latest-frame-only slot: drop stale unrendered frame instead of piling up latency.
         metrics?.recordDecoded(hasTiming: timing != nil)
         pendingBuffer = pixelBuffer
+        pendingPTS = ptsUs
         lastDeliveredBuffer = pixelBuffer
         pendingTiming = timing
         // Keep warm-up frames out of the measured window even if Metal
@@ -1368,6 +1381,15 @@ final class FrameRelay: @unchecked Sendable {
             lock.unlock()
             return false
         }
+        if let deadline = burstPacing?.deadline(ptsUs: pendingPTS, now: DispatchTime.now().uptimeNanoseconds) {
+            // Leave renderScheduled set: new frames replace this slot rather
+            // than enqueuing more timers. No drawable is held while waiting.
+            lock.unlock()
+            renderQueue.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: deadline)) { [weak self] in
+                self?.drainLatest()
+            }
+            return false
+        }
         let target = view
         lock.unlock()
 
@@ -1388,6 +1410,10 @@ final class FrameRelay: @unchecked Sendable {
         let pb = pendingBuffer
         let timing = pendingTiming
         let collector = pendingCollector
+        if drawable != nil {
+            burstPacing?.submitted(ptsUs: pendingPTS, at: DispatchTime.now().uptimeNanoseconds)
+        }
+        pendingPTS = nil
         let presentedCB = _onPresentedTiming
         pendingCollector = nil
         pendingBuffer = nil

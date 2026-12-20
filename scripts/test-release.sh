@@ -13,6 +13,9 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 src=TailDeskApp/Sources/TailDeskApp
 tests=benchmarks/realworld_v2
+swiftc -swift-version 6 -sdk "$sdk" -target "$(uname -m)-apple-macosx26.0" \
+    "$src"/Core/{BenchMetrics,BenchHarness}.swift "$tests/metrics_tests.swift" -o "$tmp/metrics"
+"$tmp/metrics"
 swiftc -O -sdk "$sdk" "$src"/Media/{AudioEngine,ClipboardSync}.swift \
     "$src"/Transport/TailLink{RS,Security,Crypto,Signaling,Engine}.swift \
     "$tests/phase1_tests.swift" -o "$tmp/phase1"

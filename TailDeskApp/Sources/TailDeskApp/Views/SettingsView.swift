@@ -149,7 +149,7 @@ struct SettingsView: View {
 
                 SettingsToggleRow(
                     title: L10n.t("Wi-Fi Burst Pacing", "Wi-Fi 突发平滑"),
-                    subtitle: L10n.t("Smooth UDP packet bursts to reduce Wi-Fi jitter", "平滑无线网络数据包发送，减少画面卡顿与抖动"),
+                    subtitle: L10n.t("Space out packet bursts and frames that arrive together. Turn off for lowest latency.", "平滑发包和连续到达的视频帧。追求最低延迟时可关闭。"),
                     isOn: Binding(
                         get: { state.qualityConfig.wifiPacing },
                         set: { v in

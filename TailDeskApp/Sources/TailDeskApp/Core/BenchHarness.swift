@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreText
 import Foundation
 import QuartzCore
 
@@ -123,20 +124,12 @@ final class FrameTraceRecorder: @unchecked Sendable {
 /// Aggregates end-to-end stage latency distributions and freeze/recovery metrics for local testing.
 final class BenchMetricsCollector: @unchecked Sendable {
     private let lock = NSLock()
-    private var glassToGlassMs: [Double] = []
-    private var captureDeliverMs: [Double] = []
-    private var txDrainMs: [Double] = []
-    private var netOneWayMs: [Double] = []
-    private var decodeStageMs: [Double] = []
-    private var presentWaitMs: [Double] = []
-    private var interFrameMs: [Double] = []
-    private var firstPresentation: FrameStageTimestamps?
-    private var lastPresentedNs: UInt64 = 0
+    private var presentations: [FrameStageTimestamps] = []
 
     // Keep cold-start timing separate from the steady-state distributions.
     // All differences here use only receiver-side timestamps.
     func firstFrameMetrics(since start: UInt64) -> [String: Double] {
-        guard let st = lock.withLock({ firstPresentation }), st.presentedNs >= start else { return [:] }
+        guard let st = lock.withLock({ presentations.first }), st.presentedNs >= start else { return [:] }
         var values = ["connect_to_present_ms": Double(st.presentedNs - start) / 1e6]
         if st.rxFirstNs >= start && st.rxLastNs >= st.rxFirstNs && st.presentedNs >= st.rxLastNs {
             values["first_frame_receive_ms"] = Double(st.rxLastNs - st.rxFirstNs) / 1e6
@@ -144,8 +137,6 @@ final class BenchMetricsCollector: @unchecked Sendable {
         }
         return values
     }
-    private var freezeCount: Int = 0
-    private var totalFrames: Int = 0
     private var decoded = 0
     private var committed = 0
     private var missingView = 0
@@ -169,43 +160,50 @@ final class BenchMetricsCollector: @unchecked Sendable {
     func recordPresented(_ st: FrameStageTimestamps) {
         lock.lock()
         defer { lock.unlock() }
-        totalFrames += 1
-        if firstPresentation == nil { firstPresentation = st }
-        if lastPresentedNs > 0 && st.presentedNs > lastPresentedNs {
-            let gapMs = Double(st.presentedNs - lastPresentedNs) / 1_000_000.0
-            interFrameMs.append(gapMs)
-            if gapMs > 100.0 { freezeCount += 1 }
-        }
-        lastPresentedNs = st.presentedNs
-
-        func ms(_ a: UInt64, _ b: UInt64) -> Double? {
-            guard a > 0, b >= a else { return nil }
-            let v = Double(b - a) / 1_000_000.0
-            return v < 5000.0 ? v : nil
-        }
-        if let g = ms(st.displayNs, st.presentedNs) { glassToGlassMs.append(g) }
-        if let enc = ms(st.displayNs, st.encodeDoneNs) { captureDeliverMs.append(enc) }
-        if let tx = ms(st.rxFirstNs, st.rxLastNs) { txDrainMs.append(tx) }
-        if let net = ms(st.txEnterNs, st.rxFirstNs) { netOneWayMs.append(net) }
-        if let dec = ms(st.rxLastNs, st.decodeDoneNs) { decodeStageMs.append(dec) }
-        if let pres = ms(st.decodeDoneNs, st.presentedNs) { presentWaitMs.append(pres) }
+        guard st.presentedNs > 0 else { return }
+        presentations.append(st)
     }
 
-    func summaryDict() -> [String: Any] {
+    func summaryDict(startTraffic: BenchTraffic?, endTraffic: BenchTraffic?,
+                     client: BenchProcessLoad?, host: BenchProcessLoad?,
+                     stagesPath: String? = nil) -> [String: Any] {
         lock.lock()
         let elapsed = Double(tailDeskUptimeNs() - startNs) / 1e9
-        let g2g = glassToGlassMs.sorted()
-        let capEnc = captureDeliverMs.sorted()
-        let tx = txDrainMs.sorted()
-        let net = netOneWayMs.sorted()
-        let dec = decodeStageMs.sorted()
-        let pres = presentWaitMs.sorted()
-        let gaps = interFrameMs.sorted()
-        let freezes = freezeCount
-        let frames = totalFrames
+        let samples = presentations
+        let frames = samples.count
         let counts = (decoded, committed, missingView, missingTiming)
         lock.unlock()
 
+        // Defer all computation and optional trace I/O until after measurement.
+        // Only real Metal presentations are represented, never dropped drawables.
+        func durations(_ from: KeyPath<FrameStageTimestamps, UInt64>,
+                       _ to: KeyPath<FrameStageTimestamps, UInt64>) -> [Double] {
+            samples.compactMap { sample -> Double? in
+                let a = sample[keyPath: from], b = sample[keyPath: to]
+                guard a > 0, b >= a, b - a < 5_000_000_000 else { return nil }
+                return Double(b - a) / 1e6
+            }.sorted()
+        }
+        let g2g = durations(\.displayNs, \.presentedNs)
+        let capEnc = durations(\.displayNs, \.encodeDoneNs)
+        let tx = durations(\.rxFirstNs, \.rxLastNs)
+        let net = durations(\.txEnterNs, \.rxFirstNs)
+        let dec = durations(\.rxLastNs, \.decodeDoneNs)
+        let pres = durations(\.decodeDoneNs, \.presentedNs)
+        if let stagesPath, !stagesPath.isEmpty {
+            var csv = "display,encode,tx,rxFirst,rxLast,decode,present\n"
+            for st in samples.sorted(by: { $0.presentedNs < $1.presentedNs }) {
+                csv += "\(st.displayNs),\(st.encodeDoneNs),\(st.txEnterNs),\(st.rxFirstNs),\(st.rxLastNs),\(st.decodeDoneNs),\(st.presentedNs)\n"
+            }
+            do {
+                try csv.write(toFile: stagesPath, atomically: true, encoding: .utf8)
+            } catch {
+                FileHandle.standardError.write(Data("TAILDESK_BENCH_STAGES: \(error)\n".utf8))
+            }
+        }
+        let frameTimes = BenchFrameTimes(timestampsNs: samples.map(\.presentedNs))
+        let gaps = frameTimes.gapsMs
+        let bandwidth = BenchBandwidth(start: startTraffic, end: endTraffic, seconds: elapsed)
         func pct(_ a: [Double], _ p: Double) -> Double {
             guard !a.isEmpty else { return 0 }
             let idx = min(a.count - 1, max(0, Int((Double(a.count - 1) * p).rounded())))
@@ -220,7 +218,18 @@ final class BenchMetricsCollector: @unchecked Sendable {
             "metal_submissions": counts.1,
             "missing_view": counts.2,
             "missing_timing": counts.3,
-            "freezes_gt_100ms": freezes,
+            "freezes_gt_100ms": gaps.count { $0 > 100 },
+            "fps_1pct_low": benchJSON(frameTimes.onePercentLowFPS),
+            "interframe_p99_ms": benchJSON(frameTimes.p99Ms),
+            "bandwidth_mbps": benchJSON(bandwidth?.totalMbps),
+            "rx_mbps": benchJSON(bandwidth?.rxMbps),
+            "tx_mbps": benchJSON(bandwidth?.txMbps),
+            "client_cpu_pct": benchJSON(client?.cpuPercent),
+            "client_rss_mib": benchJSON(client?.rssMiB),
+            "client_peak_rss_mib": benchJSON(client?.peakRSSMiB),
+            "host_cpu_pct": benchJSON(host?.cpuPercent),
+            "host_rss_mib": benchJSON(host?.rssMiB),
+            "host_peak_rss_mib": benchJSON(host?.peakRSSMiB),
             // These aren't carried in the current timing prefix. Zero would
             // incorrectly imply the receiver measured both.
             "recovery_idrs": NSNull(),
@@ -253,6 +262,17 @@ final class BenchSceneView: NSView {
     let scene: BenchSceneKind
     private var tick: Int = 0
     private var link: CADisplayLink?
+
+    // Keep layout out of the per-refresh NSString drawing path. Only the
+    // scroll offset changes between successive six-tick line advances.
+    private var codeRows: [CTLine] = []
+    private var firstCodeRow = -1
+    private static let codeFont = NSFont.monospacedSystemFont(ofSize: 15, weight: .regular)
+    private static let codeColors = [
+        NSColor(calibratedRed: 0.52, green: 0.80, blue: 0.98, alpha: 1),
+        NSColor(calibratedRed: 0.88, green: 0.89, blue: 0.92, alpha: 1),
+        NSColor(calibratedRed: 0.65, green: 0.88, blue: 0.62, alpha: 1)
+    ]
 
     private static let sampleCodeLines: [String] = [
         "import CryptoKit",
@@ -314,16 +334,25 @@ final class BenchSceneView: NSView {
             ctx.fill(bounds)
             let lineH: CGFloat = 24
             let scrollPx = CGFloat((tick * 4) % Int(lineH * CGFloat(Self.sampleCodeLines.count)))
-            let font = NSFont.monospacedSystemFont(ofSize: 15, weight: .regular)
             let rows = Int(h / lineH) + 3
-            for r in 0..<rows {
-                let lineIdx = (r + Int(scrollPx / lineH)) % Self.sampleCodeLines.count
-                let y = h - CGFloat(r) * lineH + (scrollPx.truncatingRemainder(dividingBy: lineH))
-                let text = String(format: "%04d  %@", r + (tick / 6), Self.sampleCodeLines[lineIdx])
-                let color: NSColor = lineIdx % 3 == 0
-                    ? NSColor(calibratedRed: 0.52, green: 0.80, blue: 0.98, alpha: 1)
-                    : (lineIdx % 3 == 1 ? NSColor(calibratedRed: 0.88, green: 0.89, blue: 0.92, alpha: 1) : NSColor(calibratedRed: 0.65, green: 0.88, blue: 0.62, alpha: 1))
-                (text as NSString).draw(at: NSPoint(x: 24, y: y), withAttributes: [.font: font, .foregroundColor: color])
+            let first = tick / 6
+            if firstCodeRow != first || codeRows.count != rows {
+                firstCodeRow = first
+                codeRows = (0..<rows).map { r in
+                    let index = (first + r) % Self.sampleCodeLines.count
+                    let text = String(format: "%04d  ", first + r) + Self.sampleCodeLines[index]
+                    let line = NSAttributedString(string: text, attributes: [
+                        .font: Self.codeFont,
+                        NSAttributedString.Key(kCTForegroundColorAttributeName as String): Self.codeColors[index % 3].cgColor
+                    ])
+                    return CTLineCreateWithAttributedString(line)
+                }
+            }
+            ctx.textMatrix = .identity
+            let baseline = h + scrollPx.truncatingRemainder(dividingBy: lineH) - floor(Self.codeFont.descender)
+            for (r, line) in codeRows.enumerated() {
+                ctx.textPosition = CGPoint(x: 24, y: baseline - CGFloat(r) * lineH)
+                CTLineDraw(line, ctx)
             }
         case .drag:
             ctx.setFillColor(NSColor(calibratedRed: 0.14, green: 0.16, blue: 0.22, alpha: 1).cgColor)

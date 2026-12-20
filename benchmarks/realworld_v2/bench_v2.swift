@@ -429,6 +429,9 @@ struct RunResult {
     let p95Ms: Double
     let p99Ms: Double
     let mbps: Double
+    let frameTimes: BenchFrameTimes
+    let bandwidth: BenchBandwidth?
+    let load: BenchProcessLoad?
     let freezes: Int
     let recoveryIDRs: Int
     let inP95Ms: Double
@@ -478,14 +481,13 @@ func runSingle(
     var inLats: [Double] = []; inLats.reserveCapacity(1024)
     var rxBytes: UInt64 = 0
     var rxFrames: UInt64 = 0
-    var lastRxNs: UInt64 = 0
+    var receivedTimes: [UInt64] = []
     var activeStartNs: UInt64 = 0
     var firstKeyMs: Double?
     var firstKeyBytes = 0
     var caughtUpMs: Double?
     var slowStartFrames = 0
     var warmP99: [Double] = []
-    var freezes: Int = 0
     var curTargetMbps: Double = 24.0
     var forceNextIDR = false
     var recoveryIDRs = 0
@@ -540,11 +542,7 @@ func runSingle(
             warmP99.append(Double(t - pts) / 1e6)
         }
         vLats.append(Double(t &- pts) / 1_000_000.0)
-        if lastRxNs > 0 {
-            let gapMs = Double(t &- lastRxNs) / 1_000_000.0
-            if gapMs > 100.0 { freezes += 1 }
-        }
-        lastRxNs = t
+        receivedTimes.append(t)
         rxBytes &+= UInt64(data.count)
         rxFrames &+= 1
         lock.unlock()
@@ -567,10 +565,16 @@ func runSingle(
     usleep(80_000)
     lock.lock()
     vLats.removeAll(keepingCapacity: true); inLats.removeAll(keepingCapacity: true)
-    rxBytes = 0; rxFrames = 0; lastRxNs = 0; freezes = 0; forceNextIDR = false; recoveryIDRs = 0
+    rxBytes = 0; rxFrames = 0; forceNextIDR = false; recoveryIDRs = 0
     lock.unlock()
 
-    lock.lock(); activeStartNs = nowNs(); lock.unlock()
+    // Both engines and the emulator live in this process. Sample the active
+    // workload, not setup, warmup or the final delivery grace period.
+    var load = BenchProcessLoad(pid: getpid())
+    let startTraffic = client.sessionTraffic
+    let loadStart = nowNs()
+    var nextSample = loadStart + 250_000_000
+    lock.lock(); activeStartNs = loadStart; lock.unlock()
     emu.activate()
     if stressClipboard {
         Thread {
@@ -609,6 +613,10 @@ func runSingle(
     var idx = 0
     while (nowNs() &- tStart) < durationMs * 1_000_000 {
         let fs = nowNs()
+        if fs >= nextSample {
+            load?.sample()
+            nextSample = fs + 250_000_000
+        }
         let tf = trace[idx % trace.count]
         idx += 1
 
@@ -638,6 +646,9 @@ func runSingle(
         if deadline > now { usleep(useconds_t((deadline - now) / 1000)) }
     }
 
+    load?.sample()
+    let bandwidth = BenchBandwidth(start: startTraffic, end: client.sessionTraffic,
+                                   seconds: Double(nowNs() - loadStart) / 1e9)
     stopLock.lock(); stopGen = true; stopLock.unlock()
     usleep(350_000)
 
@@ -646,7 +657,7 @@ func runSingle(
     let il = inLats.sorted()
     let rb = rxBytes
     let rf = rxFrames
-    let frz = freezes
+    let frameTimes = BenchFrameTimes(timestampsNs: receivedTimes)
     let idrs = recoveryIDRs
     if withFileBytes > 0 {
         let fm = FileManager.default
@@ -692,7 +703,10 @@ func runSingle(
         p95Ms: percentile(vl, 0.95),
         p99Ms: percentile(vl, 0.99),
         mbps: mbps,
-        freezes: frz,
+        frameTimes: frameTimes,
+        bandwidth: bandwidth,
+        load: load,
+        freezes: frameTimes.gapsMs.count { $0 > 100 },
         recoveryIDRs: idrs,
         inP95Ms: percentile(il, 0.95),
         qDrop: qd
@@ -797,9 +811,20 @@ struct BenchV2Main {
             let idr = medIQR(results.map { Double($0.recoveryIDRs) })
             let inp = medIQR(results.map(\.inP95Ms))
             print(String(
-                format: "%-14@ | drop=%4.1f±%3.1f%% | p50=%5.1f±%4.1f p95=%5.1f p99=%5.1f±%5.1fms | %4.1fM | frz=%.0f idr=%.0f | in95=%4.1fms",
+                format: "%-14@ | drop=%4.1f±%3.1f%% | p50=%5.1f±%4.1f p95=%5.1f p99=%5.1f±%5.1fms | video=%4.1f Mbps | frz=%.0f idr=%.0f | in95=%4.1fms",
                 name as NSString, drop.med, drop.iqr, p50.med, p50.iqr, p95.med, p99.med, p99.iqr, mbps.med, frz.med, idr.med, inp.med
             ))
+            func median(_ key: (RunResult) -> Double?) -> String {
+                let samples = results.compactMap(key)
+                guard !samples.isEmpty else { return "n/a" }
+                return String(format: "%.2f", medIQR(samples).med)
+            }
+            print("  RX frames: 1% low=\(median { $0.frameTimes.onePercentLowFPS }) FPS"
+                  + " | frame time P99=\(median { $0.frameTimes.p99Ms }) ms"
+                  + " | UDP=\(median { $0.bandwidth?.totalMbps }) Mbps"
+                  + " (RX=\(median { $0.bandwidth?.rxMbps }), TX=\(median { $0.bandwidth?.txMbps }))")
+            print("  Process: CPU=\(median { $0.load?.cpuPercent })%"
+                  + " | RSS avg/peak=\(median { $0.load?.rssMiB })/\(median { $0.load?.peakRSSMiB }) MiB")
             fflush(stdout)
         }
     }

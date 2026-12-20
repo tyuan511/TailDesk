@@ -6,6 +6,61 @@ import Foundation
 enum CadenceTests {
     static func main() {
         for fps in [30, 60, 90, 120] {
+            var burst = DecodeBurstPacing()
+            let clockNs: UInt64 = 100_000_000
+            let pts: UInt64 = 1_000_000
+            let tickUs = UInt64(1_000_000 / fps)
+            let spacing = min(tickUs * 500, 8_000_000)
+            precondition(burst.deadline(ptsUs: pts, now: clockNs) == nil)
+            burst.submitted(ptsUs: pts, at: clockNs)
+            let nextPTS = pts + tickUs
+            precondition(burst.deadline(ptsUs: nextPTS, now: clockNs + 1_000_000) == clockNs + spacing)
+            precondition(burst.deadline(ptsUs: nextPTS, now: clockNs + spacing) == nil)
+            precondition(burst.deadline(ptsUs: nextPTS, now: clockNs + tickUs * 1000) == nil)
+            // A replacement in the pending slot cannot perpetually defer a render.
+            precondition(burst.deadline(ptsUs: nextPTS + tickUs, now: clockNs + 8_000_000) == nil)
+            for invalid: UInt64? in [nil, pts, pts - 1, pts + 50_001, UInt64.max] {
+                precondition(burst.deadline(ptsUs: invalid, now: clockNs) == nil)
+            }
+            burst.submitted(ptsUs: nil, at: clockNs)
+            precondition(burst.deadline(ptsUs: nextPTS, now: clockNs) == nil)
+            print("PASS: \(fps) FPS bounded burst spacing, normal cadence and discontinuities")
+
+            var pacing = KeyframePacing()
+            // No startup penalty. The frame-count guard must also work when
+            // frames are arriving slightly ahead of the timestamp deadline.
+            precondition(pacing.submit(ptsUs: 0, fps: fps, requested: true, paced: true))
+            precondition(pacing.targetMbps(40) == 40)
+            let last = fps * 10 - 1
+            for frame in 1..<last {
+                precondition(!pacing.submit(ptsUs: UInt64(frame) * 1000, fps: fps, requested: false, paced: true))
+                precondition((pacing.budget == .refresh) == (frame >= last - fps / 30))
+            }
+            let sync = UInt64(last) * 1000
+            precondition(pacing.submit(ptsUs: sync, fps: fps, requested: false, paced: true))
+            precondition(pacing.targetMbps(40) == 2 && pacing.targetMbps(1) == 1)
+            for (elapsed, expected): (UInt64, Double) in [(49_999, 2), (50_000, 4), (94_999, 4),
+                                                          (95_000, 6), (145_000, 9.6), (195_000, 20)] {
+                precondition(!pacing.submit(ptsUs: sync + elapsed, fps: fps, requested: false, paced: true))
+                precondition(abs(pacing.targetMbps(20) - expected) < 0.001)
+                precondition(pacing.targetMbps(1) == 1)
+            }
+            precondition(!pacing.submit(ptsUs: sync + 9_916_666, fps: fps, requested: false, paced: true))
+            precondition(pacing.budget == .normal)
+            precondition(!pacing.submit(ptsUs: sync + 9_916_667, fps: fps, requested: false, paced: true))
+            precondition(pacing.budget == .refresh)
+            precondition(pacing.submit(ptsUs: sync + 9_950_000, fps: fps, requested: false, paced: true))
+            precondition(pacing.submit(ptsUs: sync + 9_951_000, fps: fps, requested: true, paced: true))
+            precondition(!pacing.submit(ptsUs: sync + 10_131_000, fps: fps, requested: false, paced: true, settle: true))
+            precondition(pacing.budget == .normal)
+            precondition(pacing.submit(ptsUs: sync + 10_140_000, fps: fps, requested: true, paced: true))
+            precondition(!pacing.submit(ptsUs: 1, fps: fps, requested: false, paced: true))
+            precondition(pacing.budget == .normal)
+            precondition(!pacing.submit(ptsUs: 30_000_000, fps: fps, requested: false, paced: false))
+            precondition(pacing.submit(ptsUs: 30_010_000, fps: fps, requested: true, paced: false))
+            precondition(pacing.targetMbps(40) == 40)
+            print("PASS: \(fps) FPS paced keyframes, explicit recovery, budget restore and unpaced mode")
+
             let period = UInt64(1_000_000_000 / fps)
             let origin: UInt64 = 10_000_000_000
             var clock = FrameCadence()

@@ -19,19 +19,13 @@ final class HostInputBlocker {
     private var lastEscAt: TimeInterval = 0
     var onUnlockedLocally: (() -> Void)?
 
-    @discardableResult
-    func setBlocking(_ enabled: Bool) -> Bool {
-        if enabled {
-            return start()
-        } else {
-            stop()
+    // Privacy alone needs a working physical escape key, not an input lock.
+    func configure(blocking: Bool, privacy: Bool) -> Bool {
+        guard blocking || privacy else { stop(); return true }
+        if eventTap != nil {
+            isBlocking = blocking
             return true
         }
-    }
-
-    @discardableResult
-    func start() -> Bool {
-        if isBlocking { return true }
         guard AXIsProcessTrusted() else { return false }
 
         let events: [CGEventType] = [
@@ -62,18 +56,22 @@ final class HostInputBlocker {
             return false
         }
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return false
+        }
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         eventTap = tap
         runLoopSource = source
-        isBlocking = true
+        guard CGEvent.tapIsEnabled(tap: tap) else { stop(); return false }
+        isBlocking = blocking
         lastEscAt = 0
         return true
     }
 
     func stop() {
-        guard isBlocking else { return }
+        guard eventTap != nil else { return }
         isBlocking = false
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -98,9 +96,9 @@ final class HostInputBlocker {
 
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
+            // Fail open if the system removes our only escape route.
+            stop()
+            onUnlockedLocally?()
             return Unmanaged.passUnretained(event)
         }
 
@@ -110,7 +108,7 @@ final class HostInputBlocker {
         }
 
         // Local physical emergency unlock: double-tap Esc OR Ctrl+Opt+Cmd+L.
-        if type == .keyDown {
+        if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
             let isEmergencyCombo = (keyCode == 37 /* L */ &&
@@ -138,7 +136,6 @@ final class HostInputBlocker {
             }
         }
 
-        // Swallow physical local hardware event while locked.
-        return nil
+        return isBlocking ? nil : Unmanaged.passUnretained(event)
     }
 }

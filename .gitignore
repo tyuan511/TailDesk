@@ -13,6 +13,15 @@ TailDesk.app/
 benchmarks/tl-netem
 benchmarks/realworld_v2/bench_v2
 
+# Release products and local signing material
+/dist/
+*.xcarchive/
+*.p8
+*.p12
+*.pfx
+*.key
+*.mobileprovision
+
 # macOS
 .DS_Store
 *.swp

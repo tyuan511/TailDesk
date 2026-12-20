@@ -486,6 +486,7 @@ struct FileTransferItem: Identifiable, Sendable {
     var savedPath: String?
     var error: String?
     var sourcePath: String? = nil
+    var filePeer: String? = nil
     var confirmedResumeOffset: UInt64 = 0
 
     var progress: Double {

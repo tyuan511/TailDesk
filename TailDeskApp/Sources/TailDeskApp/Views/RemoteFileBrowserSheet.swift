@@ -135,7 +135,7 @@ struct RemoteFileBrowserSheet: View {
             } else {
                 List(filteredEntries) { entry in
                     HStack(spacing: 10) {
-                        Image(systemName: entry.isDirectory ? "folder.fill" : "doc")
+                        HugeIconView(entry.isDirectory ? .folder : .file, size: 16)
                             .foregroundStyle(entry.isDirectory ? .cyan : .secondary)
                             .frame(width: 18)
 
@@ -170,8 +170,7 @@ struct RemoteFileBrowserSheet: View {
                         Button(role: .destructive) {
                             session.deleteRemoteFile(path: entry.path)
                         } label: {
-                            Image(systemName: "trash")
-                                .font(.caption2)
+                            HugeIconView(.delete, size: 13)
                         }
                         .buttonStyle(.glass)
                         .controlSize(.mini)

@@ -528,31 +528,81 @@ final class AudioPlayerEngine: @unchecked Sendable {
 /// restoring the original mute state cleanly on disconnect or stop.
 @MainActor
 final class SystemAudioMuteController {
-    private var didMute = false
-    private var previousMuted: UInt32 = 0
-    private var mutedDeviceID: AudioObjectID?
+    // Hold an advisory lock while we own the mute. A second app instance must
+    // not undo a live session. A crash releases the lock but leaves the UID.
+    private var journal: FileHandle?
+
+    private func openJournal() -> FileHandle? {
+        let dir = URL.applicationSupportDirectory.appendingPathComponent("TailDesk", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch { return nil }
+        let fd = open(dir.appendingPathComponent("speaker-mute").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return nil }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); return nil }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    private func uid(of device: AudioObjectID) -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                               mScope: kAudioObjectPropertyScopeGlobal,
+                                               mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &value) == noErr,
+              let value else { return nil }
+        return value.takeRetainedValue() as String
+    }
+
+    // Only an originally unmuted device ever gets a journal entry.
+    private func recover(_ file: FileHandle) throws -> Bool {
+        try file.seek(toOffset: 0)
+        guard let data = try file.read(upToCount: 4096), !data.isEmpty else { return true }
+        guard let saved = String(data: data, encoding: .utf8) else { return false }
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                               mScope: kAudioObjectPropertyScopeGlobal,
+                                               mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr, size > 0 else { return false }
+        var devices = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &devices) == noErr,
+              let original = devices.first(where: { uid(of: $0) == saved }),
+              let muted = getSystemMute(device: original),
+              muted == 0 || setSystemMute(0, device: original) else { return false }
+        try file.truncate(atOffset: 0)
+        try file.synchronize()
+        return true
+    }
+
+    func recoverAfterCrash() {
+        guard journal == nil, let file = openJournal() else { return }
+        _ = try? recover(file)
+    }
 
     func applyMute(_ shouldMute: Bool) {
-        if shouldMute && !didMute {
-            if let dev = defaultOutputDevice(), let cur = getSystemMute(device: dev) {
-                previousMuted = cur
-                mutedDeviceID = dev
-                if cur == 0 {
-                    setSystemMute(1, device: dev)
-                }
-                didMute = true
+        guard shouldMute else { restore(); return }
+        guard journal == nil, let file = openJournal(), (try? recover(file)) == true,
+              let dev = defaultOutputDevice(), getSystemMute(device: dev) == 0,
+              let id = uid(of: dev), !id.isEmpty else { return }
+        do {
+            try file.seek(toOffset: 0)
+            try file.write(contentsOf: Data(id.utf8))
+            try file.synchronize()
+            guard setSystemMute(1, device: dev) else {
+                try file.truncate(atOffset: 0)
+                return
             }
-        } else if !shouldMute && didMute {
-            if let dev = mutedDeviceID ?? defaultOutputDevice() {
-                setSystemMute(previousMuted, device: dev)
-            }
-            mutedDeviceID = nil
-            didMute = false
+            journal = file
+        } catch {
+            try? file.truncate(atOffset: 0)
         }
     }
 
     func restore() {
-        applyMute(false)
+        guard let file = journal else { return }
+        _ = try? recover(file)
+        journal = nil
     }
 
     private func defaultOutputDevice() -> AudioObjectID? {
@@ -579,7 +629,7 @@ final class SystemAudioMuteController {
         return rc == noErr ? val : nil
     }
 
-    private func setSystemMute(_ muted: UInt32, device dev: AudioObjectID) {
+    private func setSystemMute(_ muted: UInt32, device dev: AudioObjectID) -> Bool {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
             mScope: kAudioObjectPropertyScopeOutput,
@@ -587,7 +637,7 @@ final class SystemAudioMuteController {
         )
         var val = muted
         let size = UInt32(MemoryLayout<UInt32>.size)
-        AudioObjectSetPropertyData(dev, &addr, 0, nil, size, &val)
+        return AudioObjectSetPropertyData(dev, &addr, 0, nil, size, &val) == noErr
     }
 }
 

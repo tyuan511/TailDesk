@@ -2,7 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SDK="${SDKROOT:-/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk}"
+SDK="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
+VERSION="$("$ROOT/scripts/version.sh")"
+BUILD="${TAILDESK_BUILD_NUMBER:-1}"
+[[ "$BUILD" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid build number" >&2; exit 1; }
 export SDKROOT="$SDK"
 
 echo "==> [1/2] Building SwiftUI Liquid Glass app (TailDeskApp release)..."
@@ -22,7 +25,7 @@ if [[ -f "$ROOT/assets/AppIcon.icns" ]]; then
     cp "$ROOT/assets/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 fi
 
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -37,7 +40,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key>
     <string>TailDesk</string>
     <key>CFBundleIdentifier</key>
-    <string>com.taildesk.mac</string>
+    <string>dev.fastvibe.taildesk</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -49,9 +52,11 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${VERSION%%-*}</string>
+    <key>TailDeskVersion</key>
+    <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$BUILD</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>
@@ -66,6 +71,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>TailDesk 需要屏幕录制权限以通过 ScreenCaptureKit 捕获并串流本机画面。</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>TailDesk 需要辅助功能权限以注入远程鼠标、滚轮与键盘控制事件。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>TailDesk uses System Events for a requested Mac restart. TailDesk 通过系统事件执行重启操作。</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>TailDesk 需要麦克风权限以在开启双向语音时将声音透传至远端设备。</string>
 </dict>
@@ -84,5 +91,7 @@ if [[ -z "$SIGN_ID" ]]; then
     SIGN_ID="-"
 fi
 echo "==> Signing with: $SIGN_ID"
-codesign --force --deep --sign "$SIGN_ID" "$APP"
+plutil -lint "$CONTENTS/Info.plist"
+codesign --force --options runtime --entitlements "$ROOT/scripts/TailDesk.entitlements" --sign "$SIGN_ID" "$APP"
+codesign --verify --strict --verbose=2 "$APP"
 echo "==> Done: $APP"

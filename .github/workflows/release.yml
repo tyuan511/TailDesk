@@ -1,0 +1,130 @@
+name: Release
+run-name: Release ${{ github.ref_name }}
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'tyuan511/TailDesk' && github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check tag, release notes and main ancestry
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/release-notes.sh "$GITHUB_REF_NAME" >/dev/null
+          git merge-base --is-ancestor HEAD origin/main
+
+  package:
+    needs: validate
+    runs-on: macos-26
+    environment: release
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test and build Apple silicon app
+        env:
+          TAILDESK_CODESIGN_IDENTITY: '-'
+          TAILDESK_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          swift --version
+          scripts/test-release.sh "$GITHUB_REF_NAME"
+          ./scripts/build.sh
+          mkdir -p dist
+          scripts/release-notes.sh "$GITHUB_REF_NAME" > dist/release.md
+      - name: Developer ID export, notarization and Gatekeeper verification
+        shell: bash
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys="$(mktemp -d "$RUNNER_TEMP/apple.XXXXXXXX")"
+          trap 'rm -rf "$keys"' EXIT
+          export ASC_KEY_PATH="$keys/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s\n' "${ASC_PRIVATE_KEY:?}" > "$ASC_KEY_PATH"
+          unset ASC_PRIVATE_KEY
+          scripts/export-developer-id.sh
+          scripts/notarize.sh
+      - name: Test the actual notarized ZIP in an isolated directory
+        run: scripts/test-updater.sh "dist/TailDesk-${GITHUB_REF_NAME#v}-macOS-arm64.zip" "${GITHUB_REF_NAME#v}"
+      - name: Sign and verify the update metadata
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          swiftc -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
+            TailDeskApp/Sources/TailDeskApp/Core/{UpdateChecker,Localization}.swift \
+            scripts/sign-update.swift -o "$RUNNER_TEMP/sign-update"
+          "$RUNNER_TEMP/sign-update" "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: signed-release
+          if-no-files-found: error
+          retention-days: 5
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/release.md
+            dist/update.json
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: signed-release
+      - name: Publish verified assets to GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          zip="TailDesk-${tag#v}-macOS-arm64.zip"
+          test -s "$zip"
+          test -s release.md
+          sha256sum -c "$zip.sha256"
+          flags=()
+          if [[ "$tag" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          test -s update.json
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Retry a failed feed publication only for the exact same published asset.
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern update.json --dir existing
+            cmp update.json existing/update.json
+            test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false
+          else
+            gh release create "$tag" "$zip" "$zip.sha256" update.json --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "TailDesk $tag" --notes-file release.md "${flags[@]}"
+          fi
+          python3 scripts/publish-update.py

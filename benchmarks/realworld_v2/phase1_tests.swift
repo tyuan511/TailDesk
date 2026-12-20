@@ -29,7 +29,7 @@ struct SessionStats: Sendable {
     var lossPct: Double; var targetBitrateMbps: Double; var keyframeRequests: UInt64; var framesSent: UInt64; var framesReceived: UInt64
     var controlOpen: Bool; var inputOpen: Bool; var filesOpen: Bool
 }
-enum HostEnvironment { static func localInfo() -> (hostname: String, arch: String) { ("test-mac", "arm64") } }
+enum HostEnvironment { static func localInfo() -> (hostname: String, arch: String, version: String) { ("test-mac", "arm64", "0.0.0-test") } }
 private let kMachTB: mach_timebase_info_data_t = { var tb = mach_timebase_info_data_t(); mach_timebase_info(&tb); return tb }()
 @inline(__always) func tailDeskUptimeNs() -> UInt64 {
     let t = mach_absolute_time(); return kMachTB.numer == kMachTB.denom ? t : (t &* UInt64(kMachTB.numer)) / UInt64(kMachTB.denom)
@@ -414,6 +414,114 @@ struct Phase1Tests {
         print("  PASS: 10 ordered frames, input fence, clipboard reassembly, verified file transfer and clean disconnect")
     }
 
+    static func testFileRecovery() {
+        print("Testing receiver cancel, reconnect, confirmed resume and file receipts...")
+        let h = DeviceIdentityManager(ephemeral: true), c = DeviceIdentityManager(ephemeral: true)
+        let hs = TrustedPeerStore(storageKey: nil), cs = TrustedPeerStore(storageKey: nil)
+        _ = hs.trust(name: "client", pubKeyB64: c.publicKeyBase64, viaTailscale: false)
+        _ = cs.trust(name: "host", pubKeyB64: h.publicKeyBase64, viaTailscale: false)
+        let host = TailLinkEngine(identity: h, trustStore: hs)
+        let client = TailLinkEngine(identity: c, trustStore: cs)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let downloads = root.appendingPathComponent("downloads")
+        let src = root.appendingPathComponent("fixture.bin")
+        let bytes = Data(repeating: 49, count: 2 * 1024 * 1024)
+        try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try! bytes.write(to: src)
+        client.setDownloadDir(path: downloads.path)
+        let lock = NSLock()
+        var failed = Set<UInt64>(), verified = Set<UInt64>()
+        var firstOffset: [UInt64: UInt64] = [:]
+        var checkpoint: [UInt64: UInt64] = [:]
+        var cancelNext = true
+        var sawData = false
+        var listening = false
+        func wait(_ message: String, _ condition: () -> Bool) {
+            for _ in 0..<1000 {
+                if lock.withLock(condition) { return }
+                usleep(10_000)
+            }
+            fatalError(message)
+        }
+        host.onState = { state, _ in lock.withLock { listening = state == "listening" } }
+        host.onFileEventJSON = { json in
+            let obj = try! JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+            let id = (obj["transfer_id"] as! NSNumber).uint64Value
+            lock.withLock {
+                if obj["type"] as? String == "failed" { failed.insert(id) }
+                if obj["verified"] as? Bool == true { verified.insert(id) }
+            }
+        }
+        host.onControlJSON = { json in
+            let obj = try! JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+            if obj["type"] as? String == "file_resume_ready" {
+                let id = (obj["transfer_id"] as! NSNumber).uint64Value
+                lock.withLock { checkpoint[id] = (obj["offset"] as! NSNumber).uint64Value }
+            }
+        }
+        client.onFileEventJSON = { [weak client] json in
+            let obj = try! JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+            guard obj["type"] as? String == "progress" else { return }
+            let id = (obj["transfer_id"] as! NSNumber).uint64Value
+            let pos = (obj["transferred_bytes"] as! NSNumber).uint64Value
+            let cancel = lock.withLock {
+                if firstOffset[id] == nil { firstOffset[id] = pos }
+                if pos > 0 && cancelNext { cancelNext = false; return true }
+                if pos > 0 { sawData = true }
+                return false
+            }
+            if cancel { client?.cancelFile(transferID: id, receiving: true) }
+        }
+        guard case .success(let port) = host.startHost(port: 0) else { fatalError() }
+        defer {
+            client.disconnect()
+            host.stopHost()
+            try? FileManager.default.removeItem(at: root)
+        }
+        func connect() {
+            guard case .success = client.connectClient(host: "127.0.0.1", port: port) else { fatalError() }
+            usleep(100_000)
+        }
+        connect()
+        let peer = host.connectedFilePeer!
+        precondition(host.sendFile(path: src.path, retryPeer: "different") == nil)
+        let first = host.sendFile(path: src.path)!
+        wait("receiver cancellation not acknowledged") { failed.contains(first) && (checkpoint[first] ?? 0) > 0 }
+        lock.withLock { sawData = false }
+        let second = host.sendFile(path: src.path, retryPeer: peer)!
+        wait("retry did not claim checkpoint") { sawData && firstOffset[second] == checkpoint[first] }
+        client.disconnect()
+        wait("interrupted send not failed") { listening && failed.contains(second) }
+        connect()
+        let third = host.sendFile(path: src.path, retryPeer: peer)!
+        wait("no verified receipt after reconnect") { verified.contains(third) }
+        precondition(lock.withLock { (firstOffset[third] ?? 0) > 0 && checkpoint[third] == firstOffset[third] })
+        let received = try? Data(contentsOf: downloads.appendingPathComponent("fixture.bin"))
+        precondition(received == bytes)
+        // Archives are ephemeral; retries refer to the original directory.
+        let folder = root.appendingPathComponent("folder")
+        try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try! bytes.write(to: folder.appendingPathComponent("data"))
+        let archive = host.sendFile(path: folder.path)!
+        wait("folder transfer failed") { verified.contains(archive) }
+        precondition(FileManager.default.fileExists(atPath: downloads.appendingPathComponent("folder.zip").path))
+        func archiveExists(_ tid: UInt64) -> Bool {
+            let names = try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
+            return names?.contains(where: { $0.hasPrefix("TailDesk-\(tid)-") && $0.hasSuffix(".zip") }) ?? false
+        }
+        wait("stale zip after success") { !archiveExists(archive) }
+        // Force a local destination error; transport ACK alone must not show success.
+        client.setDownloadDir(path: src.path)
+        let rejected = host.sendFile(path: src.path)!
+        wait("missing negative receipt") { failed.contains(rejected) }
+        precondition(lock.withLock { !verified.contains(rejected) })
+        let failedArchive = host.sendFile(path: folder.path)!
+        wait("stale zip after rejection") { failed.contains(failedArchive) && !archiveExists(failedArchive) }
+        precondition(FileManager.default.fileExists(atPath: folder.appendingPathComponent("data").path))
+        print("  PASS: archive cleanup after success and rejection; original directory preserved")
+        print("  PASS: receiver cancellation, reconnect resume, byte equality, peer binding and negative receipt")
+    }
+
     static func testKeyBurstPacing() {
         let t: UInt64 = 1_000_000_000
         let sent: UInt64 = 7_000_000
@@ -477,6 +585,7 @@ struct Phase1Tests {
         testAACELDRoundtrip()
         testDynamicResolutionHysteresis()
         testReplaySafeFeedbackAndBye()
+        testFileRecovery()
         print("ALL PHASE 1 SECURITY, PAIRING, AAC-ELD & RESOLUTION TESTS PASSED!")
     }
 }

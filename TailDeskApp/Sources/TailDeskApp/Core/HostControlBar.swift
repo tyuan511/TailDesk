@@ -110,7 +110,7 @@ private struct HostControlBarView: View {
             Spacer(minLength: 4)
 
             Button(action: onToggleInputLock) {
-                Text(inputLocked ? L10n.t("Unlock Keys", "解锁键鼠") : L10n.t("Lock Keys", "锁本地键鼠"))
+                Text(inputLocked ? L10n.t("Unlock: Esc twice", "解锁：双击 Esc") : L10n.t("Lock Keys", "锁本地键鼠"))
                     .font(.caption2.weight(.medium))
             }
             .buttonStyle(.glass)

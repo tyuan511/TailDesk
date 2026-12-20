@@ -3,7 +3,13 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var onWillTerminate: (() -> Void)?
+    let state: AppState
+
+    override init() {
+        UpdateInstaller.waitForPreviousInstance()
+        state = AppState()
+        super.init()
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // Keep app & host service alive in the MenuBarExtra when the main window is closed.
@@ -12,30 +18,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         // Always restore physical speaker mute, input blocker, and finalize recordings on ⌘Q / Dock Quit / logout.
-        onWillTerminate?()
+        let canInstall = state.canInstallUpdate
+        state.stopHosting()
+        state.disconnectAllSessions()
+        state.updater.finishOnQuit(canInstall: canInstall)
     }
 }
 
 @main
 struct TailDeskApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var appState = AppState()
+    private var appState: AppState { appDelegate.state }
 
     var body: some Scene {
         Window("TailDesk", id: "main") {
             MainContentView(state: appState)
                 .frame(minWidth: 920, minHeight: 620)
-                .onAppear {
-                    let stateRef = appState
-                    appDelegate.onWillTerminate = { [weak stateRef] in
-                        stateRef?.stopHosting()
-                        stateRef?.disconnectAllSessions()
-                    }
-                }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 720)
         .commands {
+            CommandGroup(after: .appInfo) {
+                CheckUpdateCommand(state: appState)
+            }
             CommandGroup(replacing: .newItem) {
                 QuickConnectMenuCommand(state: appState)
             }
@@ -62,34 +67,39 @@ struct TailDeskApp: App {
         MenuBarExtra {
             TailDeskMenuBarContent(state: appState)
         } label: {
-            TailDeskMenuBarLabel(icon: menuBarIcon)
+            TailDeskMenuBarLabel()
         }
-    }
-
-    private var menuBarIcon: HugeIcon {
-        if appState.isHosting && appState.sessionState == "connected" {
-            return .monitorDot
-        }
-        if appState.isHosting {
-            return .radio
-        }
-        if !appState.sessions.isEmpty {
-            return .display
-        }
-        return .macMini
     }
 }
 
+/// Menu bar glyph: template image so macOS tints it (white on dark menu bars, black on light).
 private struct TailDeskMenuBarLabel: View {
-    let icon: HugeIcon
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Image(nsImage: icon.nsImage(size: 16))
+        HugeIconView(.remoteWindows, size: 17)
             .onReceive(NotificationCenter.default.publisher(for: .tailDeskOpenMainWindow)) { _ in
                 NSApp.activate(ignoringOtherApps: true)
                 openWindow(id: "main")
             }
+    }
+}
+
+private struct CheckUpdateCommand: View {
+    let state: AppState
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        if state.supportsUpdates {
+            Button(state.updater.release == nil
+                   ? L10n.t("Check for Updates…", "检查更新…")
+                   : L10n.t("View Update…", "查看更新…")) {
+                state.selectedSection = .settings
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "main")
+                if state.updater.release == nil { state.updater.check() }
+            }
+        }
     }
 }
 
@@ -133,11 +143,11 @@ private struct TailDeskMenuBarContent: View {
     var body: some View {
         let _ = AppLanguageObserver.shared.language
         Section {
+            // Plain `Text` → standard menu font, rendered as a disabled (grey) info row,
+            // matching the 13pt items below instead of a shrunken caption/monospaced mix.
             Text(statusLine)
-                .font(.caption)
             if let ip = state.localInfo.ips.first, state.isHosting {
                 Text("\(ip):\(String(state.hostPort))")
-                    .font(.caption.monospaced())
             }
         }
 
@@ -195,6 +205,7 @@ private struct TailDeskMenuBarContent: View {
 
         Divider()
 
+        CheckUpdateCommand(state: state)
         Button(L10n.t("Open Main Window", "打开主窗口")) {
             NSApp.activate(ignoringOtherApps: true)
             openWindow(id: "main")
@@ -203,8 +214,6 @@ private struct TailDeskMenuBarContent: View {
         Divider()
 
         Button(L10n.t("Quit TailDesk", "退出 TailDesk")) {
-            state.stopHosting()
-            state.disconnectAllSessions()
             NSApp.terminate(nil)
         }
         .keyboardShortcut("q")

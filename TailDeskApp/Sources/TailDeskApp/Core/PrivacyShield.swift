@@ -9,11 +9,8 @@ import Foundation
 @MainActor
 final class PrivacyShield {
     private var windows: [NSWindow] = []
-    private var localMonitor: Any?
-    private var globalMonitor: Any?
-    private var lastEscAt: TimeInterval = 0
+    // HostInputBlocker owns the single physical emergency shortcut for both modes.
     private(set) var isActive = false
-    var onDismissedLocally: (() -> Void)?
 
     func setActive(_ active: Bool) {
         if active {
@@ -60,29 +57,6 @@ final class PrivacyShield {
             win.orderFrontRegardless()
             windows.append(win)
         }
-
-        let handler: (NSEvent) -> Void = { [weak self] ev in
-            let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            // Double-tap Esc (keyCode 53) within 0.45s to dismiss
-            if ev.keyCode == 53 && flags.isEmpty {
-                let now = ProcessInfo.processInfo.systemUptime
-                Task { @MainActor in
-                    guard let self else { return }
-                    if now - self.lastEscAt <= 0.45 {
-                        self.lastEscAt = 0
-                        self.hide()
-                        self.onDismissedLocally?()
-                    } else {
-                        self.lastEscAt = now
-                    }
-                }
-            }
-        }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
-            handler(ev)
-            return ev
-        }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: handler)
     }
 
     func hide() {
@@ -91,14 +65,6 @@ final class PrivacyShield {
             win.orderOut(nil)
         }
         windows.removeAll()
-        if let m = localMonitor {
-            NSEvent.removeMonitor(m)
-            localMonitor = nil
-        }
-        if let m = globalMonitor {
-            NSEvent.removeMonitor(m)
-            globalMonitor = nil
-        }
     }
 
     /// Triggers standard macOS lock screen via Accessibility CGEvent (`Ctrl+Cmd+Q`).

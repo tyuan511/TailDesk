@@ -96,9 +96,16 @@ final class AppState {
     var incomingSessionApproval: PendingSessionApproval?
     var showQuickConnect: Bool = false
     var selectedDeviceGroup: String = ""
-    var updateInfo: AppUpdateInfo?
-    var isCheckingUpdate: Bool = false
-    var updateStatusMessage: String?
+    let updater = SoftwareUpdater()
+
+    var supportsUpdates: Bool { devHostPort == nil && benchScene == nil && benchConnectTarget == nil }
+
+    var canInstallUpdate: Bool {
+        supportsUpdates && sessions.isEmpty && connectingHostKeys.isEmpty && sessionState != "connected"
+            && incomingSessionApproval == nil && incomingPairingRequest == nil
+            && !transfers.contains { !$0.completed }
+            && NSRunningApplication.runningApplications(withBundleIdentifier: UpdateChecker.bundleID).count <= 1
+    }
 
     struct TakeoverPrompt: Identifiable, Sendable {
         let id = UUID()
@@ -215,9 +222,7 @@ final class AppState {
     private var hostConnectedAtEpoch: UInt64 = 0
     private var pendingApprovalReply: (@Sendable (String) -> Void)?
     private let inputDecoder = JSONDecoder()
-    private var pendingSourcePaths: [String: String] = [:]
-    private var pendingResumeOffsets: [String: UInt64] = [:]
-    private var tempZipPaths: Set<String> = []
+
     private var captureTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -263,7 +268,14 @@ final class AppState {
     private var desiredRemoteDisplayID: UInt32 = 0
     private var dynamicScale: Double = 1.0
     private var lastDynamicScaleNs: UInt64 = 0
-    private var dynamicScaleTask: Task<Void, Never>?
+    private var hostConfigTask: Task<Void, Never>?
+    private var activeHostQuality: QualityConfig?
+    private var hostQuality: QualityConfig { activeHostQuality ?? qualityConfig }
+    private var effectiveHostQuality: QualityConfig {
+        var cfg = hostQuality
+        if cfg.preset == .auto { cfg.scale = min(cfg.scale, dynamicScale) }
+        return cfg
+    }
     private let devHostPort: UInt16?
     private let devHostIgnoreInput: Bool
     private let benchScene: BenchSceneKind?
@@ -322,6 +334,7 @@ final class AppState {
         MetalSharedResources.prewarm()
         HEVCDecoder.prewarmDriver()
 
+        if devHostPort == nil && benchConnectTarget == nil { speakerMute.recoverAfterCrash() }
         let prefs = PreferencesStore.load()
         isRestoringPreferences = true
         if let devPort = devHostPort {
@@ -370,6 +383,7 @@ final class AppState {
         bridge.setQuality(qualityConfig)
         bridge.setHostGovernance(accessPolicy: hostAccessPolicy, confirmTakeover: confirmSessionTakeover)
         wireCallbacks()
+        if supportsUpdates { updater.start() }
 
         if devHostPort == nil {
             lanDiscovery.onHostsChanged = { [weak self] hosts in
@@ -405,7 +419,6 @@ final class AppState {
             deviceID: deviceID,
             trustedDevices: [],
             hostPort: hostPort,
-            hostPin: hostPin,
             autoStartHost: autoStartHost,
             preventSleepWhileHosting: preventSleepWhileHosting,
             localCursorEnabled: localCursorEnabled,
@@ -446,6 +459,7 @@ final class AppState {
     }
 
     private func wireCallbacks() {
+        bridge.allowFileReceive = { [hostGate] in hostGate.canAcceptInput() }
         cursorMonitor.onShapeChange = { [weak self] shape in
             guard let self, self.isHostRoleActive, self.sessionState == "connected" else { return }
             if let json = self.encodeControlJSON(["type": "cursor_shape", "shape": shape.rawValue]) {
@@ -462,14 +476,7 @@ final class AppState {
             self?.showToast(msg)
         }
 
-        privacyShield.onDismissedLocally = { [weak self] in
-            guard let self else { return }
-            self.hostPrivacyActive = false
-            self.appendLog(L10n.t("Privacy screen dismissed locally", "已在本地退出防窥黑屏模式"))
-            if let json = self.encodeControlJSON(["type": "privacy_state", "enabled": false]) {
-                self.bridge.sendControlJSON(json)
-            }
-        }
+
 
         hostControlBar.onToggleViewOnly = { [weak self] in
             self?.toggleHostViewOnly()
@@ -485,19 +492,15 @@ final class AppState {
         }
 
         hostInputBlocker.onUnlockedLocally = { [weak self] in
-            guard let self else { return }
-            self.hostInputLocked = false
-            self.syncHostControlBar()
-            self.appendLog(L10n.t("Host physical keyboard & mouse unlocked locally", "已在本地紧急解锁物理键鼠"))
-            if let json = self.encodeControlJSON(["type": "host_input_lock_state", "enabled": false]) {
-                self.bridge.sendControlJSON(json)
-            }
+            self?.releaseHostProtection()
         }
 
         bridge.onHostPeerConnected = { [weak self] peerName, _, viewOnly in
             self?.hostGate.set(hostActive: true, viewOnly: viewOnly)
             Task { @MainActor in
                 guard let self else { return }
+                self.activeHostQuality = nil
+                self.bridge.setQuality(self.qualityConfig)
                 self.connectedHostPeerName = peerName
                 self.hostSessionViewOnly = viewOnly
                 self.hostConnectedAtEpoch = UInt64(Date().timeIntervalSince1970)
@@ -688,8 +691,18 @@ final class AppState {
 
         bridge.onPairingRequest = { [weak self] req in
             Task { @MainActor in
-                self?.incomingPairingRequest = req
-                self?.bringMainWindowToFront()
+                guard let self, self.bridge.isPairingPending(requestID: req.id) else { return }
+                self.incomingPairingRequest = req
+                self.bringMainWindowToFront()
+            }
+        }
+
+        bridge.onPairingResolved = { [weak self] clientEdPub in
+            Task { @MainActor in
+                guard let self,
+                      let pending = self.incomingPairingRequest,
+                      pending.clientPubKeyB64 == clientEdPub else { return }
+                self.incomingPairingRequest = nil
             }
         }
 
@@ -998,10 +1011,11 @@ final class AppState {
         }
 
         // Enrich discovered entries with any Tailscale MagicDNS name & saved per-device metadata
-        let savedByHost = Dictionary(uniqueKeysWithValues: machines.map { ("\($0.host):\($0.port)", $0) })
+        let savedByHost = Dictionary(machines.map { ("\($0.host):\($0.port)", $0) }, uniquingKeysWith: { first, _ in first })
         let allEntries: [DiscoveredHostEntry] = (Array(byDevice.values) + anonymous).map { raw in
             var e = raw
-            if let saved = savedByHost[e.id] {
+            let matchedSaved = savedByHost[e.id] ?? e.machine.alternateHosts.lazy.compactMap { savedByHost["\($0):\(e.port)"] }.first
+            if let saved = matchedSaved {
                 e.machine.macAddress = saved.macAddress.isEmpty ? e.machine.macAddress : saved.macAddress
                 e.machine.group = saved.group
                 e.machine.isFavorite = saved.isFavorite
@@ -1231,10 +1245,36 @@ final class AppState {
     }
 
     func toggleHostPrivacyShield() {
-        hostPrivacyActive.toggle()
-        privacyShield.setActive(hostPrivacyActive)
-        syncHostControlBar()
-        if let json = encodeControlJSON(["type": "privacy_state", "enabled": hostPrivacyActive]) {
+        setHostProtection(privacy: !hostPrivacyActive)
+    }
+
+    private func releaseHostProtection() {
+        guard hostInputLocked || hostPrivacyActive else { return }
+        setHostProtection(privacy: false, locked: false)
+    }
+
+    private func setHostProtection(privacy: Bool? = nil, locked: Bool? = nil) {
+        let shield = privacy ?? hostPrivacyActive
+        let block = locked ?? hostInputLocked
+        let accepted = hostInputBlocker.configure(blocking: block, privacy: shield)
+        if accepted {
+            if hostPrivacyActive != shield { privacyShield.setActive(shield) }
+            hostPrivacyActive = shield
+            hostInputLocked = block
+            syncHostControlBar()
+            if locked != nil {
+                appendLog(block
+                    ? L10n.t("Local input locked. Press Esc twice to unlock.", "已锁定本机键鼠，双击 Esc 可紧急解锁。")
+                    : L10n.t("Local input unlocked", "本机键鼠已解锁"))
+            }
+        } else {
+            errorBanner = L10n.t("Grant Accessibility to enable the emergency shortcut.", "请授予辅助功能权限以启用紧急退出快捷键。")
+        }
+        // Report actual state even if the request was refused.
+        if privacy != nil, let json = encodeControlJSON(["type": "privacy_state", "enabled": hostPrivacyActive, "denied": !accepted]) {
+            bridge.sendControlJSON(json)
+        }
+        if locked != nil, let json = encodeControlJSON(["type": "host_input_lock_state", "enabled": hostInputLocked, "denied": !accepted]) {
             bridge.sendControlJSON(json)
         }
     }
@@ -1265,19 +1305,7 @@ final class AppState {
     }
 
     func toggleHostInputLock() {
-        let next = !hostInputLocked
-        if hostInputBlocker.setBlocking(next) {
-            hostInputLocked = next
-            syncHostControlBar()
-            if let json = encodeControlJSON(["type": "host_input_lock_state", "enabled": next]) {
-                bridge.sendControlJSON(json)
-            }
-            appendLog(next
-                ? L10n.t("Locked local physical keyboard & mouse (double-Esc unlocks)", "已锁定本机物理键鼠（双击 Esc 可紧急解锁）")
-                : L10n.t("Unlocked local physical keyboard & mouse", "已解锁本机物理键鼠"))
-        } else {
-            errorBanner = L10n.t("Accessibility permission required to lock local input", "锁定物理键鼠需要辅助功能权限")
-        }
+        setHostProtection(locked: !hostInputLocked)
     }
 
     func sendHostChatReply(_ text: String) {
@@ -1311,26 +1339,6 @@ final class AppState {
         }
         let name = connectedHostPeerName.isEmpty ? L10n.t("Remote Mac", "远端 Mac") : connectedHostPeerName
         hostControlBar.show(peerName: name, viewOnly: hostSessionViewOnly, privacyActive: hostPrivacyActive, inputLocked: hostInputLocked)
-    }
-
-    func checkForUpdates() {
-        guard !isCheckingUpdate else { return }
-        isCheckingUpdate = true
-        updateStatusMessage = L10n.t("Checking GitHub releases…", "正在检查最新版本…")
-        Task { @MainActor [weak self] in
-            let res = await UpdateChecker.checkForUpdates()
-            guard let self else { return }
-            self.isCheckingUpdate = false
-            switch res {
-            case .success(let info):
-                self.updateInfo = info
-                self.updateStatusMessage = info.isUpdateAvailable
-                    ? L10n.t("Update available: v\(info.latestVersion)", "发现新版本：v\(info.latestVersion)")
-                    : L10n.t("Up to date (v\(HostEnvironment.appVersion))", "已是最新版本 (v\(HostEnvironment.appVersion))")
-            case .failure(let err):
-                self.updateStatusMessage = err.message
-            }
-        }
     }
 
     func pickDownloadDirectory() {
@@ -1392,16 +1400,20 @@ final class AppState {
         appendLog(L10n.t("Disconnected remote control session", "已主动断开远端控制连接"))
     }
 
-    private func resetDynamicScale() {
-        dynamicScaleTask?.cancel()
-        dynamicScaleTask = nil
+    private func resetDynamicScale(endingSession: Bool = true) {
+        hostConfigTask?.cancel()
+        hostConfigTask = nil
+        if endingSession {
+            activeHostQuality = nil
+            bridge.setQuality(qualityConfig)
+        }
         dynamicScale = 1.0
         lastDynamicScaleNs = 0
         AudioAACELDEncoder.shared.reset()
     }
 
     private func evaluateDynamicResolution(targetMbps: Double) {
-        guard isHostRoleActive, sessionState == "connected", qualityConfig.preset == .auto else { return }
+        guard isHostRoleActive, sessionState == "connected", hostQuality.preset == .auto else { return }
         let desiredScale: Double
         if targetMbps < 7.0 {
             desiredScale = 0.55
@@ -1422,17 +1434,29 @@ final class AppState {
         dynamicScale = desiredScale
         lastDynamicScaleNs = nowNs
 
-        var scaledCfg = qualityConfig
-        scaledCfg.scale = min(qualityConfig.scale, desiredScale)
-        let use10 = scaledCfg.prefer10bit && codecStatus.supports10Bit
-        let hideCursor = hostHideCursor
-        dynamicScaleTask?.cancel()
-        dynamicScaleTask = Task { [weak self] in
-            guard let self else { return }
-            if let dims = await self.capture.updateConfig(config: scaledCfg, use10Bit: use10, showsCursor: !hideCursor) {
+        updateHostCapture(targetMbps: targetMbps)
+    }
+
+    // Serialize ScreenCaptureKit changes; a cursor toggle and a bitrate change
+    // must use the same session config, even while startCapture is suspended.
+    private func updateHostCapture(targetMbps: Double? = nil) {
+        guard isHostRoleActive, sessionState == "connected" else { return }
+        let previous = hostConfigTask
+        previous?.cancel()
+        let startup = captureTask
+        hostConfigTask = Task { [weak self] in
+            await previous?.value
+            await startup?.value
+            guard let self, !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
+            let cfg = self.effectiveHostQuality
+            let use10 = cfg.prefer10bit && self.codecStatus.supports10Bit
+            if let dims = await self.capture.updateConfig(config: cfg, use10Bit: use10, showsCursor: !self.hostHideCursor) {
                 guard !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
-                self.encoder.configure(width: dims.width, height: dims.height, config: scaledCfg, captureFPS: dims.fps)
-                let pct = Int((desiredScale * 100).rounded())
+                if self.encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps) {
+                    self.encoder.requestKeyframe()
+                }
+                guard let targetMbps else { return }
+                let pct = Int((cfg.scale * 100).rounded())
                 self.appendLog(L10n.t(
                     "Auto resolution ladder -> \(pct)% (\(dims.width)×\(dims.height) @ \(String(format: "%.1f", targetMbps)) Mbps)",
                     "自适应分辨率档位 -> \(pct)% (\(dims.width)×\(dims.height) @ \(String(format: "%.1f", targetMbps)) Mbps)"
@@ -1458,8 +1482,8 @@ final class AppState {
 
     private func startHostCaptureIfNeeded() {
         captureTask?.cancel()
-        resetDynamicScale()
-        let cfg = qualityConfig
+        resetDynamicScale(endingSession: false)
+        let cfg = effectiveHostQuality
         let hideCursor = hostHideCursor
         let tConnect = tailDeskUptimeNs()
         captureTask = Task {
@@ -1757,6 +1781,9 @@ final class AppState {
         session.onFileResumeReady = { [weak self] sid, tid, offset in
             self?.recordConfirmedResumeOffset(sessionID: sid, transferID: tid, offset: offset)
         }
+        session.onDisconnectedByPeer = { [weak self] name in
+            self?.showToast(L10n.t("\(name) ended the session", "对方「\(name)」已断开连接"))
+        }
         session.onPersistDevicePrefs = { [weak self] updated in
             self?.persistPerDevicePreferences(updated)
         }
@@ -1820,16 +1847,17 @@ final class AppState {
     func closeSession(id: String) {
         guard let s = sessions.removeValue(forKey: id) else { return }
         s.disconnect()
+        // The per-window bridge may disappear before its queued callbacks run.
+        for index in transfers.indices where transfers[index].sessionID == id && !transfers[index].completed {
+            transfers[index].completed = true
+            transfers[index].speedMbps = 0
+            transfers[index].error = L10n.t("Disconnected", "连接已断开")
+        }
         isViewingRemote = !sessions.isEmpty
     }
 
     func disconnectAllSessions() {
-        let all = Array(sessions.values)
-        sessions.removeAll()
-        for s in all {
-            s.disconnect()
-        }
-        isViewingRemote = false
+        for id in Array(sessions.keys) { closeSession(id: id) }
     }
 
     /// Unified live diagnostics across either active client session(s) or active host session.
@@ -1874,34 +1902,20 @@ final class AppState {
     /// Applies an incoming client's `quality_config` strictly to the host's active stream
     /// without mutating local UserDefaults or cascading into outgoing viewer sessions.
     private func applyIncomingHostQualityConfig(_ cfg: QualityConfig) {
-        dynamicScaleTask?.cancel()
+        activeHostQuality = cfg
         dynamicScale = 1.0
         lastDynamicScaleNs = 0
         bridge.setQuality(cfg)
-        if isHostRoleActive && sessionState == "connected" {
-            Task {
-                let use10 = cfg.prefer10bit && codecStatus.supports10Bit
-                if let dims = await capture.updateConfig(config: cfg, use10Bit: use10, showsCursor: !hostHideCursor) {
-                    encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
-                }
-            }
-        }
+        updateHostCapture()
     }
 
     func applyQualityConfig(_ cfg: QualityConfig) {
         qualityConfig = cfg
-        dynamicScaleTask?.cancel()
-        dynamicScale = 1.0
-        lastDynamicScaleNs = 0
         savePreferences()
-        bridge.setQuality(cfg)
         if isHostRoleActive && sessionState == "connected" {
-            Task {
-                let use10 = cfg.prefer10bit && codecStatus.supports10Bit
-                if let dims = await capture.updateConfig(config: cfg, use10Bit: use10, showsCursor: !hostHideCursor) {
-                    encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
-                }
-            }
+            applyIncomingHostQualityConfig(cfg)
+        } else {
+            bridge.setQuality(cfg)
         }
         for session in sessions.values where session.isConnected {
             session.applyQualityConfig(cfg)
@@ -2020,51 +2034,13 @@ final class AppState {
     }
 
     func sendFiles(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        if urls.count > 1 {
-            showToast(L10n.t("Sending \(urls.count) item(s)…", "正在发送 \(urls.count) 个项目…"))
+        guard isHostRoleActive, sessionState == "connected", !hostSessionViewOnly else {
+            errorBanner = L10n.t("File transfer requires an active control session", "请在可控制的会话中发送文件")
+            return
         }
-        for url in urls {
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-            if isDir.boolValue {
-                let folderName = url.lastPathComponent
-                showToast(L10n.t("Archiving folder \"\(folderName)\"…", "正在打包文件夹「\(folderName)」…"))
-                appendLog(L10n.t("Archiving folder: \(folderName)", "正在打包文件夹: \(folderName)"))
-                Task { @MainActor [weak self] in
-                    let zipURL = await Task.detached { () -> URL? in
-                        let tmpDir = FileManager.default.temporaryDirectory
-                        let out = tmpDir.appendingPathComponent("\(folderName)-\(UUID().uuidString.prefix(6)).zip")
-                        let proc = Process()
-                        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-                        proc.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", url.path, out.path]
-                        do {
-                            try proc.run()
-                            proc.waitUntilExit()
-                            return proc.terminationStatus == 0 ? out : nil
-                        } catch {
-                            return nil
-                        }
-                    }.value
-                    guard let self else { return }
-                    if let zipURL {
-                        self.tempZipPaths.insert(zipURL.path)
-                        self.pendingSourcePaths[zipURL.lastPathComponent] = zipURL.path
-                        self.bridge.sendFile(path: zipURL.path)
-                        self.appendLog(L10n.t("Sending archived folder: \(zipURL.lastPathComponent)", "开始发送打包文件夹: \(zipURL.lastPathComponent)"))
-                    } else {
-                        self.errorBanner = L10n.t("Failed to archive folder \"\(folderName)\"", "打包文件夹「\(folderName)」失败")
-                    }
-                }
-            } else {
-                let path = url.path
-                pendingSourcePaths[url.lastPathComponent] = path
-                bridge.sendFile(path: path)
-                appendLog(L10n.t("Sending file: \(url.lastPathComponent)", "开始发送文件: \(url.lastPathComponent)"))
-                if urls.count == 1 {
-                    showToast(L10n.t("Sending \(url.lastPathComponent)…", "正在发送 \(url.lastPathComponent)…"))
-                }
-            }
+        let count = urls.filter { bridge.sendFile(path: $0.path) }.count
+        if count > 0 {
+            showToast(L10n.t("Sending \(count) item(s)…", "正在发送 \(count) 个项目…"))
         }
     }
 
@@ -2127,47 +2103,31 @@ final class AppState {
                 errorBanner = L10n.t("Target session is disconnected.", "目标会话已断开，无法取消传输。")
                 return
             }
-            session.cancelFileTransfer(item.transferID)
+            session.cancelFileTransfer(item.transferID, receiving: item.direction == "receive")
         } else {
-            bridge.cancelFile(transferID: item.transferID)
+            bridge.cancelFile(transferID: item.transferID, receiving: item.direction == "receive")
         }
         appendLog(L10n.t("Requested cancel for transfer #\(item.transferID)", "已请求取消文件传输 #\(item.transferID)"))
     }
 
-    func cancelFileTransfer(_ transferID: UInt64) {
-        bridge.cancelFile(transferID: transferID)
-        appendLog(L10n.t("Requested cancel for transfer #\(transferID)", "已请求取消文件传输 #\(transferID)"))
-    }
-
     func retryFileTransfer(_ item: FileTransferItem) {
+        guard item.direction == "send", item.error != nil, let peer = item.filePeer,
+              let index = transfers.firstIndex(where: { $0.id == item.id }) else { return }
         guard let src = item.sourcePath, FileManager.default.fileExists(atPath: src) else {
             errorBanner = L10n.t("Original file not found. Please drag and drop again.", "找不到原文件，请重新拖拽发送")
             return
         }
-        let resumeOffset = (item.confirmedResumeOffset > 0 && item.confirmedResumeOffset < item.totalBytes)
-            ? item.confirmedResumeOffset
-            : 0
+        let started: Bool
         if let sid = item.sessionID {
-            guard let session = sessions[sid], session.isConnected else {
-                errorBanner = L10n.t("Target session is disconnected. Reconnect before retrying.", "目标会话已断开，请先重新连接后再重试传输。")
-                return
-            }
-            if resumeOffset > 0 {
-                session.sendFileWithResume(path: src, offset: resumeOffset)
-            } else {
-                session.sendFiles([URL(fileURLWithPath: src)])
-            }
+            started = sessions[sid]?.retryFile(path: src, peer: peer) == true
         } else {
-            guard isHostRoleActive && sessionState == "connected" else {
-                errorBanner = L10n.t("No active host connection to retry file transfer.", "当前没有活跃的被控连接，无法重试传输。")
-                return
-            }
-            if resumeOffset > 0 {
-                pendingSourcePaths[URL(fileURLWithPath: src).lastPathComponent] = src
-                bridge.sendFile(path: src, resumeOffset: resumeOffset)
-            } else {
-                sendFiles([URL(fileURLWithPath: src)])
-            }
+            started = isHostRoleActive && sessionState == "connected" && !hostSessionViewOnly
+                && bridge.sendFile(path: src, retryPeer: peer)
+        }
+        if started {
+            transfers.remove(at: index)
+        } else {
+            errorBanner = L10n.t("Reconnect to the original device with control permission before retrying.", "请先与原设备重新建立可控制的会话，再重试。")
         }
     }
 
@@ -2235,11 +2195,9 @@ final class AppState {
             }
         case "cursor_mode":
             if isHostRoleActive, let hide = obj["hide_remote"] as? Bool {
-                hostHideCursor = hide
-                let cfg = qualityConfig
-                let use10 = cfg.prefer10bit && codecStatus.supports10Bit
-                Task {
-                    await capture.setShowsCursor(!hide, config: cfg, use10Bit: use10)
+                if hostHideCursor != hide {
+                    hostHideCursor = hide
+                    updateHostCapture()
                 }
                 if hide && sessionState == "connected" {
                     cursorMonitor.start()
@@ -2249,22 +2207,11 @@ final class AppState {
             }
         case "privacy_screen":
             if isHostRoleActive && !hostSessionViewOnly, let en = obj["enabled"] as? Bool {
-                hostPrivacyActive = en
-                privacyShield.setActive(en)
-                syncHostControlBar()
-                if let json = encodeControlJSON(["type": "privacy_state", "enabled": en]) {
-                    bridge.sendControlJSON(json)
-                }
+                setHostProtection(privacy: en)
             }
         case "host_input_lock":
             if isHostRoleActive && !hostSessionViewOnly, let en = obj["enabled"] as? Bool {
-                if hostInputBlocker.setBlocking(en) {
-                    hostInputLocked = en
-                    syncHostControlBar()
-                    if let json = encodeControlJSON(["type": "host_input_lock_state", "enabled": en]) {
-                        bridge.sendControlJSON(json)
-                    }
-                }
+                setHostProtection(locked: en)
             }
         case "viewer_idle":
             if isHostRoleActive, let idle = obj["idle"] as? Bool {
@@ -2320,28 +2267,16 @@ final class AppState {
                 case "wake_display":
                     powerAssertions.wakeDisplay()
                 case "lock":
-                    if hostInputLocked {
-                        hostInputBlocker.stop()
-                        hostInputLocked = false
-                        syncHostControlBar()
-                    }
+                    releaseHostProtection()
                     PrivacyShield.lockHostScreen()
                 case "sleep":
-                    if hostInputLocked {
-                        hostInputBlocker.stop()
-                        hostInputLocked = false
-                        syncHostControlBar()
-                    }
+                    releaseHostProtection()
                     let proc = Process()
                     proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
                     proc.arguments = ["sleepnow"]
                     try? proc.run()
                 case "restart":
-                    if hostInputLocked {
-                        hostInputBlocker.stop()
-                        hostInputLocked = false
-                        syncHostControlBar()
-                    }
+                    releaseHostProtection()
                     let proc = Process()
                     proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
                     proc.arguments = ["-e", "tell application \"System Events\" to restart"]
@@ -2451,9 +2386,8 @@ final class AppState {
     }
 
     private func recordConfirmedResumeOffset(sessionID: String?, transferID: UInt64, offset: UInt64) {
-        let itemID = "\(sessionID ?? "host"):\(transferID)"
-        pendingResumeOffsets[itemID] = offset
-        if let idx = transfers.firstIndex(where: { $0.id == itemID }) {
+        let itemID = "\(sessionID ?? "host"):send:\(transferID)"
+        if let idx = transfers.firstIndex(where: { $0.id == itemID }), offset <= transfers[idx].totalBytes || transfers[idx].totalBytes == 0 {
             transfers[idx].confirmedResumeOffset = offset
         }
     }
@@ -2464,13 +2398,13 @@ final class AppState {
               let type = obj["type"] as? String,
               let tidNum = (obj["transfer_id"] as? NSNumber) ?? (obj["id"] as? NSNumber) else { return }
         let tid = tidNum.uint64Value
-        let itemID = "\(sessionID ?? "host"):\(tid)"
-        let rawDir = (obj["direction"] as? String) ?? "receive"
-        let dir = (rawDir == "recv") ? "receive" : rawDir
+        let dir = obj["direction"] as? String == "send" ? "send" : "receive"
+        let itemID = "\(sessionID ?? "host"):\(dir):\(tid)"
         let existingItem = transfers.first(where: { $0.id == itemID })
-        let name = (obj["file_name"] as? String) ?? (obj["name"] as? String) ?? existingItem?.fileName ?? "file"
-        let sessionPendingSource = sessionID.flatMap { sessions[$0]?.sourcePathForPendingFile(named: name) }
-        let existingSource = existingItem?.sourcePath ?? sessionPendingSource ?? pendingSourcePaths[name]
+        guard existingItem?.completed != true else { return }
+        let name = (obj["file_name"] as? String) ?? existingItem?.fileName ?? "file"
+        let existingSource = (obj["source_path"] as? String) ?? existingItem?.sourcePath
+        let peer = (obj["file_peer"] as? String) ?? existingItem?.filePeer
 
         if type == "progress" {
             let sent = (obj["transferred_bytes"] as? NSNumber)?.uint64Value
@@ -2483,7 +2417,7 @@ final class AppState {
                 direction: dir, fileName: name,
                 transferredBytes: sent, totalBytes: total, speedMbps: speed,
                 completed: false, verified: false, savedPath: nil, error: nil,
-                sourcePath: existingSource
+                sourcePath: existingSource, filePeer: peer, confirmedResumeOffset: existingItem?.confirmedResumeOffset ?? 0
             )
             if let idx = transfers.firstIndex(where: { $0.id == itemID }) {
                 transfers[idx] = item
@@ -2498,26 +2432,20 @@ final class AppState {
             let saved = obj["saved_path"] as? String
             let err = (obj["error"] as? String) ?? (type == "failed" ? L10n.t("Transfer failed", "传输失败") : nil)
             let transferred = err == nil ? total : (existingItem?.transferredBytes ?? 0)
-            let resumeOffset = err == nil ? 0 : (pendingResumeOffsets.removeValue(forKey: itemID) ?? existingItem?.confirmedResumeOffset ?? 0)
+            let resumeOffset = err == nil ? 0 : (existingItem?.confirmedResumeOffset ?? 0)
             let item = FileTransferItem(
                 id: itemID, transferID: tid, sessionID: sessionID, peerName: peerName ?? existingItem?.peerName,
                 direction: dir, fileName: name,
                 transferredBytes: transferred, totalBytes: total, speedMbps: 0,
                 completed: true, verified: err == nil && verified, savedPath: saved, error: err,
-                sourcePath: existingSource, confirmedResumeOffset: resumeOffset
+                sourcePath: existingSource, filePeer: peer, confirmedResumeOffset: resumeOffset
             )
             if let idx = transfers.firstIndex(where: { $0.id == itemID }) {
                 transfers[idx] = item
             } else {
                 transfers.insert(item, at: 0)
             }
-            if err == nil {
-                if let sid = sessionID {
-                    sessions[sid]?.cleanupTempZipIfNeeded(path: existingSource)
-                } else if let src = existingSource, tempZipPaths.remove(src) != nil {
-                    try? FileManager.default.removeItem(atPath: src)
-                }
-            }
+
             if let err {
                 appendLog(L10n.t("File transfer failed \(name): \(err)", "文件传输失败 \(name): \(err)"))
             } else {

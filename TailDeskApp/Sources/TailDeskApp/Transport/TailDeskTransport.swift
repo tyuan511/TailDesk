@@ -4,6 +4,7 @@ import Foundation
 /// Fast NACK, separate motion/input/clipboard/bulk lanes, and adaptive bitrate pacing).
 final class TailDeskTransport: @unchecked Sendable {
     var onState: ((String, String) -> Void)?
+    var onPeerBye: (() -> Void)?
     var onVideoFrame: ((Data, Bool, UInt64) -> Void)?
     var onVideoFrameWithMeta: ((Data, Bool, UInt64, UInt32, FrameStageTimestamps?) -> Void)?
     var onKeyframeReq: (() -> Void)?
@@ -17,6 +18,7 @@ final class TailDeskTransport: @unchecked Sendable {
     var onStats: ((SessionStats) -> Void)?
     var onAudioFrame: ((Data) -> Void)?
     var onPairingRequest: ((PendingPairingRequest) -> Void)?
+    var onPairingResolved: ((String) -> Void)?
     var onTrustedPeersChanged: (() -> Void)?
     var onHostPeerConnected: ((String, String, Bool) -> Void)?
     var onSessionApprovalRequest: ((String, String, String, Bool, @escaping @Sendable (String) -> Void) -> Void)?
@@ -32,6 +34,9 @@ final class TailDeskTransport: @unchecked Sendable {
     private func wire(_ eng: TailLinkEngine) {
         eng.onState = { [weak self] s, m in
             self?.onState?(s, m)
+        }
+        eng.onPeerBye = { [weak self] in
+            self?.onPeerBye?()
         }
         eng.onVideoFrame = { [weak self] d, kf, pts in
             self?.onVideoFrame?(d, kf, pts)
@@ -76,6 +81,9 @@ final class TailDeskTransport: @unchecked Sendable {
         }
         eng.onPairingRequest = { [weak self] req in
             self?.onPairingRequest?(req)
+        }
+        eng.onPairingResolved = { [weak self] clientEdPub in
+            self?.onPairingResolved?(clientEdPub)
         }
         eng.onTrustedPeersChanged = { [weak self] in
             self?.onTrustedPeersChanged?()
@@ -147,6 +155,10 @@ final class TailDeskTransport: @unchecked Sendable {
         tailLink.clearPairingCode()
     }
 
+    func isPairingPending(requestID: String) -> Bool {
+        tailLink.isPairingPending(requestID: requestID)
+    }
+
     func approvePairing(requestID: String, allow: Bool) {
         tailLink.approvePairing(requestID: requestID, allow: allow)
     }
@@ -194,12 +206,18 @@ final class TailDeskTransport: @unchecked Sendable {
         tailLink.sendAudio(pcmData)
     }
 
-    func sendFile(path: String, resumeOffset: UInt64 = 0) {
-        tailLink.sendFile(path: path, resumeOffset: resumeOffset)
+    var allowFileReceive: (@Sendable () -> Bool)? {
+        get { tailLink.allowFileReceive }
+        set { tailLink.allowFileReceive = newValue }
     }
 
-    func cancelFile(transferID: UInt64) {
-        tailLink.cancelFile(transferID: transferID)
+    @discardableResult
+    func sendFile(path: String, retryPeer: String? = nil) -> Bool {
+        tailLink.sendFile(path: path, retryPeer: retryPeer) != nil
+    }
+
+    func cancelFile(transferID: UInt64, receiving: Bool) {
+        tailLink.cancelFile(transferID: transferID, receiving: receiving)
     }
 
     func requestKeyframe() {

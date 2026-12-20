@@ -19,7 +19,7 @@
 ---
 
 > [!WARNING]
-> **开发中：** TailDesk 目前仍处于积极开发阶段，功能与体验持续迭代中。预编译下载包将在功能稳定后提供，现阶段请先通过源码构建体验。
+> **开发中：** TailDesk 目前仍处于积极开发阶段，功能与体验持续迭代中。Apple 芯片 Mac 的测试包通过 [GitHub 预发布](https://github.com/tyuan511/TailDesk/releases) 提供。可查看[双语发布说明](docs/release/)，或按照下方步骤从源码构建。
 
 TailDesk 是面向 Apple Silicon Mac 与 [Tailscale](https://tailscale.com/) / 局域网组网设计的超低延迟远程桌面应用。采用**全链路纯 Swift 6.2** 实现：原生 SwiftUI 液态玻璃（Liquid Glass）界面 + 自研的 **TailLink** 传输协议（基于 UDP），提供硬件加速 HEVC 串流、准确的 8/10-bit 色彩还原、AAC-ELD 立体声音频、双向剪贴板与 SHA-256 校验文件传输，无需自建中继服务器，零外部运行时依赖。
 

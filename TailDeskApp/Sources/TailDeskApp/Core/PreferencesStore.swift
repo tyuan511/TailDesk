@@ -5,7 +5,7 @@ struct AppPreferences: Codable, Sendable {
     var deviceID: String = UUID().uuidString
     var trustedDevices: [TrustedDevice] = []
     var hostPort: UInt16 = 7788
-    var hostPin: String = ""
+    private(set) var schemaVersion = 1
     var autoStartHost: Bool = true
     var preventSleepWhileHosting: Bool = true
     var localCursorEnabled: Bool = true
@@ -28,7 +28,7 @@ struct AppPreferences: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case deviceID, trustedDevices
-        case hostPort, hostPin, autoStartHost, preventSleepWhileHosting
+        case hostPort, schemaVersion, autoStartHost, preventSleepWhileHosting
         case localCursorEnabled, clipboardSyncEnabled, wifiPacing
         case audioEnabled, muteHostSpeaker, autoLockOnDisconnect, language
         case qualityConfig
@@ -41,7 +41,6 @@ struct AppPreferences: Codable, Sendable {
         deviceID: String = UUID().uuidString,
         trustedDevices: [TrustedDevice] = [],
         hostPort: UInt16 = 7788,
-        hostPin: String = "",
         autoStartHost: Bool = true,
         preventSleepWhileHosting: Bool = true,
         localCursorEnabled: Bool = true,
@@ -65,7 +64,6 @@ struct AppPreferences: Codable, Sendable {
         self.deviceID = deviceID
         self.trustedDevices = trustedDevices
         self.hostPort = hostPort
-        self.hostPin = hostPin
         self.autoStartHost = autoStartHost
         self.preventSleepWhileHosting = preventSleepWhileHosting
         self.localCursorEnabled = localCursorEnabled
@@ -89,48 +87,59 @@ struct AppPreferences: Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        deviceID = try c.decodeIfPresent(String.self, forKey: .deviceID) ?? UUID().uuidString
-        trustedDevices = try c.decodeIfPresent([TrustedDevice].self, forKey: .trustedDevices) ?? []
-        hostPort = try c.decodeIfPresent(UInt16.self, forKey: .hostPort) ?? 7788
-        hostPin = try c.decodeIfPresent(String.self, forKey: .hostPin) ?? ""
-        autoStartHost = try c.decodeIfPresent(Bool.self, forKey: .autoStartHost) ?? true
-        preventSleepWhileHosting = try c.decodeIfPresent(Bool.self, forKey: .preventSleepWhileHosting) ?? true
-        localCursorEnabled = try c.decodeIfPresent(Bool.self, forKey: .localCursorEnabled) ?? true
-        clipboardSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardSyncEnabled) ?? true
-        wifiPacing = try c.decodeIfPresent(Bool.self, forKey: .wifiPacing) ?? true
-        audioEnabled = try c.decodeIfPresent(Bool.self, forKey: .audioEnabled) ?? true
-        muteHostSpeaker = try c.decodeIfPresent(Bool.self, forKey: .muteHostSpeaker) ?? false
-        autoLockOnDisconnect = try c.decodeIfPresent(Bool.self, forKey: .autoLockOnDisconnect) ?? false
-        language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
-        qualityConfig = try c.decodeIfPresent(QualityConfig.self, forKey: .qualityConfig) ?? QualityPreset.auto.defaultConfig()
-        downloadDir = try c.decodeIfPresent(String.self, forKey: .downloadDir) ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/Downloads/TailDesk"
-        hostAccessPolicy = try c.decodeIfPresent(HostAccessPolicy.self, forKey: .hostAccessPolicy) ?? .autoAllow
-        headlessVirtualDisplay = try c.decodeIfPresent(Bool.self, forKey: .headlessVirtualDisplay) ?? true
-        showHostControlBar = try c.decodeIfPresent(Bool.self, forKey: .showHostControlBar) ?? true
-        confirmSessionTakeover = try c.decodeIfPresent(Bool.self, forKey: .confirmSessionTakeover) ?? true
-        sharpnessLevel = try c.decodeIfPresent(SharpnessLevel.self, forKey: .sharpnessLevel) ?? .auto
-        preferTabbedWindows = try c.decodeIfPresent(Bool.self, forKey: .preferTabbedWindows) ?? false
-        modifierRemap = try c.decodeIfPresent(ModifierRemapMode.self, forKey: .modifierRemap) ?? .none
-        customMacros = try c.decodeIfPresent([CustomShortcutMacro].self, forKey: .customMacros) ?? CustomShortcutMacro.defaults
+        // Version 0 had no version field. Migrate each field independently.
+        func value<T: Decodable>(_ type: T.Type, _ key: CodingKeys, _ fallback: @autoclosure () -> T) -> T {
+            (try? c.decode(type, forKey: key)) ?? fallback()
+        }
+        let version = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 0
+        guard (0...schemaVersion).contains(version) else {
+            throw DecodingError.dataCorruptedError(forKey: .schemaVersion, in: c, debugDescription: "Unsupported preferences version")
+        }
+        deviceID = value(String.self, .deviceID, UUID().uuidString)
+        trustedDevices = value([TrustedDevice].self, .trustedDevices, [])
+        hostPort = value(UInt16.self, .hostPort, 7788)
+        autoStartHost = value(Bool.self, .autoStartHost, false)
+        preventSleepWhileHosting = value(Bool.self, .preventSleepWhileHosting, true)
+        localCursorEnabled = value(Bool.self, .localCursorEnabled, true)
+        clipboardSyncEnabled = value(Bool.self, .clipboardSyncEnabled, false)
+        wifiPacing = value(Bool.self, .wifiPacing, true)
+        audioEnabled = value(Bool.self, .audioEnabled, true)
+        muteHostSpeaker = value(Bool.self, .muteHostSpeaker, false)
+        autoLockOnDisconnect = value(Bool.self, .autoLockOnDisconnect, false)
+        language = value(AppLanguage.self, .language, .system)
+        qualityConfig = value(QualityConfig.self, .qualityConfig, QualityPreset.auto.defaultConfig())
+        downloadDir = value(String.self, .downloadDir, "\(FileManager.default.homeDirectoryForCurrentUser.path)/Downloads/TailDesk")
+        hostAccessPolicy = value(HostAccessPolicy.self, .hostAccessPolicy, .askEveryTime)
+        headlessVirtualDisplay = value(Bool.self, .headlessVirtualDisplay, true)
+        showHostControlBar = value(Bool.self, .showHostControlBar, true)
+        confirmSessionTakeover = value(Bool.self, .confirmSessionTakeover, true)
+        sharpnessLevel = value(SharpnessLevel.self, .sharpnessLevel, .auto)
+        preferTabbedWindows = value(Bool.self, .preferTabbedWindows, false)
+        modifierRemap = value(ModifierRemapMode.self, .modifierRemap, .none)
+        customMacros = value([CustomShortcutMacro].self, .customMacros, CustomShortcutMacro.defaults)
     }
 }
 
 enum PreferencesStore {
     private static let key = "com.taildesk.preferences.v1"
 
-    static func load() -> AppPreferences {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let prefs = try? JSONDecoder().decode(AppPreferences.self, from: data) else {
+    static func load(from defaults: UserDefaults = .standard) -> AppPreferences {
+        guard defaults.object(forKey: key) != nil else {
             let fresh = AppPreferences()
-            save(fresh)
+            save(fresh, to: defaults)
             return fresh
+        }
+        guard let data = defaults.data(forKey: key),
+              let prefs = try? JSONDecoder().decode(AppPreferences.self, from: data) else {
+            // Leave unreadable or newer data untouched; never turn hosting back on.
+            return AppPreferences(autoStartHost: false, clipboardSyncEnabled: false, hostAccessPolicy: .askEveryTime)
         }
         return prefs
     }
 
-    static func save(_ prefs: AppPreferences) {
+    static func save(_ prefs: AppPreferences, to defaults: UserDefaults = .standard) {
         if let data = try? JSONEncoder().encode(prefs) {
-            UserDefaults.standard.set(data, forKey: key)
+            defaults.set(data, forKey: key)
         }
     }
 }

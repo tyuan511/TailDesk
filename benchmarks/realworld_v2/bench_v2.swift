@@ -60,7 +60,7 @@ struct SessionStats: Sendable {
     var filesOpen: Bool
 }
 enum HostEnvironment {
-    static func localInfo() -> (hostname: String, arch: String) { ("bench-v2-host", "arm64") }
+    static func localInfo() -> (hostname: String, arch: String, version: String) { ("bench-v2-host", "arm64", "0.0.0-test") }
 }
 
 private let kMachTB: mach_timebase_info_data_t = {

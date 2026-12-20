@@ -22,7 +22,7 @@ struct QuickConnectSheet: View {
         let _ = AppLanguageObserver.shared.language
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
+                HugeIconView(.search, size: 18)
                     .foregroundStyle(.secondary)
                 TextField(L10n.t("Quick Connect — type Mac name, IP, or group…", "快速连接 — 输入 Mac 名称、IP 或分组…"), text: $query)
                     .textFieldStyle(.plain)
@@ -77,8 +77,7 @@ struct QuickConnectSheet: View {
                                             Text(entry.name)
                                                 .font(.callout.weight(.semibold))
                                             if entry.machine.isFavorite {
-                                                Image(systemName: "star.fill")
-                                                    .font(.caption2)
+                                                HugeIconView(.starFilled, size: 11)
                                                     .foregroundStyle(.yellow)
                                             }
                                             if !entry.machine.group.isEmpty {

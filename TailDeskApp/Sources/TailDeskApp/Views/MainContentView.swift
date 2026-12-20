@@ -33,6 +33,7 @@ struct MainContentView: View {
                     .frame(maxWidth: state.selectedSection == .settings ? 680 : 920, alignment: .leading)
                     .frame(maxWidth: .infinity)
                 }
+                .id(state.selectedSection)
             }
             .toolbar {
                 ToolbarItem(placement: .navigation) {
@@ -51,7 +52,7 @@ struct MainContentView: View {
                         Button {
                             state.showQuickConnect = true
                         } label: {
-                            Label(L10n.t("Quick Connect", "快速连接"), systemImage: "magnifyingglass")
+                            HugeLabel(L10n.t("Quick Connect", "快速连接"), icon: .search, size: 15)
                         }
                         .help(L10n.t("Quick Connect (⌘K)", "快速搜索连接 (⌘K)"))
 
@@ -198,6 +199,7 @@ struct MainContentView: View {
     private var sidebar: some View {
         List(SidebarSection.allCases, selection: $state.selectedSection) { section in
             HugeLabel(section.title, icon: section.icon, size: 16)
+                .badge(section == .settings && state.updater.release != nil ? 1 : 0)
                 .tag(section)
         }
         .listStyle(.sidebar)
@@ -470,17 +472,22 @@ struct MainContentView: View {
                         HStack(spacing: 8) {
                             groupPill(title: L10n.t("All", "全部"), tag: "")
                             if hasFavs {
-                                groupPill(title: L10n.t("★ Favorites", "★ 收藏"), tag: "__favorites__")
+                                groupPill(title: L10n.t("Favorites", "收藏"), tag: "__favorites__", icon: .starFilled)
                             }
                             ForEach(groups, id: \.self) { g in
                                 groupPill(title: g, tag: g)
                             }
                         }
+                        .padding(.vertical, 2)
                     }
                 }
 
                 let _ = state.thumbnailRevision
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], spacing: 16) {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 260), spacing: 16, alignment: .top)],
+                    alignment: .leading,
+                    spacing: 16
+                ) {
                     ForEach(state.filteredDiscoveredDevices) { entry in
                         DeviceCard(
                             entry: entry,
@@ -610,7 +617,7 @@ struct MainContentView: View {
                                     }
                                 } else {
                                     HStack(spacing: 8) {
-                                        Text(String(format: "%.1f Mbps", item.speedMbps))
+                                        Text(item.totalBytes == 0 ? L10n.t("Preparing…", "准备中…") : String(format: "%.1f Mbps", item.speedMbps))
                                             .font(.caption.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                         Button {
@@ -618,8 +625,11 @@ struct MainContentView: View {
                                         } label: {
                                             HugeIconView(.cancelCircle, size: 15)
                                                 .foregroundStyle(.secondary)
+                                                .frame(width: 24, height: 24)
+                                                .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
+                                        .accessibilityLabel(L10n.t("Cancel transfer", "取消传输"))
                                     }
                                 }
                             }
@@ -659,15 +669,27 @@ struct MainContentView: View {
         return parts.isEmpty ? L10n.t("Remote session active (TailLink AES-256-GCM)", "远端会话已建立（TailLink AES-256-GCM 加密）") : parts.joined(separator: " · ")
     }
 
-    private func groupPill(title: String, tag: String) -> some View {
+    private func groupPill(title: String, tag: String, icon: HugeIcon? = nil) -> some View {
         let selected = state.selectedDeviceGroup == tag
-        return Button(title) {
+        return Button {
             state.selectedDeviceGroup = tag
+        } label: {
+            HStack(spacing: 5) {
+                if let icon {
+                    HugeIconView(icon, size: 11)
+                        .foregroundStyle(selected ? .yellow : .secondary)
+                }
+                Text(title)
+                    .font(.caption.weight(selected ? .semibold : .medium))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                selected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06),
+                in: Capsule()
+            )
+            .contentShape(Capsule())
         }
-        .font(.caption.weight(selected ? .semibold : .medium))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .background(selected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.05), in: Capsule())
         .buttonStyle(.plain)
     }
 
@@ -695,30 +717,32 @@ private struct DeviceCard: View {
     var body: some View {
         GlassCard(cornerRadius: 20, padding: 14) {
             VStack(alignment: .leading, spacing: 11) {
-                // Recent desktop thumbnail preview (UU Remote style)
+                // Recent desktop thumbnail preview (uniform height so grid rows align cleanly)
                 ZStack(alignment: .bottomLeading) {
-                    if let thumbnail {
-                        Image(nsImage: thumbnail)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(height: 112)
-                            .frame(maxWidth: .infinity)
-                            .clipped()
-                    } else {
-                        LinearGradient(
-                            colors: [
-                                (entry.isOnline ? Color.cyan : Color.gray).opacity(0.14),
-                                Color.indigo.opacity(0.08),
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                        .frame(height: 82)
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 112)
                         .overlay {
-                            HugeIconView(.computer, size: 28)
-                                .foregroundStyle(.secondary.opacity(0.45))
+                            if let thumbnail {
+                                Image(nsImage: thumbnail)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                            } else {
+                                LinearGradient(
+                                    colors: [
+                                        (entry.isOnline ? Color.cyan : Color.gray).opacity(0.14),
+                                        Color.indigo.opacity(0.08),
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                .overlay {
+                                    HugeIconView(.computer, size: 28)
+                                        .foregroundStyle(.secondary.opacity(0.45))
+                                }
+                            }
                         }
-                    }
+                        .clipped()
 
                     if isSessionOpen {
                         Text(L10n.t("Live", "连接中"))
@@ -747,15 +771,18 @@ private struct DeviceCard: View {
                                 Text(entry.machine.group)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1)
                                     .background(Color.primary.opacity(0.06), in: Capsule())
                             }
                         }
+                        .frame(minHeight: 20, alignment: .leading)
                         HStack(spacing: 5) {
                             Text("\(entry.host) · \(L10n.sourceLabel(for: entry.source))")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                             if !entry.machine.alternateHosts.isEmpty {
                                 Text("+\(entry.machine.alternateHosts.count)")
                                     .font(.caption2.monospacedDigit())
@@ -763,12 +790,14 @@ private struct DeviceCard: View {
                                     .help(L10n.t("Failover routes: \(entry.machine.alternateHosts.joined(separator: ", "))", "备用故障切换路径：\(entry.machine.alternateHosts.joined(separator: ", "))"))
                             }
                         }
+                        .frame(minHeight: 16, alignment: .leading)
                     }
                     Spacer()
                     Button(action: onToggleFavorite) {
-                        Image(systemName: entry.machine.isFavorite ? "star.fill" : "star")
-                            .font(.caption)
+                        HugeIconView(entry.machine.isFavorite ? .starFilled : .star, size: 14)
                             .foregroundStyle(entry.machine.isFavorite ? .yellow : .secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(entry.machine.isFavorite ? L10n.t("Remove Favorite", "取消收藏") : L10n.t("Favorite", "置顶收藏"))
@@ -789,7 +818,7 @@ private struct DeviceCard: View {
                 HStack(spacing: 8) {
                     if !entry.isOnline, let onWake {
                         Button(action: onWake) {
-                            Label(L10n.t("Wake (WoL)", "局域网唤醒"), systemImage: "power")
+                            HugeLabel(L10n.t("Wake (WoL)", "局域网唤醒"), icon: .power, size: 14)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.glass)
@@ -828,9 +857,11 @@ private struct DeviceCard: View {
                     } label: {
                         HugeIconView(.more, size: 15)
                     }
+                    .menuIndicator(.hidden)
                     .buttonStyle(.glass)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
     }
 }

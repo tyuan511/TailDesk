@@ -14,6 +14,7 @@ struct RemoteViewerView: View {
     @State private var hostedWindow: NSWindow?
     @State private var appliedInitialSize = false
     @State private var showFileBrowser = false
+    @State private var confirmRestart = false
 
     var body: some View {
         let _ = AppLanguageObserver.shared.language
@@ -231,6 +232,19 @@ struct RemoteViewerView: View {
             if closed {
                 dismissWindow(id: "viewer", value: session.id)
             }
+        }
+        .onChange(of: session.isConnected && !session.hostEnforcedViewOnly) { _, canControl in
+            if !canControl { confirmRestart = false }
+        }
+        .alert(L10n.t("Restart \(session.machine.name)?", "重启「\(session.machine.name)」？"), isPresented: $confirmRestart) {
+            Button(L10n.t("Cancel", "取消"), role: .cancel) {}
+            Button(L10n.t("Restart", "重启"), role: .destructive) {
+                guard session.isConnected && !session.hostEnforcedViewOnly else { return }
+                session.sendRemotePowerAction("restart", label: L10n.t("Restart", "重启"))
+            }
+        } message: {
+            Text(L10n.t("This will disconnect you. Someone may need to unlock FileVault or sign in locally before you can reconnect.",
+                        "当前连接将断开。重启后，可能需要有人在远端解锁 FileVault 或登录，才能重新连接。"))
         }
         .sheet(isPresented: $showFileBrowser) {
             RemoteFileBrowserSheet(session: session)
@@ -505,8 +519,7 @@ struct RemoteViewerView: View {
                 Button {
                     session.toggleLaserAnnotate()
                 } label: {
-                    Image(systemName: session.laserAnnotateMode ? "laser.burst" : "pencil.tip")
-                        .font(.system(size: 13, weight: .medium))
+                    HugeIconView(session.laserAnnotateMode ? .target : .editPen, size: 15)
                         .foregroundStyle(session.laserAnnotateMode ? Color.red : Color.secondary)
                         .frame(width: 28, height: 24)
                         .contentShape(Rectangle())
@@ -520,8 +533,7 @@ struct RemoteViewerView: View {
                     if session.showCollabDrawer { session.unreadChatCount = 0 }
                 } label: {
                     ZStack(alignment: .topTrailing) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .font(.system(size: 13, weight: .medium))
+                        HugeIconView(.chat, size: 15)
                             .foregroundStyle(session.showCollabDrawer ? Color.cyan : Color.secondary)
                             .frame(width: 28, height: 24)
                         if session.unreadChatCount > 0 {
@@ -548,8 +560,7 @@ struct RemoteViewerView: View {
                 Button {
                     session.toggleMicPassthrough()
                 } label: {
-                    Image(systemName: session.micPassthroughEnabled ? "mic.fill" : "mic.slash")
-                        .font(.system(size: 13, weight: .medium))
+                    HugeIconView(session.micPassthroughEnabled ? .mic : .micOff, size: 15)
                         .foregroundStyle(session.micPassthroughEnabled ? Color.cyan : Color.secondary)
                         .frame(width: 28, height: 24)
                         .contentShape(Rectangle())
@@ -652,14 +663,15 @@ struct RemoteViewerView: View {
                     Button {
                         session.takeLocalScreenshot()
                     } label: {
-                        Label(L10n.t("Save Screenshot to Desktop", "截屏并保存到桌面"), systemImage: "camera")
+                        HugeLabel(L10n.t("Save Screenshot to Desktop", "截屏并保存到桌面"), icon: .camera, size: 14)
                     }
                     Button {
                         session.toggleRecording()
                     } label: {
-                        Label(
+                        HugeLabel(
                             session.isRecording ? L10n.t("Stop Session Recording", "停止录制会话") : L10n.t("Record Session (HEVC MP4)", "录制会话视频 (MP4)"),
-                            systemImage: session.isRecording ? "stop.circle.fill" : "record.circle"
+                            icon: session.isRecording ? .stopCircle : .record,
+                            size: 14
                         )
                     }
                     Divider()
@@ -670,7 +682,8 @@ struct RemoteViewerView: View {
                         Button(L10n.t("Wake Remote Display", "唤醒远端显示器")) { session.sendRemotePowerAction("wake_display", label: L10n.t("Wake Display", "唤醒屏幕")) }
                         Button(L10n.t("Lock Remote Screen", "锁定远端屏幕")) { session.sendRemotePowerAction("lock", label: L10n.t("Lock Screen", "锁屏")) }
                         Button(L10n.t("Sleep Remote Mac", "让远端 Mac 休眠")) { session.sendRemotePowerAction("sleep", label: L10n.t("Sleep", "休眠")) }
-                        Button(L10n.t("Restart Remote Mac…", "重启远端 Mac…")) { session.sendRemotePowerAction("restart", label: L10n.t("Restart", "重启")) }
+                        Button(L10n.t("Restart Remote Mac…", "重启远端 Mac…")) { confirmRestart = true }
+                            .disabled(!session.isConnected || session.hostEnforcedViewOnly)
                     }
                     Divider()
                     Button {

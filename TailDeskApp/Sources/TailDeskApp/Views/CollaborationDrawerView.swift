@@ -21,8 +21,7 @@ struct CollaborationDrawerView: View {
                 .labelsHidden()
 
                 Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
+                    HugeIconView(.cancel, size: 13)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
@@ -47,8 +46,7 @@ struct CollaborationDrawerView: View {
             if session.chatMessages.isEmpty {
                 VStack(spacing: 8) {
                     Spacer()
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.title2)
+                    HugeIconView(.chat, size: 24)
                         .foregroundStyle(.tertiary)
                     Text(L10n.t("Send quick messages directly to the host Mac", "直接向被控端发送文字消息（对方屏幕将即时弹窗提示）"))
                         .font(.caption)
@@ -130,8 +128,7 @@ struct CollaborationDrawerView: View {
                     LazyVStack(spacing: 8) {
                         ForEach(session.clipboardHistory) { item in
                             HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: item.kind == "image" ? "photo" : "doc.on.clipboard")
-                                    .font(.caption)
+                                HugeIconView(item.kind == "image" ? .image : .clipboard, size: 14)
                                     .foregroundStyle(item.direction == "remote" ? .green : .cyan)
                                     .padding(.top, 2)
                                 VStack(alignment: .leading, spacing: 2) {

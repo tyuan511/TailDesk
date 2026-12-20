@@ -19,7 +19,7 @@
 ---
 
 > [!WARNING]
-> **Active Development:** TailDesk is still under active development and not yet feature-complete. Prebuilt downloadable packages will be provided once core features stabilize—for now, please build from source.
+> **Active Development:** TailDesk is still under active development and not yet feature-complete. Test builds for Apple silicon are published as [GitHub pre-releases](https://github.com/tyuan511/TailDesk/releases). See the [bilingual release notes](docs/release/) or build from source below.
 
 TailDesk is a lightweight, ultra-low-latency remote desktop app built for Apple Silicon Macs connected over a LAN or [Tailscale](https://tailscale.com/). It is written entirely in **Swift 6.2**—combining a native SwiftUI Liquid Glass interface with **TailLink**, a custom UDP transport protocol designed specifically for interactive remote desktop workloads—delivering hardware-accelerated HEVC streaming, accurate 8/10-bit color, AAC-ELD stereo audio, bidirectional clipboard sync, and SHA-256 verified file transfers with no relay server and no external runtime dependencies.
 

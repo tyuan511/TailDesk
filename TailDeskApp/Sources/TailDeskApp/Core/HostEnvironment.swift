@@ -9,7 +9,9 @@ struct TailDeskError: Error, CustomStringConvertible {
 /// Pure-Swift local host environment, machine registry, Tailscale peer discovery,
 /// and `/health` probing helpers (replaces the legacy Rust `taildesk-core` FFI layer).
 enum HostEnvironment {
-    static let appVersion = "0.3.0"
+    static let appVersion = (Bundle.main.object(forInfoDictionaryKey: "TailDeskVersion") as? String)
+        ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+        ?? "0.0.0"
 
     private static var machinesURL: URL {
         let home = FileManager.default.homeDirectoryForCurrentUser

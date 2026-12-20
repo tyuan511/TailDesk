@@ -82,6 +82,7 @@ final class RemoteSession: Identifiable {
     var onLog: ((String) -> Void)?
     var onFileEvent: ((String, String) -> Void)?
     var onFileResumeReady: ((String, UInt64, UInt64) -> Void)?
+    var onDisconnectedByPeer: ((String) -> Void)?
     var onPinRequired: ((MachineRecord, String?) -> Void)?
     var onClosed: ((String) -> Void)?
     var onPersistDevicePrefs: ((MachineRecord) -> Void)?
@@ -112,6 +113,16 @@ final class RemoteSession: Identifiable {
         }
     }
 
+    private final class PeerByeState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var received = false
+
+        func reset() { lock.withLock { received = false } }
+        func mark() { lock.withLock { received = true } }
+        func isSet() -> Bool { lock.withLock { received } }
+    }
+
+    private let peerByeState = PeerByeState()
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
@@ -124,8 +135,7 @@ final class RemoteSession: Identifiable {
     private var userInitiatedDisconnect = false
     private let downloadDir: String
     private let deviceID: String
-    private var pendingSourcePaths: [String: String] = [:]
-    private var tempZipPaths: Set<String> = []
+
     private var candidateHosts: [String] = []
     private var candidateHostIndex: Int = 0
     private var lastMatchedSize: CGSize = .zero
@@ -211,6 +221,10 @@ final class RemoteSession: Identifiable {
             self?.connectedGamepads = names
         }
 
+        bridge.onPeerBye = { [weak self] in
+            self?.peerByeState.mark()
+        }
+
         bridge.onState = { [weak self] state, msg in
             Task { @MainActor in
                 guard let self, !self.isClosed else { return }
@@ -258,7 +272,11 @@ final class RemoteSession: Identifiable {
                     self.laserAnnotateMode = false
                     self.remoteCursorShape = .arrow
                     self.decoder.invalidate()
-                    if !self.userInitiatedDisconnect && !self.isClosed {
+                    if self.peerByeState.isSet() {
+                        self.disconnectReason = L10n.t("Host ended the session", "对方已断开连接")
+                        self.onDisconnectedByPeer?(self.machine.name)
+                        self.disconnect()
+                    } else if !self.userInitiatedDisconnect && !self.isClosed {
                         self.disconnectReason = msg.isEmpty ? L10n.t("Network connection interrupted", "网络连接已中断") : msg
                         self.scheduleReconnect()
                     }
@@ -376,6 +394,7 @@ final class RemoteSession: Identifiable {
             }
         } else {
             userInitiatedDisconnect = false
+            peerByeState.reset()
             isClosed = false
             remoteDisplays = []
             reconnectAttempt = 0
@@ -488,10 +507,12 @@ final class RemoteSession: Identifiable {
         if isRecording {
             stopRecording()
         }
-        if inputControlEnabled && !hostEnforcedViewOnly {
+        if inputControlEnabled && !hostEnforcedViewOnly && !peerByeState.isSet() {
             bridge.sendInput(.releaseAll)
         }
-        bridge.sendControlJSON("{\"type\":\"bye\"}")
+        if !peerByeState.isSet() {
+            bridge.sendControlJSON("{\"type\":\"bye\"}")
+        }
         decoder.invalidate()
         bridge.disconnect()
         remoteDisplays = []
@@ -1089,9 +1110,8 @@ final class RemoteSession: Identifiable {
         }
     }
 
-    func sendFileWithResume(path: String, offset: UInt64) {
-        pendingSourcePaths[URL(fileURLWithPath: path).lastPathComponent] = path
-        bridge.sendFile(path: path, resumeOffset: offset)
+    func retryFile(path: String, peer: String) -> Bool {
+        isConnected && !hostEnforcedViewOnly && bridge.sendFile(path: path, retryPeer: peer)
     }
 
     func toggleRelativeMouseMode() {
@@ -1145,56 +1165,18 @@ final class RemoteSession: Identifiable {
     }
 
     func sendFiles(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        if urls.count > 1 {
-            showToast(L10n.t("Sending \(urls.count) item(s)…", "正在发送 \(urls.count) 个项目…"))
+        guard isConnected, !hostEnforcedViewOnly else {
+            showToast(L10n.t("File transfer requires an active control session", "请在可控制的会话中发送文件"))
+            return
         }
-        for url in urls {
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-            if isDir.boolValue {
-                let folderName = url.lastPathComponent
-                showToast(L10n.t("Archiving folder \"\(folderName)\"…", "正在打包文件夹「\(folderName)」…"))
-                Task { @MainActor [weak self] in
-                    let zipURL = await Task.detached { () -> URL? in
-                        let out = FileManager.default.temporaryDirectory.appendingPathComponent("\(folderName)-\(UUID().uuidString.prefix(6)).zip")
-                        let proc = Process()
-                        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-                        proc.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", url.path, out.path]
-                        do {
-                            try proc.run()
-                            proc.waitUntilExit()
-                            return proc.terminationStatus == 0 ? out : nil
-                        } catch {
-                            return nil
-                        }
-                    }.value
-                    guard let self, let zipURL else { return }
-                    self.tempZipPaths.insert(zipURL.path)
-                    self.pendingSourcePaths[zipURL.lastPathComponent] = zipURL.path
-                    self.bridge.sendFile(path: zipURL.path)
-                }
-            } else {
-                pendingSourcePaths[url.lastPathComponent] = url.path
-                bridge.sendFile(path: url.path)
-                if urls.count == 1 {
-                    showToast(L10n.t("Sending \(url.lastPathComponent)…", "正在发送 \(url.lastPathComponent)…"))
-                }
-            }
+        let count = urls.filter { bridge.sendFile(path: $0.path) }.count
+        if count > 0 {
+            showToast(L10n.t("Sending \(count) item(s)…", "正在发送 \(count) 个项目…"))
         }
     }
 
-    func cancelFileTransfer(_ transferID: UInt64) {
-        bridge.cancelFile(transferID: transferID)
-    }
-
-    func sourcePathForPendingFile(named fileName: String) -> String? {
-        pendingSourcePaths[fileName]
-    }
-
-    func cleanupTempZipIfNeeded(path: String?) {
-        guard let path, tempZipPaths.remove(path) != nil else { return }
-        try? FileManager.default.removeItem(atPath: path)
+    func cancelFileTransfer(_ transferID: UInt64, receiving: Bool) {
+        bridge.cancelFile(transferID: transferID, receiving: receiving)
     }
 
     func updateDownloadDir(_ path: String) {
@@ -1262,10 +1244,15 @@ final class RemoteSession: Identifiable {
         case "privacy_state":
             if let en = obj["enabled"] as? Bool {
                 remotePrivacyActive = en
+                if obj["denied"] as? Bool == true { showToast(L10n.t("Host needs Accessibility permission", "被控端需要辅助功能权限")) }
             }
         case "host_input_lock_state":
             if let locked = obj["enabled"] as? Bool {
                 remoteInputLocked = locked
+                if obj["denied"] as? Bool == true {
+                    showToast(L10n.t("Host needs Accessibility permission", "被控端需要辅助功能权限"))
+                    return
+                }
                 showToast(locked
                     ? L10n.t("Host physical input locked", "被控端物理键鼠已锁定")
                     : L10n.t("Host physical input unlocked", "被控端物理键鼠已解锁"))
@@ -1326,6 +1313,10 @@ final class RemoteSession: Identifiable {
             }
         case "clipboard_text", "clipboard_begin", "clipboard_chunk", "clipboard_end":
             clipboardSync.handleControlMessage(type: type, obj: obj)
+        case "bye":
+            peerByeState.mark()
+            onDisconnectedByPeer?(machine.name)
+            disconnect()
         case "file_resume_ready":
             if let tid = (obj["transfer_id"] as? NSNumber)?.uint64Value,
                let offset = (obj["offset"] as? NSNumber)?.uint64Value,

@@ -20,6 +20,10 @@ struct SettingsView: View {
     var body: some View {
         let _ = AppLanguageObserver.shared.language
         VStack(alignment: .leading, spacing: 20) {
+            if state.supportsUpdates {
+                UpdateSettings(state: state, updater: state.updater)
+            }
+
             // 1. Video & Network
             SettingsGroup(title: L10n.t("Video & Network", "画面与网络")) {
                 SettingsRow(
@@ -434,29 +438,6 @@ struct SettingsView: View {
 
                 SettingsDivider()
 
-                SettingsRow(
-                    title: L10n.t("Software Updates", "软件更新"),
-                    subtitle: state.updateStatusMessage ?? L10n.t("Current version v\(HostEnvironment.appVersion)", "当前版本 v\(HostEnvironment.appVersion)")
-                ) {
-                    HStack(spacing: 8) {
-                        if let info = state.updateInfo, info.isUpdateAvailable {
-                            Button(L10n.t("Download v\(info.latestVersion)", "下载 v\(info.latestVersion)")) {
-                                NSWorkspace.shared.open(info.releaseURL)
-                            }
-                            .buttonStyle(.glassProminent)
-                            .controlSize(.small)
-                        }
-                        Button(state.isCheckingUpdate ? L10n.t("Checking…", "检查中…") : L10n.t("Check Now", "检查更新")) {
-                            state.checkForUpdates()
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.small)
-                        .disabled(state.isCheckingUpdate)
-                    }
-                }
-
-                SettingsDivider()
-
                 SettingsToggleRow(
                     title: L10n.t("Auto-Start Host on Launch", "启动时自动开启被控"),
                     subtitle: L10n.t("Listen for incoming connections when TailDesk opens", "打开 TailDesk 后自动监听远端连接"),
@@ -675,6 +656,111 @@ struct SettingsView: View {
             }
         }
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+private struct UpdateSettings: View {
+    let state: AppState
+    @Bindable var updater: SoftwareUpdater
+    @State private var showNotes = false
+    @State private var confirmRestart = false
+
+    private var status: String {
+        switch updater.phase {
+        case .idle: return L10n.t("Check for a newer version of TailDesk.", "检查是否有可用的新版本。")
+        case .checking: return L10n.t("Checking \(updater.source.title)…", "正在通过 \(updater.source.title) 检查…")
+        case .current: return L10n.t("No newer version on this source.", "当前更新源没有更新的版本。")
+        case .available: return L10n.t("A newer version is available.", "发现新版本。")
+        case .downloading: return L10n.t("Downloading…", "正在下载…")
+        case .verifying: return L10n.t("Verifying signature and notarization…", "正在验证签名与公证…")
+        case .ready: return updater.installOnQuit
+            ? L10n.t("Ready to install when you quit.", "已就绪，正常退出时安装。")
+            : L10n.t("Verified. Restart to install.", "验证通过，重启即可安装。")
+        case .installing: return L10n.t("Installing…", "正在安装…")
+        case .failed: return updater.error ?? L10n.t("Update failed.", "更新失败。")
+        }
+    }
+
+    var body: some View {
+        SettingsGroup(title: L10n.t("Software Updates", "软件更新"),
+                      footer: updater.lastCheck.map { L10n.t("Last checked: \($0.formatted())", "上次检查：\($0.formatted())") }) {
+            SettingsRow(title: L10n.t("Installed: v\(HostEnvironment.appVersion)", "当前版本：v\(HostEnvironment.appVersion)"), subtitle: status) {
+                if updater.busy {
+                    if updater.phase != .downloading { ProgressView().controlSize(.small) }
+                    if updater.phase != .installing {
+                        Button(L10n.t("Cancel", "取消")) { updater.cancel() }.buttonStyle(.glass)
+                    }
+                } else if !updater.canInstall {
+                    Button(L10n.t("Check Now", "检查更新")) { updater.check() }.buttonStyle(.glass)
+                }
+            }
+            if let item = updater.release {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("TailDesk v\(item.version.text)").font(.headline)
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        if updater.canInstall {
+                            Button(L10n.t("Install & Restart…", "安装并重启…")) { confirmRestart = true }
+                                .buttonStyle(.glassProminent)
+                                .disabled(!state.canInstallUpdate)
+                        } else if !updater.busy {
+                            Button(L10n.t("Download Update", "下载更新")) { updater.download() }
+                                .buttonStyle(.glassProminent)
+                        }
+                    }
+                    if updater.canInstall && !state.canInstallUpdate {
+                        Text(UpdateFailure.busy.localizedDescription).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if updater.phase == .downloading {
+                        HStack {
+                            ProgressView(value: updater.progress)
+                            Text(updater.progress.formatted(.percent.precision(.fractionLength(0))))
+                                .monospacedDigit().font(.caption)
+                        }
+                    }
+                    DisclosureGroup(L10n.t("Release Notes", "更新说明"), isExpanded: $showNotes) {
+                        ScrollView {
+                            Text(verbatim: item.notes).font(.callout).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(height: 160)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.bottom, 12)
+            }
+            SettingsDivider()
+            SettingsRow(title: L10n.t("Update Source", "更新源"),
+                        subtitle: L10n.t("Checks and downloads use only this source. No automatic fallback.", "检查、更新说明与下载仅使用所选来源，不自动切换。")) {
+                Picker(L10n.t("Update Source", "更新源"), selection: $updater.source) {
+                    ForEach(UpdateSource.allCases, id: \.self) { source in
+                        Text(source.title).tag(source)
+                    }
+                }.labelsHidden().frame(width: 164)
+            }
+            SettingsDivider()
+            SettingsToggleRow(title: L10n.t("Include Pre-releases", "接收测试版更新"),
+                              subtitle: L10n.t("Include Alpha, Beta and RC releases. Never downgrade.", "包括 Alpha、Beta 和 RC 版本，不会降级。"),
+                              isOn: $updater.includePreviews)
+            SettingsDivider()
+            SettingsToggleRow(title: L10n.t("Automatically Check for Updates", "自动检查更新"),
+                              subtitle: L10n.t("Check at launch and every 12 hours when due.", "启动时按需检查，之后每 12 小时检查一次。"),
+                              isOn: $updater.automaticChecks)
+            SettingsDivider()
+            SettingsToggleRow(title: L10n.t("Automatically Install Updates", "自动安装更新"),
+                              subtitle: L10n.t("Download in the background and install on quit if no sessions or transfers are active.", "后台下载，正常退出时若无活跃会话或传输则自动安装。"),
+                              isOn: $updater.installOnQuit)
+                .disabled(!updater.automaticChecks)
+        }
+        .alert(L10n.t("Restart TailDesk to install?", "安装更新并重启 TailDesk？"), isPresented: $confirmRestart) {
+            Button(L10n.t("Cancel", "取消"), role: .cancel) {}
+            Button(L10n.t("Install & Restart", "安装并重启")) {
+                if state.canInstallUpdate { updater.installAndRestart() }
+            }
+        } message: {
+            Text(L10n.t("The host service will briefly stop during restart.", "重启期间被控服务会短暂停止。"))
+        }
     }
 }
 

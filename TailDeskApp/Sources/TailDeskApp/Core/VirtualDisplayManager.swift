@@ -14,6 +14,7 @@ final class VirtualDisplayManager {
     private(set) var currentLogicalWidth: UInt32 = 0
     private(set) var currentLogicalHeight: UInt32 = 0
     private(set) var currentHiDPI: Bool = true
+    private(set) var currentRefreshRate: Double = 60.0
     private let queue = DispatchQueue(label: "com.taildesk.virtualdisplay", qos: .userInitiated)
 
     var isActive: Bool {
@@ -41,7 +42,7 @@ final class VirtualDisplayManager {
         let h = max(600, min(2400, logicalHeight)) & ~1
         let hz = max(30.0, min(120.0, refreshRate))
 
-        if isActive && currentLogicalWidth == w && currentLogicalHeight == h && currentHiDPI == hiDPI {
+        if isActive && currentLogicalWidth == w && currentLogicalHeight == h && currentHiDPI == hiDPI && abs(currentRefreshRate - hz) < 0.5 {
             return displayID
         }
 
@@ -52,6 +53,7 @@ final class VirtualDisplayManager {
                 currentLogicalWidth = w
                 currentLogicalHeight = h
                 currentHiDPI = hiDPI
+                currentRefreshRate = hz
                 return displayID
             }
         }
@@ -95,6 +97,7 @@ final class VirtualDisplayManager {
         self.currentLogicalWidth = w
         self.currentLogicalHeight = h
         self.currentHiDPI = hiDPI
+        self.currentRefreshRate = hz
         return did
     }
 

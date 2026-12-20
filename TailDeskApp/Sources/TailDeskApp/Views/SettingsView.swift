@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var state: AppState
     @State private var showAdvanced = false
+    @State private var showAddMacroSheet = false
 
     private var targetFpsSubtitle: String {
         if let disp = state.hostDisplays.first(where: { $0.id == state.hostActiveDisplayID }),
@@ -192,6 +193,42 @@ struct SettingsView: View {
                     subtitle: L10n.t("Open multiple remote Macs as native macOS window tabs instead of separate windows", "同时连接多台 Mac 时合并为原生标签页，减少桌面窗口杂乱"),
                     isOn: $state.preferTabbedWindows
                 )
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("Custom Shortcut Macros (\(state.customMacros.count))", "自定义快捷宏 (\(state.customMacros.count))"),
+                    subtitle: L10n.t("One-click shortcuts shown in the viewer menu", "在远程控制菜单中一键发送的自定义组合键")
+                ) {
+                    Button(L10n.t("Add Macro", "添加快捷宏")) {
+                        showAddMacroSheet = true
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                }
+
+                if !state.customMacros.isEmpty {
+                    ForEach(state.customMacros) { macro in
+                        SettingsDivider()
+                        HStack(spacing: 10) {
+                            Text(macro.displayCombo)
+                                .font(.caption.monospaced().weight(.semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            Text(macro.title)
+                                .font(.callout)
+                            Spacer()
+                            Button(L10n.t("Remove", "删除")) {
+                                state.removeCustomMacro(macro)
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+                }
             }
 
             // 3. Host Service & Pairing Security
@@ -440,6 +477,11 @@ struct SettingsView: View {
 
             // 5. Diagnostics & Logs
             diagnosticsGroup
+        }
+        .sheet(isPresented: $showAddMacroSheet) {
+            AddCustomMacroSheet { title, keyCode, modsRaw, combo in
+                state.addCustomMacro(title: title, keyCode: keyCode, modifiersRaw: modsRaw, displayCombo: combo)
+            }
         }
     }
 
@@ -732,5 +774,93 @@ private struct DiagnosticMetricTile: View {
             Color.primary.opacity(0.04),
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
+    }
+}
+
+private struct AddCustomMacroSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String = ""
+    @State private var selectedKeyIndex: Int = 0
+    @State private var useCommand: Bool = true
+    @State private var useShift: Bool = false
+    @State private var useOption: Bool = false
+    @State private var useControl: Bool = false
+
+    var onAdd: (String, UInt16, UInt, String) -> Void
+
+    private static let keyOptions: [(label: String, code: UInt16)] = [
+        ("A", 0), ("B", 11), ("C", 8), ("D", 2), ("E", 14), ("F", 3), ("G", 5),
+        ("H", 4), ("I", 34), ("J", 38), ("K", 40), ("L", 37), ("M", 46), ("N", 45),
+        ("O", 31), ("P", 35), ("Q", 12), ("R", 15), ("S", 1), ("T", 17), ("U", 32),
+        ("V", 9), ("W", 13), ("X", 7), ("Y", 16), ("Z", 6),
+        ("0", 29), ("1", 18), ("2", 19), ("3", 20), ("4", 21),
+        ("5", 23), ("6", 22), ("7", 26), ("8", 28), ("9", 25),
+        ("Space", 49), ("Tab", 48), ("Return", 36), ("Esc", 53), ("Delete", 51),
+        ("↑", 126), ("↓", 125), ("←", 123), ("→", 124),
+        ("F1", 122), ("F2", 120), ("F3", 99), ("F4", 118), ("F5", 96), ("F6", 97),
+        ("F7", 98), ("F8", 100), ("F9", 101), ("F10", 109), ("F11", 103), ("F12", 111),
+    ]
+
+    private var computedFlags: NSEvent.ModifierFlags {
+        var f: NSEvent.ModifierFlags = []
+        if useControl { f.insert(.control) }
+        if useOption { f.insert(.option) }
+        if useShift { f.insert(.shift) }
+        if useCommand { f.insert(.command) }
+        return f
+    }
+
+    private var computedCombo: String {
+        var parts: [String] = []
+        if useControl { parts.append("⌃") }
+        if useOption { parts.append("⌥") }
+        if useShift { parts.append("⇧") }
+        if useCommand { parts.append("⌘") }
+        let keyLabel = Self.keyOptions[selectedKeyIndex].label
+        return parts.joined() + (parts.isEmpty ? "" : " ") + keyLabel
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(L10n.t("Add Custom Shortcut Macro", "添加自定义快捷宏"))
+                .font(.title3.weight(.bold))
+
+            Form {
+                TextField(L10n.t("Name", "名称"), text: $title, prompt: Text(L10n.t("e.g. Lock & Hide", "例如 截图 / 终端")))
+                Picker(L10n.t("Key", "按键"), selection: $selectedKeyIndex) {
+                    ForEach(Array(Self.keyOptions.enumerated()), id: \.offset) { idx, item in
+                        Text(item.label).tag(idx)
+                    }
+                }
+                HStack(spacing: 12) {
+                    Toggle("⌘ Cmd", isOn: $useCommand)
+                    Toggle("⇧ Shift", isOn: $useShift)
+                    Toggle("⌥ Opt", isOn: $useOption)
+                    Toggle("⌃ Ctrl", isOn: $useControl)
+                }
+                .toggleStyle(.checkbox)
+
+                LabeledContent(L10n.t("Preview", "组合键预览")) {
+                    Text(computedCombo)
+                        .font(.callout.monospaced().weight(.semibold))
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button(L10n.t("Cancel", "取消")) { dismiss() }
+                    .buttonStyle(.glass)
+                Button(L10n.t("Add", "添加")) {
+                    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let key = Self.keyOptions[selectedKeyIndex]
+                    onAdd(trimmed.isEmpty ? computedCombo : trimmed, key.code, computedFlags.rawValue, computedCombo)
+                    dismiss()
+                }
+                .buttonStyle(.glassProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
     }
 }

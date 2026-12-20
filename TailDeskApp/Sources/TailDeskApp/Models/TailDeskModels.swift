@@ -359,9 +359,9 @@ enum VirtualDisplayPreset: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .matchLocal: L10n.t("Match Local Screen (Auto)", "自动匹配本机屏幕比例")
-        case .fhd1080: "1920×1080 (16:9 FHD)"
-        case .qhd1440: "2560×1440 (16:9 HiDPI)"
-        case .retina1600: "2560×1600 (16:10 HiDPI)"
+        case .fhd1080: "1920×1080 (16:9 1x)"
+        case .qhd1440: "2560×1440 (16:9 1x)"
+        case .retina1600: "1920×1200 HiDPI (16:10 Retina)"
         case .uhd4k: "3840×2160 (4K HiDPI)"
         }
     }
@@ -370,9 +370,9 @@ enum VirtualDisplayPreset: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .matchLocal: nil
         case .fhd1080: (1920, 1080, false)
-        case .qhd1440: (2560, 1440, true)
-        case .retina1600: (2560, 1600, true)
-        case .uhd4k: (1920, 1080, true) // 1920x1080 logical @2x = 3840x2160 native pixels
+        case .qhd1440: (2560, 1440, false)
+        case .retina1600: (1920, 1200, true) // 1920x1200 logical @2x = 3840x2400 Retina
+        case .uhd4k: (1920, 1080, true)      // 1920x1080 logical @2x = 3840x2160 4K HiDPI
         }
     }
 }
@@ -486,6 +486,7 @@ struct FileTransferItem: Identifiable, Sendable {
     var savedPath: String?
     var error: String?
     var sourcePath: String? = nil
+    var confirmedResumeOffset: UInt64 = 0
 
     var progress: Double {
         guard totalBytes > 0 else { return completed ? 1.0 : 0.0 }

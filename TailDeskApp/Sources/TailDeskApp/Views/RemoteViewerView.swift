@@ -197,6 +197,9 @@ struct RemoteViewerView: View {
                 session.setViewerIdle(!visible)
             }
         }
+        .onChange(of: session.preferTabbedWindows) { _, preferTabs in
+            hostedWindow?.tabbingMode = preferTabs ? .preferred : .disallowed
+        }
         .onChange(of: session.codecStatus.width) { _, newW in
             if newW > 0 {
                 applyInitialWindowSizeIfReady(for: hostedWindow)

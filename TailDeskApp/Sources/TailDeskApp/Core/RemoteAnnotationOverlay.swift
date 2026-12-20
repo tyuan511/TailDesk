@@ -130,8 +130,14 @@ private final class AnnotationCanvasView: NSView {
         needsDisplay = true
     }
 
+    private static let maxStrokes = 48
+    private static let maxPointsPerStroke = 400
+
     func beginStroke(normalized pt: CGPoint) {
         let now = ProcessInfo.processInfo.systemUptime
+        if strokes.count >= Self.maxStrokes {
+            strokes.removeFirst(strokes.count - Self.maxStrokes + 1)
+        }
         strokes.append(Stroke(points: [pt], lastTouched: now, finished: false))
         laserPoint = pt
         laserUpdatedAt = now
@@ -141,11 +147,13 @@ private final class AnnotationCanvasView: NSView {
     func appendStroke(normalized pt: CGPoint) {
         let now = ProcessInfo.processInfo.systemUptime
         if strokes.isEmpty || strokes.last?.finished == true {
-            strokes.append(Stroke(points: [pt], lastTouched: now, finished: false))
-        } else {
-            strokes[strokes.count - 1].points.append(pt)
-            strokes[strokes.count - 1].lastTouched = now
+            beginStroke(normalized: pt)
+            return
         }
+        if strokes[strokes.count - 1].points.count < Self.maxPointsPerStroke {
+            strokes[strokes.count - 1].points.append(pt)
+        }
+        strokes[strokes.count - 1].lastTouched = now
         laserPoint = pt
         laserUpdatedAt = now
         needsDisplay = true
@@ -161,7 +169,13 @@ private final class AnnotationCanvasView: NSView {
 
     func pruneAndNeedsDisplay() -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
-        strokes.removeAll { $0.finished && (now - $0.lastTouched) > 2.8 }
+        strokes.removeAll { s in
+            if s.finished {
+                return (now - s.lastTouched) > 2.8
+            }
+            // Also expire unfinished strokes if client lost focus/connection mid-drag.
+            return (now - s.lastTouched) > 6.0
+        }
         if let _ = laserPoint, (now - laserUpdatedAt) > 1.2 {
             laserPoint = nil
         }

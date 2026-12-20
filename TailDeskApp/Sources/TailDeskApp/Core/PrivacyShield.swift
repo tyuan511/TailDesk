@@ -106,10 +106,12 @@ final class PrivacyShield {
         let flags: CGEventFlags = [.maskControl, .maskCommand]
         if let down = CGEvent(keyboardEventSource: nil, virtualKey: 12 /* Q */, keyDown: true) {
             down.flags = flags
+            down.setIntegerValueField(.eventSourceUserData, value: kTailDeskInjectedEventTag)
             down.post(tap: .cghidEventTap)
         }
         if let up = CGEvent(keyboardEventSource: nil, virtualKey: 12 /* Q */, keyDown: false) {
             up.flags = flags
+            up.setIntegerValueField(.eventSourceUserData, value: kTailDeskInjectedEventTag)
             up.post(tap: .cghidEventTap)
         }
     }

@@ -48,9 +48,27 @@ enum RemoteFileBrowserHost {
         }
 
         let resolved: URL
-        if allowNonExistentLeaf && !FileManager.default.fileExists(atPath: candidate.path) {
-            let parentResolved = candidate.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-            resolved = parentResolved.appendingPathComponent(candidate.lastPathComponent).standardizedFileURL
+        let fm = FileManager.default
+        if allowNonExistentLeaf && !fm.fileExists(atPath: candidate.path) {
+            // Walk up to the deepest existing ancestor so nested symlinks (e.g. ~/link/a/b) are fully canonicalized.
+            var cursor = candidate
+            var suffix: [String] = []
+            while !fm.fileExists(atPath: cursor.path) && cursor.path != "/" {
+                let comp = cursor.lastPathComponent
+                if comp == ".." || comp.isEmpty {
+                    return .failure(TailDeskError(message: L10n.t("Invalid path component", "路径包含非法组件")))
+                }
+                suffix.append(comp)
+                cursor = cursor.deletingLastPathComponent()
+            }
+            var canon = cursor.resolvingSymlinksInPath().standardizedFileURL
+            guard isInside(canon, root: root), !isBlocked(canon) else {
+                return .failure(TailDeskError(message: L10n.t("Access denied: protected or out-of-bounds ancestor directory", "拒绝访问：父目录超出主目录或受保护")))
+            }
+            for comp in suffix.reversed() {
+                canon = canon.appendingPathComponent(comp)
+            }
+            resolved = canon.standardizedFileURL
         } else {
             resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
         }

@@ -36,7 +36,13 @@ final class GamepadBridge {
     private var timer: Timer?
     private var pressedKeys: Set<UInt16> = []
     private var pressedMouse: Set<Int> = []
-    private var observers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+
+    deinit {
+        for obs in observers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     var connectedControllerNames: [String] {
         GCController.controllers().map { $0.vendorName ?? L10n.t("Game Controller", "游戏手柄") }
@@ -171,10 +177,10 @@ final class GamepadBridge {
     private func syncMouse(_ button: Int, pressed: Bool) {
         if pressed && !pressedMouse.contains(button) {
             pressedMouse.insert(button)
-            onInputEvent?(.mouseDown(button: button, x: 0.5, y: 0.5, clickCount: 1))
+            onInputEvent?(.mouseDown(button: button, x: 0, y: 0, clickCount: 1, relative: true))
         } else if !pressed && pressedMouse.contains(button) {
             pressedMouse.remove(button)
-            onInputEvent?(.mouseUp(button: button, x: 0.5, y: 0.5, clickCount: 1))
+            onInputEvent?(.mouseUp(button: button, x: 0, y: 0, clickCount: 1, relative: true))
         }
     }
 
@@ -184,7 +190,7 @@ final class GamepadBridge {
         }
         pressedKeys.removeAll()
         for btn in pressedMouse {
-            onInputEvent?(.mouseUp(button: btn, x: 0.5, y: 0.5, clickCount: 1))
+            onInputEvent?(.mouseUp(button: btn, x: 0, y: 0, clickCount: 1, relative: true))
         }
         pressedMouse.removeAll()
     }

@@ -42,7 +42,9 @@ final class RemoteSession: Identifiable {
     var videoScaleMode: VideoScaleMode = .fit
     var sharpnessLevel: SharpnessLevel = .auto
     var modifierRemap: ModifierRemapMode = .none
-    var mouseSensitivity: Double = 1.0
+    var mouseSensitivity: Double = 1.0 {
+        didSet { gamepadBridge.sensitivity = mouseSensitivity }
+    }
     var preferTabbedWindows: Bool = false
     var customMacros: [CustomShortcutMacro] = CustomShortcutMacro.defaults
     var gamepadEnabled: Bool = false
@@ -79,10 +81,10 @@ final class RemoteSession: Identifiable {
 
     var onLog: ((String) -> Void)?
     var onFileEvent: ((String, String) -> Void)?
+    var onFileResumeReady: ((String, UInt64, UInt64) -> Void)?
     var onPinRequired: ((MachineRecord, String?) -> Void)?
     var onClosed: ((String) -> Void)?
     var onPersistDevicePrefs: ((MachineRecord) -> Void)?
-    var onOpenDisplayInNewWindow: ((MachineRecord, UInt32) -> Void)?
     var onThumbnailUpdated: (() -> Void)?
 
     private let bridge = TailDeskTransport()
@@ -1324,6 +1326,12 @@ final class RemoteSession: Identifiable {
             }
         case "clipboard_text", "clipboard_begin", "clipboard_chunk", "clipboard_end":
             clipboardSync.handleControlMessage(type: type, obj: obj)
+        case "file_resume_ready":
+            if let tid = (obj["transfer_id"] as? NSNumber)?.uint64Value,
+               let offset = (obj["offset"] as? NSNumber)?.uint64Value,
+               offset > 0 {
+                onFileResumeReady?(id, tid, offset)
+            }
         default:
             break
         }

@@ -595,7 +595,7 @@ struct MainContentView: View {
                                         HStack(spacing: 8) {
                                             Text(err).font(.caption).foregroundStyle(.red)
                                             if item.direction == "send", item.sourcePath != nil {
-                                                let canResume = item.transferredBytes > 0 && item.transferredBytes < item.totalBytes
+                                                let canResume = item.confirmedResumeOffset > 0 && item.confirmedResumeOffset < item.totalBytes
                                                 Button(canResume ? L10n.t("Resume", "断点续传") : L10n.t("Retry", "重试")) {
                                                     state.retryFileTransfer(item)
                                                 }

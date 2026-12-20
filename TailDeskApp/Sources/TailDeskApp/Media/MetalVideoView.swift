@@ -289,6 +289,7 @@ final class MetalRemoteCanvasView: NSView {
     private let videoSizeLock = NSLock()
     private var trackingArea: NSTrackingArea?
     private var lastMoveSentAt: CFTimeInterval = 0
+    private var lastLaserSentAt: CFTimeInterval = 0
     private var pendingMove: (x: Double, y: Double, dragButton: Int?)?
     nonisolated(unsafe) private var pendingMoveTask: DispatchWorkItem?
     private var scrollAccumX: Double = 0
@@ -950,7 +951,9 @@ final class MetalRemoteCanvasView: NSView {
     override func mouseMoved(with event: NSEvent) {
         updateTopEdgeHover(with: event)
         if laserAnnotateMode {
-            if let (x, y) = normalizedPoint(for: event) {
+            let now = CACurrentMediaTime()
+            if now - lastLaserSentAt >= 0.016, let (x, y) = normalizedPoint(for: event) {
+                lastLaserSentAt = now
                 onLaserAnnotate?("laser", x, y)
             }
             return
@@ -973,7 +976,9 @@ final class MetalRemoteCanvasView: NSView {
     private func sendDrag(button: Int, with event: NSEvent) {
         updateTopEdgeHover(with: event)
         if laserAnnotateMode && button == 0 {
-            if let (x, y) = normalizedPoint(for: event, clamp: true) {
+            let now = CACurrentMediaTime()
+            if now - lastLaserSentAt >= 0.016, let (x, y) = normalizedPoint(for: event, clamp: true) {
+                lastLaserSentAt = now
                 onLaserAnnotate?("draw", x, y)
             }
             return

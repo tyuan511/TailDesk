@@ -272,14 +272,33 @@ private final class TLIncomingFile {
         }
     }
 
-    func abortAndCleanup(keepPartial: Bool = false) {
+    @discardableResult
+    func abortAndCleanup(keepPartial: Bool = false) -> UInt64 {
         if let h = handle {
             handle = nil
+            try? h.synchronize()
             try? h.close()
         }
-        if !keepPartial {
-            try? FileManager.default.removeItem(at: tempURL)
+        let fm = FileManager.default
+        if keepPartial && receivedBytes > 0 && writeError == nil {
+            let safeSha = expectedSHA256.filter { $0.isHexDigit }
+            if !safeSha.isEmpty {
+                let canonical = tempURL.deletingLastPathComponent().appendingPathComponent("\(safeSha.prefix(32)).part")
+                if canonical != tempURL {
+                    try? fm.removeItem(at: canonical)
+                    do {
+                        try fm.moveItem(at: tempURL, to: canonical)
+                        return receivedBytes
+                    } catch {
+                        try? fm.removeItem(at: tempURL)
+                        return 0
+                    }
+                }
+                return receivedBytes
+            }
         }
+        try? fm.removeItem(at: tempURL)
+        return 0
     }
 
     static func sanitizeFileName(_ raw: String, fallbackID: UInt64) -> String {
@@ -4088,15 +4107,26 @@ final class TailLinkEngine: @unchecked Sendable {
             let gen = activeFileGen
             fileIOQueue.async { [weak self] in
                 guard let self, self.fileIOGen == gen, let f = self.incomingFiles.removeValue(forKey: tid) else { return }
-                f.abortAndCleanup(keepPartial: f.receivedBytes > 0)
+                let savedOffset = f.abortAndCleanup(keepPartial: f.receivedBytes > 0)
+                if savedOffset > 0,
+                   let ackData = try? JSONSerialization.data(withJSONObject: [
+                       "type": "file_resume_ready",
+                       "transfer_id": tid,
+                       "offset": savedOffset,
+                   ]),
+                   let ackJSON = String(data: ackData, encoding: .utf8) {
+                    self.sendControlJSON(ackJSON)
+                }
                 self.emitFileEvent([
                     "type": "failed",
                     "transfer_id": tid,
                     "direction": "receive",
                     "file_name": f.fileName,
-                    "transferred_bytes": f.receivedBytes,
+                    "transferred_bytes": savedOffset,
                     "total_bytes": f.totalBytes,
-                    "error": L10n.t("Cancelled (resumable)", "已取消（支持断点续传）"),
+                    "error": savedOffset > 0
+                        ? L10n.t("Cancelled (resumable)", "已取消（支持断点续传）")
+                        : L10n.t("Cancelled", "已取消"),
                 ])
             }
         default:

@@ -216,6 +216,7 @@ final class AppState {
     private var pendingApprovalReply: (@Sendable (String) -> Void)?
     private let inputDecoder = JSONDecoder()
     private var pendingSourcePaths: [String: String] = [:]
+    private var pendingResumeOffsets: [String: UInt64] = [:]
     private var tempZipPaths: Set<String> = []
     private var captureTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -600,6 +601,8 @@ final class AppState {
                         self.hostSessionViewOnly = (self.hostAccessPolicy == .viewOnly)
                         self.injector.releaseAll()
                         self.captureTask?.cancel()
+                        self.matchResolutionTask?.cancel()
+                        self.matchResolutionTask = nil
                         self.resetDynamicScale()
                         if self.virtualDisplay.isActive {
                             self.virtualDisplay.destroy()
@@ -1751,15 +1754,14 @@ final class AppState {
         session.onFileEvent = { [weak self] sid, json in
             self?.handleFileEventJSON(json, sessionID: sid, peerName: machine.name)
         }
+        session.onFileResumeReady = { [weak self] sid, tid, offset in
+            self?.recordConfirmedResumeOffset(sessionID: sid, transferID: tid, offset: offset)
+        }
         session.onPersistDevicePrefs = { [weak self] updated in
             self?.persistPerDevicePreferences(updated)
         }
         session.onThumbnailUpdated = { [weak self] in
             self?.thumbnailRevision += 1
-        }
-        session.onOpenDisplayInNewWindow = { [weak session] _, dispID in
-            // Host transport currently serves one display stream per client identity; switch display cleanly in-place.
-            session?.selectRemoteDisplay(dispID)
         }
         session.onClosed = { [weak self] closedID in
             guard let self else { return }
@@ -2142,18 +2144,30 @@ final class AppState {
             errorBanner = L10n.t("Original file not found. Please drag and drop again.", "找不到原文件，请重新拖拽发送")
             return
         }
+        let resumeOffset = (item.confirmedResumeOffset > 0 && item.confirmedResumeOffset < item.totalBytes)
+            ? item.confirmedResumeOffset
+            : 0
         if let sid = item.sessionID {
             guard let session = sessions[sid], session.isConnected else {
                 errorBanner = L10n.t("Target session is disconnected. Reconnect before retrying.", "目标会话已断开，请先重新连接后再重试传输。")
                 return
             }
-            session.sendFiles([URL(fileURLWithPath: src)])
+            if resumeOffset > 0 {
+                session.sendFileWithResume(path: src, offset: resumeOffset)
+            } else {
+                session.sendFiles([URL(fileURLWithPath: src)])
+            }
         } else {
             guard isHostRoleActive && sessionState == "connected" else {
                 errorBanner = L10n.t("No active host connection to retry file transfer.", "当前没有活跃的被控连接，无法重试传输。")
                 return
             }
-            sendFiles([URL(fileURLWithPath: src)])
+            if resumeOffset > 0 {
+                pendingSourcePaths[URL(fileURLWithPath: src).lastPathComponent] = src
+                bridge.sendFile(path: src, resumeOffset: resumeOffset)
+            } else {
+                sendFiles([URL(fileURLWithPath: src)])
+            }
         }
     }
 
@@ -2306,13 +2320,28 @@ final class AppState {
                 case "wake_display":
                     powerAssertions.wakeDisplay()
                 case "lock":
+                    if hostInputLocked {
+                        hostInputBlocker.stop()
+                        hostInputLocked = false
+                        syncHostControlBar()
+                    }
                     PrivacyShield.lockHostScreen()
                 case "sleep":
+                    if hostInputLocked {
+                        hostInputBlocker.stop()
+                        hostInputLocked = false
+                        syncHostControlBar()
+                    }
                     let proc = Process()
                     proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
                     proc.arguments = ["sleepnow"]
                     try? proc.run()
                 case "restart":
+                    if hostInputLocked {
+                        hostInputBlocker.stop()
+                        hostInputLocked = false
+                        syncHostControlBar()
+                    }
                     let proc = Process()
                     proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
                     proc.arguments = ["-e", "tell application \"System Events\" to restart"]
@@ -2410,8 +2439,22 @@ final class AppState {
         case "clipboard_text", "clipboard_begin", "clipboard_chunk", "clipboard_end":
             if isHostRoleActive && hostSessionViewOnly { return }
             clipboardSync.handleControlMessage(type: type, obj: obj)
+        case "file_resume_ready":
+            if let tid = (obj["transfer_id"] as? NSNumber)?.uint64Value,
+               let offset = (obj["offset"] as? NSNumber)?.uint64Value,
+               offset > 0 {
+                recordConfirmedResumeOffset(sessionID: nil, transferID: tid, offset: offset)
+            }
         default:
             break
+        }
+    }
+
+    private func recordConfirmedResumeOffset(sessionID: String?, transferID: UInt64, offset: UInt64) {
+        let itemID = "\(sessionID ?? "host"):\(transferID)"
+        pendingResumeOffsets[itemID] = offset
+        if let idx = transfers.firstIndex(where: { $0.id == itemID }) {
+            transfers[idx].confirmedResumeOffset = offset
         }
     }
 
@@ -2455,12 +2498,13 @@ final class AppState {
             let saved = obj["saved_path"] as? String
             let err = (obj["error"] as? String) ?? (type == "failed" ? L10n.t("Transfer failed", "传输失败") : nil)
             let transferred = err == nil ? total : (existingItem?.transferredBytes ?? 0)
+            let resumeOffset = err == nil ? 0 : (pendingResumeOffsets.removeValue(forKey: itemID) ?? existingItem?.confirmedResumeOffset ?? 0)
             let item = FileTransferItem(
                 id: itemID, transferID: tid, sessionID: sessionID, peerName: peerName ?? existingItem?.peerName,
                 direction: dir, fileName: name,
                 transferredBytes: transferred, totalBytes: total, speedMbps: 0,
                 completed: true, verified: err == nil && verified, savedPath: saved, error: err,
-                sourcePath: existingSource
+                sourcePath: existingSource, confirmedResumeOffset: resumeOffset
             )
             if let idx = transfers.firstIndex(where: { $0.id == itemID }) {
                 transfers[idx] = item

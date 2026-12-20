@@ -454,6 +454,14 @@ struct SettingsView: View {
                         set: { state.setLaunchAtLogin($0) }
                     )
                 )
+
+                SettingsDivider()
+
+                SettingsToggleRow(
+                    title: L10n.t("Show in Dock", "在 Dock 中显示图标"),
+                    subtitle: L10n.t("Turn off to hide the Dock icon and keep TailDesk in the menu bar", "关闭后隐藏 Dock 栏图标，仅在菜单栏运行"),
+                    isOn: $state.showDockIcon
+                )
             }
 
             // 5. Diagnostics & Logs

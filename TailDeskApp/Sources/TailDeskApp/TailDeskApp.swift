@@ -11,6 +11,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        state.applyDockIconPolicy()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // Keep app & host service alive in the MenuBarExtra when the main window is closed.
         false
@@ -202,6 +206,7 @@ private struct TailDeskMenuBarContent: View {
                 set: { state.setLaunchAtLogin($0) }
             )
         )
+        Toggle(L10n.t("Show in Dock", "在 Dock 中显示图标"), isOn: $state.showDockIcon)
 
         Divider()
 

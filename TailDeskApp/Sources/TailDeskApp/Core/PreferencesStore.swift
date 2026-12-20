@@ -23,6 +23,7 @@ struct AppPreferences: Codable, Sendable {
     var confirmSessionTakeover: Bool = true
     var sharpnessLevel: SharpnessLevel = .auto
     var preferTabbedWindows: Bool = false
+    var showDockIcon: Bool = true
     var modifierRemap: ModifierRemapMode = .none
     var customMacros: [CustomShortcutMacro] = CustomShortcutMacro.defaults
 
@@ -34,7 +35,7 @@ struct AppPreferences: Codable, Sendable {
         case qualityConfig
         case downloadDir, hostAccessPolicy, headlessVirtualDisplay
         case showHostControlBar, confirmSessionTakeover
-        case sharpnessLevel, preferTabbedWindows, modifierRemap, customMacros
+        case sharpnessLevel, preferTabbedWindows, showDockIcon, modifierRemap, customMacros
     }
 
     init(
@@ -58,6 +59,7 @@ struct AppPreferences: Codable, Sendable {
         confirmSessionTakeover: Bool = true,
         sharpnessLevel: SharpnessLevel = .auto,
         preferTabbedWindows: Bool = false,
+        showDockIcon: Bool = true,
         modifierRemap: ModifierRemapMode = .none,
         customMacros: [CustomShortcutMacro] = CustomShortcutMacro.defaults
     ) {
@@ -81,6 +83,7 @@ struct AppPreferences: Codable, Sendable {
         self.confirmSessionTakeover = confirmSessionTakeover
         self.sharpnessLevel = sharpnessLevel
         self.preferTabbedWindows = preferTabbedWindows
+        self.showDockIcon = showDockIcon
         self.modifierRemap = modifierRemap
         self.customMacros = customMacros
     }
@@ -115,6 +118,7 @@ struct AppPreferences: Codable, Sendable {
         confirmSessionTakeover = value(Bool.self, .confirmSessionTakeover, true)
         sharpnessLevel = value(SharpnessLevel.self, .sharpnessLevel, .auto)
         preferTabbedWindows = value(Bool.self, .preferTabbedWindows, false)
+        showDockIcon = value(Bool.self, .showDockIcon, true)
         modifierRemap = value(ModifierRemapMode.self, .modifierRemap, .none)
         customMacros = value([CustomShortcutMacro].self, .customMacros, CustomShortcutMacro.defaults)
     }

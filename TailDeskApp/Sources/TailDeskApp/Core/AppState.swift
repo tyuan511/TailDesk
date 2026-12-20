@@ -74,6 +74,13 @@ final class AppState {
             for s in sessions.values { s.preferTabbedWindows = preferTabbedWindows }
         }
     }
+    var showDockIcon: Bool = true {
+        didSet {
+            savePreferences()
+            guard !isRestoringPreferences else { return }
+            applyDockIconPolicy()
+        }
+    }
     var modifierRemap: ModifierRemapMode = .none {
         didSet {
             savePreferences()
@@ -363,6 +370,7 @@ final class AppState {
         confirmSessionTakeover = prefs.confirmSessionTakeover
         sharpnessLevel = prefs.sharpnessLevel
         preferTabbedWindows = prefs.preferTabbedWindows
+        showDockIcon = prefs.showDockIcon
         modifierRemap = prefs.modifierRemap
         customMacros = prefs.customMacros
         language = prefs.language
@@ -436,6 +444,7 @@ final class AppState {
             confirmSessionTakeover: confirmSessionTakeover,
             sharpnessLevel: sharpnessLevel,
             preferTabbedWindows: preferTabbedWindows,
+            showDockIcon: showDockIcon,
             modifierRemap: modifierRemap,
             customMacros: customMacros
         ))
@@ -445,6 +454,19 @@ final class AppState {
         let preventSys = preventSleepWhileHosting && isHosting
         let preventDisp = preventSleepWhileHosting && isHosting && sessionState == "connected"
         powerAssertions.update(preventSystem: preventSys, preventDisplay: preventDisp)
+    }
+
+    func applyDockIconPolicy() {
+        guard devHostPort == nil, benchScene == nil, benchConnectTarget == nil else { return }
+        let target: NSApplication.ActivationPolicy = showDockIcon ? .regular : .accessory
+        guard let app = NSApp, app.activationPolicy() != target else { return }
+        let activeKeyWindow = app.keyWindow
+        let wasActive = app.isActive
+        app.setActivationPolicy(target)
+        if wasActive {
+            app.activate(ignoringOtherApps: true)
+            activeKeyWindow?.makeKeyAndOrderFront(nil)
+        }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {

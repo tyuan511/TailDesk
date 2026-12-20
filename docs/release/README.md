@@ -33,6 +33,12 @@ gh run list --workflow release.yml
 - `vX.Y.Z` → 正式版。不要重写已发布标签。
 - 仅支持 macOS 26+ 的 Apple 芯片 Mac。发布附件为公证并装订票据的应用 ZIP 和同名 `.sha256`。解压后验证：`xcrun stapler validate TailDesk.app`、`spctl -a -t exec -vv TailDesk.app`。
 
+## 云签名权限不足时 / Locally notarized builds
+
+If Apple denies cloud signing, leave the original annotated version tag in place. Only use a build from that exact source. Sign locally with Developer ID, notarize, staple, verify Gatekeeper and run `scripts/test-updater.sh "$zip" "$version"`. Upload the ZIP and its matching `.zip.sha256` to a **draft** on the existing version tag, using the same reviewed notes and preview flags. Never upload signing keys.
+
+After checking the draft and obtaining release approval, push a separate annotated build tag `vVERSION+notarized.SHA256` on main (replace SHA256 with the full lowercase ZIP digest). This tag is a verification request, not a new app version. The workflow checks the source, notes and digest, validates the exact archive on macOS, signs the metadata in the release environment, then publishes only the matching draft and updates the feed. A failed public-feed step must be retried from the existing publish job, not a new build.
+
 ## 应用内更新 / In-app updates
 
 Bundle ID: `dev.fastvibe.taildesk`. Older local builds with a different ID require manual installation and may require new macOS permissions.

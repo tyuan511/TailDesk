@@ -760,59 +760,64 @@ private struct DeviceCard: View {
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                 )
 
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 7) {
-                            StatusDot(active: entry.isOnline, color: .green)
-                            Text(entry.name)
-                                .font(.headline)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .center, spacing: 7) {
+                        StatusDot(active: entry.isOnline, color: .green)
+                        Text(entry.name)
+                            .font(.headline)
+                            .lineLimit(1)
+                        if !entry.machine.group.isEmpty {
+                            Text(entry.machine.group)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                            if !entry.machine.group.isEmpty {
-                                Text(entry.machine.group)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                        Spacer(minLength: 4)
+                        HStack(alignment: .center, spacing: 4) {
+                            Button(action: onToggleFavorite) {
+                                HugeIconView(entry.machine.isFavorite ? .starFilled : .star, size: 14)
+                                    .foregroundStyle(entry.machine.isFavorite ? .yellow : .secondary)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(entry.machine.isFavorite ? L10n.t("Remove Favorite", "取消收藏") : L10n.t("Favorite", "置顶收藏"))
+
+                            if let rtt = entry.rttMs, entry.isOnline {
+                                Text(String(format: "%.0f ms", rtt))
+                                    .font(.caption2.monospacedDigit().weight(.medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.green.opacity(0.18), in: Capsule())
+                            } else if !entry.isOnline {
+                                Text(L10n.t("Offline", "离线"))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
-                        .frame(minHeight: 20, alignment: .leading)
-                        HStack(spacing: 5) {
-                            Text("\(entry.host) · \(L10n.sourceLabel(for: entry.source))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            if !entry.machine.alternateHosts.isEmpty {
-                                Text("+\(entry.machine.alternateHosts.count)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.cyan)
-                                    .help(L10n.t("Failover routes: \(entry.machine.alternateHosts.joined(separator: ", "))", "备用故障切换路径：\(entry.machine.alternateHosts.joined(separator: ", "))"))
-                            }
-                        }
-                        .frame(minHeight: 16, alignment: .leading)
                     }
-                    Spacer()
-                    Button(action: onToggleFavorite) {
-                        HugeIconView(entry.machine.isFavorite ? .starFilled : .star, size: 14)
-                            .foregroundStyle(entry.machine.isFavorite ? .yellow : .secondary)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(entry.machine.isFavorite ? L10n.t("Remove Favorite", "取消收藏") : L10n.t("Favorite", "置顶收藏"))
+                    .frame(height: 24)
 
-                    if let rtt = entry.rttMs, entry.isOnline {
-                        Text(String(format: "%.0f ms", rtt))
-                            .font(.caption2.monospacedDigit().weight(.medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(.green.opacity(0.18), in: Capsule())
-                    } else if !entry.isOnline {
-                        Text(L10n.t("Offline", "离线"))
-                            .font(.caption2)
+                    HStack(spacing: 5) {
+                        Text("\(entry.host) · \(L10n.sourceLabel(for: entry.source))")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if !entry.machine.alternateHosts.isEmpty {
+                            Text("+\(entry.machine.alternateHosts.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.cyan)
+                                .help(L10n.t("Failover routes: \(entry.machine.alternateHosts.joined(separator: ", "))", "备用故障切换路径：\(entry.machine.alternateHosts.joined(separator: ", "))"))
+                        }
                     }
+                    .frame(height: 16, alignment: .leading)
                 }
 
                 HStack(spacing: 8) {

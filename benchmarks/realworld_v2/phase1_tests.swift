@@ -678,6 +678,14 @@ struct Phase1Tests {
         }
         defer { host.stopHost() }
 
+        // 0. Direct POSIX GET /health must succeed (bypasses ATS & system HTTP proxy) and report udp_port.
+        guard case .success(let (healthData, healthCode)) = TailLinkSignalingClient.getRaw(host: "127.0.0.1", port: tcpPort, path: "/health") else {
+            fatalError("GET /health failed")
+        }
+        precondition(healthCode == 200, "expected HTTP 200 from /health, got \(healthCode)")
+        let healthObj = (try? JSONSerialization.jsonObject(with: healthData) as? [String: Any]) ?? [:]
+        precondition((healthObj["ok"] as? Bool) == true && (healthObj["udp_port"] as? Int) == Int(fixedUDPPort), "unexpected /health payload: \(healthObj)")
+
         let rxLock = NSLock()
         var receivedMessages: [String] = []
         host.onControlJSON = { msg in

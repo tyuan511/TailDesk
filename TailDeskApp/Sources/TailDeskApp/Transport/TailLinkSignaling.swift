@@ -576,17 +576,22 @@ struct TailLinkSignalingEndpoint: Sendable {
 }
 
 enum TailLinkSignalingClient {
-    /// Direct POSIX TCP HTTP/1.1 POST with `TCP_NODELAY` and `AI_NUMERICHOST` fast path.
-    /// Avoids cold `URLSession.shared` CFNetwork/XPC bootstrap overhead (~50-80ms on first connect).
-    private static func postJSON<Req: Encodable, Resp: Decodable>(
+    /// Direct POSIX TCP HTTP/1.1 request with `TCP_NODELAY` and `AI_NUMERICHOST` fast path.
+    /// Avoids `URLSession` ATS blocks on non-LAN HTTP (e.g. Tailscale 100.64.0.0/10), system HTTP proxy
+    /// interference, and cold CFNetwork/XPC bootstrap overhead (~50-80ms).
+    private static func requestHTTP(
+        method: String,
         host: String,
         port: UInt16,
         path: String,
-        request: Req,
-        timeout: TimeInterval = 5.0
-    ) -> Result<(Resp, Int, TailLinkSignalingEndpoint), TailDeskError> {
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty, let bodyData = try? JSONEncoder().encode(request) else {
+        body: Data?,
+        timeout: TimeInterval
+    ) -> Result<(Data, Int, TailLinkSignalingEndpoint), TailDeskError> {
+        var trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedHost.hasPrefix("["), trimmedHost.hasSuffix("]") {
+            trimmedHost = String(trimmedHost.dropFirst().dropLast())
+        }
+        guard !trimmedHost.isEmpty else {
             return .failure(TailDeskError(message: L10n.t("Invalid signaling request", "无效的信令请求")))
         }
 
@@ -659,9 +664,15 @@ enum TailLinkSignalingClient {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         let hostHeader = trimmedHost.contains(":") ? "[\(trimmedHost)]:\(port)" : "\(trimmedHost):\(port)"
-        let header = "POST \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
-        var reqBytes = Data(header.utf8)
-        reqBytes.append(bodyData)
+        var reqBytes: Data
+        if let body {
+            let header = "\(method) \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            reqBytes = Data(header.utf8)
+            reqBytes.append(body)
+        } else {
+            let header = "\(method) \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\nConnection: close\r\n\r\n"
+            reqBytes = Data(header.utf8)
+        }
 
         let sendOK = reqBytes.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
@@ -727,14 +738,41 @@ enum TailLinkSignalingClient {
         let availBody = max(0, respBuf.count - he)
         let bodyLen = contentLength.map { min(availBody, $0) } ?? availBody
         let data = respBuf.subdata(in: he..<(he + bodyLen))
+        return .success((data, statusCode, endpoint))
+    }
 
-        if let decoded = try? JSONDecoder().decode(Resp.self, from: data) {
-            return .success((decoded, statusCode, endpoint))
+    static func getRaw(
+        host: String,
+        port: UInt16,
+        path: String,
+        timeout: TimeInterval = 2.0
+    ) -> Result<(Data, Int), TailDeskError> {
+        requestHTTP(method: "GET", host: host, port: port, path: path, body: nil, timeout: timeout)
+            .map { ($0.0, $0.1) }
+    }
+
+    private static func postJSON<Req: Encodable, Resp: Decodable>(
+        host: String,
+        port: UInt16,
+        path: String,
+        request: Req,
+        timeout: TimeInterval = 5.0
+    ) -> Result<(Resp, Int, TailLinkSignalingEndpoint), TailDeskError> {
+        guard let bodyData = try? JSONEncoder().encode(request) else {
+            return .failure(TailDeskError(message: L10n.t("Invalid signaling request", "无效的信令请求")))
         }
-        if statusCode == 404 {
-            return .failure(TailDeskError(message: "TAILLINK_UNSUPPORTED"))
+        switch requestHTTP(method: "POST", host: host, port: port, path: path, body: bodyData, timeout: timeout) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let (data, statusCode, endpoint)):
+            if let decoded = try? JSONDecoder().decode(Resp.self, from: data) {
+                return .success((decoded, statusCode, endpoint))
+            }
+            if statusCode == 404 {
+                return .failure(TailDeskError(message: "TAILLINK_UNSUPPORTED"))
+            }
+            return .failure(TailDeskError(message: L10n.t("Invalid signaling response (\(statusCode))", "信令响应无效 (\(statusCode))")))
         }
-        return .failure(TailDeskError(message: L10n.t("Invalid signaling response (\(statusCode))", "信令响应无效 (\(statusCode))")))
     }
 
     private static func connectNonBlocking(family: Int32, addrPtr: UnsafeRawPointer, addrLen: socklen_t, timeoutMs: Int32) -> Int32 {

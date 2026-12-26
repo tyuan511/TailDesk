@@ -192,77 +192,37 @@ enum HostEnvironment {
         )
     }
 
-    private final class ProbeBox: @unchecked Sendable {
-        var data: Data?
-        var error: Error?
-        var statusCode: Int = 0
-    }
-
     static func probeHost(host: String, port: UInt16, clientID: String = "") -> ProbeResult {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return ProbeResult(ok: false, rttMs: nil, error: L10n.t("Empty host address", "主机地址为空"), health: nil)
         }
         var comps = URLComponents()
-        comps.scheme = "http"
-        comps.host = trimmed
-        comps.port = Int(port)
         comps.path = "/health"
         if !clientID.isEmpty {
             comps.queryItems = [URLQueryItem(name: "client_id", value: clientID)]
         }
-        let url: URL?
-        if trimmed.contains(":") && !trimmed.hasPrefix("[") {
-            let q = clientID.isEmpty ? "" : "?client_id=\(clientID)"
-            url = URL(string: "http://[\(trimmed)]:\(port)/health\(q)")
-        } else {
-            url = comps.url
-        }
-        guard let url else {
-            return ProbeResult(ok: false, rttMs: nil, error: L10n.t("Invalid host address", "无效的主机地址"), health: nil)
-        }
+        let path = comps.string ?? "/health"
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 2.0
-        config.timeoutIntervalForResource = 2.5
-        config.waitsForConnectivity = false
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
-
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
-        req.httpMethod = "GET"
-
-        let box = ProbeBox()
-        let sem = DispatchSemaphore(value: 0)
         let startNs = DispatchTime.now().uptimeNanoseconds
-
-        session.dataTask(with: req) { data, resp, err in
-            box.data = data
-            box.error = err
-            box.statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            sem.signal()
-        }.resume()
-
-        let waited = sem.wait(timeout: .now() + 2.6)
+        let res = TailLinkSignalingClient.getRaw(host: trimmed, port: port, path: path, timeout: 2.0)
         let rttMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
 
-        guard waited == .success else {
-            return ProbeResult(ok: false, rttMs: nil, error: L10n.t("Probe timed out", "探测超时"), health: nil)
+        switch res {
+        case .failure(let err):
+            return ProbeResult(ok: false, rttMs: nil, error: err.message, health: nil)
+        case .success(let (data, statusCode)):
+            guard statusCode == 200,
+                  let health = try? JSONDecoder().decode(ProbeHealth.self, from: data),
+                  health.ok else {
+                return ProbeResult(
+                    ok: false,
+                    rttMs: rttMs,
+                    error: L10n.t("Host unavailable (\(statusCode))", "主机不可用 (\(statusCode))"),
+                    health: nil
+                )
+            }
+            return ProbeResult(ok: true, rttMs: rttMs, error: nil, health: health)
         }
-        if let err = box.error {
-            return ProbeResult(ok: false, rttMs: nil, error: err.localizedDescription, health: nil)
-        }
-        guard box.statusCode == 200,
-              let data = box.data,
-              let health = try? JSONDecoder().decode(ProbeHealth.self, from: data),
-              health.ok else {
-            return ProbeResult(
-                ok: false,
-                rttMs: rttMs,
-                error: L10n.t("Host unavailable (\(box.statusCode))", "主机不可用 (\(box.statusCode))"),
-                health: nil
-            )
-        }
-        return ProbeResult(ok: true, rttMs: rttMs, error: nil, health: health)
     }
 }

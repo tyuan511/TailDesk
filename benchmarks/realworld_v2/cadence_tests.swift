@@ -93,5 +93,29 @@ enum CadenceTests {
             }
             print("PASS: \(fps) FPS saturation, timer jitter and idle recovery")
         }
+
+        // Adaptive WAN jitter render pacing (zero buffering on LAN, bounded 2-slot queue on WAN)
+        var adaptive = AdaptiveRenderPacing()
+        precondition(!adaptive.wanMode && adaptive.maxQueueDepth == 1)
+        adaptive.updateNetwork(rttMs: 2.0, jitterMs: 0.4)
+        precondition(!adaptive.wanMode && adaptive.maxQueueDepth == 1)
+        let t0: UInt64 = 500_000_000
+        adaptive.submitted(ptsUs: 1_000_000, at: t0)
+        // Clean LAN with wifiPacing off -> zero added delay
+        precondition(adaptive.deadline(ptsUs: 1_016_666, now: t0 + 1_000_000, queuedCount: 0, wifiPacing: false) == nil)
+        // Enter WAN mode at 25ms RTT
+        adaptive.updateNetwork(rttMs: 25.0, jitterMs: 4.0)
+        precondition(adaptive.wanMode && adaptive.maxQueueDepth == 2)
+        // Back-to-back burst frame at +1ms gets paced to 10ms (single) or 8ms (queued)
+        let dSingle = adaptive.deadline(ptsUs: 1_016_666, now: t0 + 1_000_000, queuedCount: 0, wifiPacing: true)
+        precondition(dSingle == t0 + 9_999_600)
+        let dQueued = adaptive.deadline(ptsUs: 1_016_666, now: t0 + 1_000_000, queuedCount: 1, wifiPacing: true)
+        precondition(dQueued == t0 + 8_000_000)
+        // Hysteresis keeps WAN mode active at 8ms RTT, exits cleanly at 5ms / 0.8ms jitter
+        adaptive.updateNetwork(rttMs: 8.0, jitterMs: 1.0)
+        precondition(adaptive.wanMode)
+        adaptive.updateNetwork(rttMs: 5.0, jitterMs: 0.8)
+        precondition(!adaptive.wanMode && adaptive.maxQueueDepth == 1)
+        print("PASS: Adaptive WAN jitter render pacing, LAN zero-buffer & hysteresis")
     }
 }

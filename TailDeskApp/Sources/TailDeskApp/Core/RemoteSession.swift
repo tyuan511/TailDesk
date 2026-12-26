@@ -330,6 +330,9 @@ final class RemoteSession: Identifiable {
                     if self.rttHistory.count > 48 {
                         self.rttHistory.removeFirst(self.rttHistory.count - 48)
                     }
+                    let floorRtt = self.rttHistory.suffix(8).min() ?? s.rttMs
+                    let jitterMs = max(0.0, s.rttMs - floorRtt)
+                    self.frameRelay.updateNetworkConditions(rttMs: s.rttMs, jitterMs: jitterMs)
                 }
             }
         }

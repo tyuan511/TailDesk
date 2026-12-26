@@ -875,13 +875,137 @@ struct Phase1Tests {
             }
         }
         precondition(gotVideo, "Host video frame did not arrive at latched NAT-rewritten UDP port!")
-        print("  PASS: Fixed host UDP port bind, transfer, reconnect, takeover, conflict & symmetric NAT latching checks passed!")
+
+        // 4d. Mid-session NAT rebinding:
+        //   - SipHash-only PING from a brand-new port must NOT hijack an already-latched session.
+        //   - 128-bit AES-256-GCM encrypted FEEDBACK from the new NAT port MUST hot-migrate the host
+        //     without disconnecting, trigger an IDR keyframe, and route subsequent video to the new port!
+        let migratedNATFD = openLoopbackUDP(to: fixedUDPPort)
+        defer { Darwin.close(migratedNATFD) }
+
+        kfLock.lock(); kfRequested = false; kfLock.unlock()
+        // Send SipHash-only PING from migratedNATFD (must NOT migrate)
+        let migPingID: UInt32 = 888
+        let migPingMac = TailLinkSessionCipher.ctrlMac24(
+            k0: natCipher.ctrlKey0, k1: natCipher.ctrlKey1,
+            type: 12, flags: 0, id: migPingID, shard: 0, total: 0, payloadLen: 0
+        )
+        var migPing = [UInt8](repeating: 0, count: 16)
+        migPing[0] = 0xD5; migPing[1] = 12
+        migPing[3] = UInt8((migPingMac >> 16) & 0xFF)
+        migPing[4] = UInt8(migPingID & 0xFF); migPing[5] = UInt8((migPingID >> 8) & 0xFF)
+        migPing[6] = UInt8((migPingID >> 16) & 0xFF); migPing[7] = UInt8((migPingID >> 24) & 0xFF)
+        migPing[14] = UInt8(migPingMac & 0xFF); migPing[15] = UInt8((migPingMac >> 8) & 0xFF)
+        _ = migPing.withUnsafeBytes { Darwin.send(migratedNATFD, $0.baseAddress!, 16, 0) }
+        usleep(30_000)
+        kfLock.lock(); let hijackedBySipHash = kfRequested; kfLock.unlock()
+        precondition(!hijackedBySipHash, "SipHash-only packet must NOT migrate an already-latched session!")
+
+        // Now send a real 128-bit AES-256-GCM encrypted FEEDBACK (type 15) from migratedNATFD
+        let fbSeq: UInt32 = 1
+        var fbHdr = [UInt8](repeating: 0, count: 16)
+        fbHdr[0] = 0xD5
+        fbHdr[1] = 15   // TLMType.feedback
+        fbHdr[2] = 2    // kTLFlagEncrypted
+        fbHdr[4] = UInt8(fbSeq & 0xFF)
+        fbHdr[12] = 12  // plainLen = 12
+        var fbPlain = [UInt8](repeating: 0, count: 12)
+        fbPlain[0] = 0x88; fbPlain[1] = 0x13 // 5000 kbps
+        var fbWire = [UInt8](repeating: 0, count: 16 + 12 + 16)
+        for i in 0..<16 { fbWire[i] = fbHdr[i] }
+        let sealedLen = fbPlain.withUnsafeBytes { pRaw in
+            fbHdr.withUnsafeBytes { aadRaw in
+                fbWire.withUnsafeMutableBytes { outRaw in
+                    natCipher.seal(
+                        plaintext: pRaw.baseAddress!, length: 12,
+                        aad: aadRaw.baseAddress!, aadLength: 16,
+                        msgType: 15, id: fbSeq, shard: 0, nonceFlags: 0,
+                        into: outRaw.baseAddress!.advanced(by: 16).assumingMemoryBound(to: UInt8.self)
+                    )
+                }
+            }
+        }
+        precondition(sealedLen == 28)
+        _ = fbWire.withUnsafeBytes { Darwin.send(migratedNATFD, $0.baseAddress!, 16 + sealedLen, 0) }
+
+        let migDeadline = Date().addingTimeInterval(2.0)
+        while Date() < migDeadline {
+            kfLock.lock(); let ok = kfRequested; kfLock.unlock()
+            if ok { break }
+            usleep(10_000)
+        }
+        kfLock.lock(); let migratedKF = kfRequested; kfLock.unlock()
+        precondition(migratedKF, "Host failed to hot-migrate to new NAT port on AES-256-GCM authenticated feedback!")
+
+        host.sendHEVCFrame(data: Data(repeating: 0xCD, count: 600), ptsUs: 2000, isKeyframe: true)
+        var gotMigratedVideo = false
+        let migVidDeadline = Date().addingTimeInterval(2.0)
+        while Date() < migVidDeadline {
+            let n = Darwin.recv(migratedNATFD, &rxBuf, rxBuf.count, 0)
+            if n > 16 && rxBuf[0] == 0xD5 && rxBuf[1] == 1 {
+                gotMigratedVideo = true
+                break
+            }
+        }
+        precondition(gotMigratedVideo, "Host video frame did not arrive at hot-migrated NAT UDP port!")
+        print("  PASS: Fixed host UDP port bind, transfer, reconnect, takeover, conflict, symmetric NAT latch & mid-session NAT hot-migration passed!")
+    }
+
+    static func testPathMTUDiscovery() {
+        print("[DPLPMTUD] Testing dynamic path MTU blackhole step-down, upward probing, ceiling lock & migration reset...")
+        // 1. Blackhole step-down: starts at 1420, small pings alive, 1420 fails twice -> steps down to 1172 -> 1172 passes!
+        var t: UInt64 = 1_000_000_000
+        var d = TLPathMTUDiscovery(initialMTU: 1420, now: t)
+        d.noteSmallPong()
+        t += 150_000_000
+        guard case .sendProbe(let p1, 1420) = d.tick(now: t, canProbeHigher: true) else { fatalError("expected initial 1420 probe") }
+        _ = p1
+        t += 300_000_000
+        guard case .sendProbe(_, 1420) = d.tick(now: t, canProbeHigher: true) else { fatalError("expected retry 1420 probe") }
+        t += 300_000_000
+        guard case .stepDown(1340) = d.tick(now: t, canProbeHigher: true) else { fatalError("expected stepDown to 1340") }
+        t += 100_000_000
+        guard case .sendProbe(let p1340, 1340) = d.tick(now: t, canProbeHigher: true) else { fatalError("expected 1340 probe") }
+        precondition(d.acceptPong(id: p1340, now: t + 20_000_000) == .none)
+        precondition(d.currentMTU == 1340 && d.confirmedMTU == 1340 && d.blackholeChecked && d.ceilingFound)
+
+        // 2. Silent link must NOT trigger false MTU step-down
+        var silent = TLPathMTUDiscovery(initialMTU: 1420, now: t)
+        t += 150_000_000
+        _ = silent.tick(now: t, canProbeHigher: true)
+        t += 300_000_000
+        _ = silent.tick(now: t, canProbeHigher: true)
+        t += 300_000_000
+        precondition(silent.tick(now: t, canProbeHigher: true) == .none && silent.currentMTU == 1420)
+
+        // 3. Upward probe on Tailscale 1280B link: starts 1172 -> validates 1172 -> upgrades 1220 -> 1340 fails -> locks ceiling at 1220!
+        var up = TLPathMTUDiscovery(initialMTU: 1172, now: t)
+        up.noteSmallPong()
+        t += 150_000_000
+        guard case .sendProbe(let v1172, 1172) = up.tick(now: t, canProbeHigher: true) else { fatalError("expected 1172 validation") }
+        precondition(up.acceptPong(id: v1172, now: t + 25_000_000) == .none)
+        t += 600_000_000
+        guard case .sendProbe(let p1220, 1220) = up.tick(now: t, canProbeHigher: true) else { fatalError("expected 1220 probe up") }
+        precondition(up.acceptPong(id: p1220, now: t + 25_000_000) == .stepUp(newMTU: 1220))
+        precondition(up.currentMTU == 1220)
+        t += 450_000_000
+        guard case .sendProbe(_, 1340) = up.tick(now: t, canProbeHigher: true) else { fatalError("expected 1340 probe up") }
+        t += 300_000_000
+        guard case .sendProbe(_, 1340) = up.tick(now: t, canProbeHigher: true) else { fatalError("expected 1340 retry") }
+        t += 300_000_000
+        precondition(up.tick(now: t, canProbeHigher: true) == .none && up.ceilingFound && up.currentMTU == 1220)
+
+        // 4. Migration reset re-enables validation & upward probing on the new network
+        up.resetAfterMigration(now: t)
+        precondition(!up.blackholeChecked && !up.ceilingFound)
+        print("  PASS: DPLPMTUD blackhole step-down, silent-link guard, upward probing & migration reset passed!")
     }
 
     static func main() {
         testVideoRepairWindow()
         testRecoveryPressure()
         testKeyBurstPacing()
+        testPathMTUDiscovery()
         testFixedHostUDPPort()
         testSecurityAndPairingA()
         testAACELDRoundtrip()

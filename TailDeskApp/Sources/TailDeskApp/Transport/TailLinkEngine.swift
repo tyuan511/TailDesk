@@ -464,12 +464,119 @@ struct TLABRFeedback {
     }
 }
 
+/// DPLPMTUD (RFC 8899-inspired) path MTU discovery using authenticated padded PING probes.
+/// Automatically steps down on tunnel blackholes (e.g. double VPN / PPPoE / FlClash 1280B MTU)
+/// and probes upward on clean links when the peer advertises `tl_mtu_v1`.
+struct TLPathMTUDiscovery {
+    static let ladder: [Int] = [1024, 1172, 1220, 1340, 1420]
+    static let probeTimeoutNs: UInt64 = 300_000_000
+    static let maxAttempts = 2
+
+    enum Action: Equatable {
+        case none
+        case sendProbe(id: UInt32, payloadSize: Int)
+        case stepDown(newMTU: Int)
+        case stepUp(newMTU: Int)
+    }
+
+    private(set) var currentMTU: Int
+    private(set) var confirmedMTU: Int
+    private(set) var blackholeChecked: Bool = false
+    private(set) var ceilingFound: Bool = false
+    private var smallPongSeen: Bool = false
+    private var activeProbe: (id: UInt32, size: Int, sentNs: UInt64, attempts: Int, isDownCheck: Bool)?
+    private var nextActionNs: UInt64 = 0
+    private var probeSeq: UInt32 = 0x7000_0000
+
+    init(initialMTU: Int, now: UInt64 = 0) {
+        let clamped = max(1024, min(1420, initialMTU))
+        self.currentMTU = clamped
+        self.confirmedMTU = clamped
+        self.nextActionNs = now &+ 150_000_000
+    }
+
+    mutating func noteSmallPong() {
+        smallPongSeen = true
+    }
+
+    mutating func resetAfterMigration(now: UInt64) {
+        blackholeChecked = false
+        ceilingFound = false
+        activeProbe = nil
+        nextActionNs = now &+ 150_000_000
+    }
+
+    mutating func acceptPong(id: UInt32, now: UInt64) -> Action {
+        guard let p = activeProbe, p.id == id else { return .none }
+        activeProbe = nil
+        if p.isDownCheck {
+            confirmedMTU = p.size
+            blackholeChecked = true
+            nextActionNs = now &+ 500_000_000
+            return .none
+        } else {
+            currentMTU = p.size
+            confirmedMTU = p.size
+            nextActionNs = now &+ 400_000_000
+            return .stepUp(newMTU: p.size)
+        }
+    }
+
+    mutating func tick(now: UInt64, canProbeHigher: Bool) -> Action {
+        if var p = activeProbe {
+            guard now >= p.sentNs && (now &- p.sentNs) >= Self.probeTimeoutNs else { return .none }
+            if p.attempts < Self.maxAttempts {
+                probeSeq &+= 1
+                p.id = probeSeq
+                p.sentNs = now
+                p.attempts += 1
+                activeProbe = p
+                return .sendProbe(id: p.id, payloadSize: p.size)
+            }
+            activeProbe = nil
+            if p.isDownCheck {
+                guard smallPongSeen else {
+                    // Link itself is silent — don't falsely blame MTU; retry later.
+                    nextActionNs = now &+ 500_000_000
+                    return .none
+                }
+                ceilingFound = true
+                if let lower = Self.ladder.last(where: { $0 < currentMTU }) {
+                    currentMTU = lower
+                    confirmedMTU = lower
+                    nextActionNs = now &+ 100_000_000
+                    return .stepDown(newMTU: lower)
+                }
+                blackholeChecked = true
+                return .none
+            } else {
+                ceilingFound = true
+                return .none
+            }
+        }
+
+        guard now >= nextActionNs else { return .none }
+        if !blackholeChecked {
+            probeSeq &+= 1
+            activeProbe = (id: probeSeq, size: currentMTU, sentNs: now, attempts: 1, isDownCheck: true)
+            return .sendProbe(id: probeSeq, payloadSize: currentMTU)
+        }
+        if canProbeHigher && !ceilingFound, let higher = Self.ladder.first(where: { $0 > currentMTU }) {
+            probeSeq &+= 1
+            activeProbe = (id: probeSeq, size: higher, sentNs: now, attempts: 1, isDownCheck: false)
+            return .sendProbe(id: probeSeq, payloadSize: higher)
+        }
+        return .none
+    }
+}
+
 /// Reusable pre-allocated TX frame slab (32-slot ring, eliminates per-frame `Data` malloc/free & memcpy).
 private final class TLTxFrameSlot {
     var repairs = TLShardRepairs()
     var fid: UInt32 = 0
     var wireLen: Int = 0
     var parityLen: Int = 0
+    var shardMTU: Int = 1172
     var isKF: Bool = false
     var encrypted: Bool = false
 
@@ -677,10 +784,13 @@ final class TailLinkEngine: @unchecked Sendable {
     private var configuredHostUDPPort: UInt16 = 0
     private var udpFD: Int32 = -1
     private var udpConnected = true
+    private var hostPeerLatched = false
     private var udpPeerAddr = sockaddr_storage()
     private var udpPeerAddrLen: socklen_t = 0
     private var rxFromAddr = sockaddr_storage()
     private var rxFromAddrLen: socklen_t = 0
+    private var peerSupportsDynamicMTU = false
+    private var mtuDiscovery = TLPathMTUDiscovery(initialMTU: 1172)
     private var cipher: TailLinkSessionCipher?
     private var sessionTag: UInt32 = 0
     private var ctrlKey0: UInt64 = 0
@@ -1750,6 +1860,7 @@ final class TailLinkEngine: @unchecked Sendable {
         lock.lock()
         udpFD = fd
         udpConnected = udpAlreadyConnected
+        hostPeerLatched = udpAlreadyConnected
         if let initial = initialPeerAddr {
             udpPeerAddr = initial.0
             udpPeerAddrLen = initial.1
@@ -1765,6 +1876,8 @@ final class TailLinkEngine: @unchecked Sendable {
         self.ctrlKey0 = ctrlKey.0
         self.ctrlKey1 = ctrlKey.1
         maxPayload = max(800, min(1440, payloadMTU))
+        peerSupportsDynamicMTU = false
+        mtuDiscovery = TLPathMTUDiscovery(initialMTU: maxPayload, now: tlNowNs())
         isHostSession = isHost
         sessionActive = true
         running = true
@@ -1789,6 +1902,7 @@ final class TailLinkEngine: @unchecked Sendable {
         filePeerID = hexSHA256(SHA256.hash(data: Data(filePeer.utf8)))
         peerSupportsFileReceipts = false
         txLane0Queue.append((.control, Data(#"{"type":"tl_file_receipts_v1"}"#.utf8)))
+        txLane0Queue.append((.control, Data(#"{"type":"tl_mtu_v1"}"#.utf8)))
         txFileMeta.removeAll()
         let q = quality
         lock.unlock()
@@ -2485,6 +2599,28 @@ final class TailLinkEngine: @unchecked Sendable {
                 keyBurst?.mark(id: pingSeq, now: now, sentBytes: txTotalBytesSession)
                 sendTaggedControl(fd: fd, type: .ping, id: pingSeq, ck0: ck0, ck1: ck1)
             }
+            // 6b. Dynamic Path MTU Discovery (host validates active MTU and probes upward when peer supports tl_mtu_v1)
+            if isHostSession && hostPeerLatched {
+                let canProbeUp = lock.withLock { peerSupportsDynamicMTU }
+                switch mtuDiscovery.tick(now: now, canProbeHigher: canProbeUp) {
+                case .none:
+                    break
+                case .sendProbe(let probeID, let probePayload):
+                    sendMTUPing(fd: fd, id: probeID, payloadSize: probePayload, ck0: ck0, ck1: ck1)
+                case .stepDown(let newMTU):
+                    lock.withLock {
+                        maxPayload = newMTU
+                        txLane0Queue.append((.control, Data(#"{"type":"tl_mtu_v1","mtu":\#(newMTU)}"#.utf8)))
+                    }
+                    onKeyframeReq?()
+                case .stepUp(let newMTU):
+                    lock.withLock {
+                        maxPayload = newMTU
+                        txLane0Queue.append((.control, Data(#"{"type":"tl_mtu_v1","mtu":\#(newMTU)}"#.utf8)))
+                    }
+                }
+            }
+
             if now &- lastPeerActivityNs >= 6_000_000_000 {
                 peerDisconnected = true
                 break
@@ -2621,6 +2757,33 @@ final class TailLinkEngine: @unchecked Sendable {
             let base = raw.baseAddress!
             writeHeader(base, type: type, flags: flags, extra: UInt8((mac >> 16) & 0xFF), id: id, shard: shard, total: total, payloadLen: payloadLen, meta: UInt16(mac & 0xFFFF))
             reliableSend(fd, base, kTLHeader)
+        }
+    }
+
+    /// Sends a DF-marked padded authenticated PING probe of `16 + payloadSize` wire bytes for DPLPMTUD.
+    private func sendMTUPing(fd: Int32, id: UInt32, payloadSize: Int, ck0: UInt64, ck1: UInt64) {
+        guard payloadSize >= 64, payloadSize <= 1440 else { return }
+        let payloadLen16 = UInt16(payloadSize)
+        let mac = TailLinkSessionCipher.ctrlMac24(
+            k0: ck0, k1: ck1, type: TLMType.ping.rawValue, flags: 0, id: id, shard: 0, total: 0, payloadLen: payloadLen16
+        )
+        var pkt = [UInt8](repeating: 0, count: kTLHeader + payloadSize)
+        pkt.withUnsafeMutableBufferPointer { raw in
+            let base = raw.baseAddress!
+            writeHeader(base, type: .ping, flags: 0, extra: UInt8((mac >> 16) & 0xFF), id: id, shard: 0, total: 0, payloadLen: payloadLen16, meta: UInt16(mac & 0xFFFF))
+            var dfOn: Int32 = 1
+            var dfOff: Int32 = 0
+            let kIPv6DontFrag: Int32 = 62 // IPV6_DONTFRAG (netinet6/in6.h)
+            let isV6 = udpPeerAddr.ss_family == sa_family_t(AF_INET6)
+            if isV6 {
+                setsockopt(fd, IPPROTO_IPV6, kIPv6DontFrag, &dfOn, socklen_t(MemoryLayout<Int32>.size))
+            }
+            setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &dfOn, socklen_t(MemoryLayout<Int32>.size))
+            reliableSend(fd, base, kTLHeader + payloadSize)
+            if isV6 {
+                setsockopt(fd, IPPROTO_IPV6, kIPv6DontFrag, &dfOff, socklen_t(MemoryLayout<Int32>.size))
+            }
+            setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &dfOff, socklen_t(MemoryLayout<Int32>.size))
         }
     }
 
@@ -3348,6 +3511,7 @@ final class TailLinkEngine: @unchecked Sendable {
             slot.fid = fid
             slot.wireLen = wireBodyLen
             slot.parityLen = totalParityShards * mtu
+            slot.shardMTU = mtu
             slot.isKF = isKF
             slot.encrypted = (cipher != nil)
             txRingByFID[fid] = slotIdx
@@ -3404,33 +3568,45 @@ final class TailLinkEngine: @unchecked Sendable {
 
     // MARK: - RX Handling (Zero-Lock Hot Path)
 
-    /// Latches the host UDP socket onto the client's true NAT/proxy source address once a
-    /// cryptographically authenticated packet arrives (SipHash control MAC or AES-256-GCM).
+    /// Latches the host UDP peer on initial connect and seamlessly hot-migrates mid-session if NAT
+    /// or a local proxy (e.g. FlClash) rebinds the client's UDP source port/IP.
+    /// Initial latch accepts SipHash or AES-GCM; mid-session migration requires full 128-bit AES-256-GCM (`strongAuth`).
     @inline(__always)
-    private func latchPeerIfNeeded(fd: Int32, len: Int, now: UInt64) {
+    private func latchPeerIfNeeded(fd: Int32, len: Int, strongAuth: Bool, now: UInt64) {
         if udpConnected { return }
         rxBytesLocal &+= UInt64(len)
         rxFeedbackBytes &+= UInt64(len)
         rxTotalBytesSession &+= UInt64(len)
         lastPeerActivityNs = now
-        guard rxFromAddrLen > 0 else { return }
-        let addrChanged = (udpPeerAddrLen == 0) || !Self.sockaddrsEqual(udpPeerAddr, udpPeerAddrLen, rxFromAddr, rxFromAddrLen)
+        guard isHostSession, rxFromAddrLen > 0 else { return }
+
+        if !hostPeerLatched {
+            let addrChanged = (udpPeerAddrLen == 0) || !Self.sockaddrsEqual(udpPeerAddr, udpPeerAddrLen, rxFromAddr, rxFromAddrLen)
+            udpPeerAddr = rxFromAddr
+            udpPeerAddrLen = rxFromAddrLen
+            hostPeerLatched = true
+            if addrChanged {
+                for seq in Array(txReliableLane0.keys) {
+                    txReliableLane0[seq]?.lastSentNs = 0
+                }
+                onKeyframeReq?()
+            }
+            return
+        }
+
+        // Fast path: 99.999% of packets match the already-latched peer address.
+        if Self.sockaddrsEqual(udpPeerAddr, udpPeerAddrLen, rxFromAddr, rxFromAddrLen) {
+            return
+        }
+        // Mid-session NAT/Wi-Fi migration requires 128-bit AES-256-GCM authentication (unforgeable).
+        guard strongAuth else { return }
         udpPeerAddr = rxFromAddr
         udpPeerAddrLen = rxFromAddrLen
-        let rc = withUnsafePointer(to: &rxFromAddr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, rxFromAddrLen)
-            }
+        for seq in Array(txReliableLane0.keys) {
+            txReliableLane0[seq]?.lastSentNs = 0
         }
-        if rc == 0 {
-            udpConnected = true
-        }
-        if addrChanged {
-            for seq in Array(txReliableLane0.keys) {
-                txReliableLane0[seq]?.lastSentNs = 0
-            }
-            onKeyframeReq?()
-        }
+        mtuDiscovery.resetAfterMigration(now: now)
+        onKeyframeReq?()
     }
 
     private func handleIncomingPacket(
@@ -3461,18 +3637,19 @@ final class TailLinkEngine: @unchecked Sendable {
 
         switch type {
         case .ping:
+            guard len >= kTLHeader + rawPayloadLen else { return false }
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
-            latchPeerIfNeeded(fd: fd, len: len, now: now)
+            latchPeerIfNeeded(fd: fd, len: len, strongAuth: false, now: now)
             sendTaggedControl(fd: fd, type: .pong, id: id, ck0: ck0, ck1: ck1)
             return false
         case .ltrAck:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
-            latchPeerIfNeeded(fd: fd, len: len, now: now)
+            latchPeerIfNeeded(fd: fd, len: len, strongAuth: false, now: now)
             if id != 0 { onLTRAck?(id) }
             return false
         case .refreshReq:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
-            latchPeerIfNeeded(fd: fd, len: len, now: now)
+            latchPeerIfNeeded(fd: fd, len: len, strongAuth: false, now: now)
             if let cb = onRefreshReq {
                 cb()
             } else {
@@ -3481,7 +3658,27 @@ final class TailLinkEngine: @unchecked Sendable {
             return false
         case .pong:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
-            latchPeerIfNeeded(fd: fd, len: len, now: now)
+            latchPeerIfNeeded(fd: fd, len: len, strongAuth: false, now: now)
+            if isHostSession {
+                switch mtuDiscovery.acceptPong(id: id, now: now) {
+                case .stepUp(let newMTU):
+                    lock.withLock {
+                        maxPayload = newMTU
+                        txLane0Queue.append((.control, Data(#"{"type":"tl_mtu_v1","mtu":\#(newMTU)}"#.utf8)))
+                    }
+                    return false
+                case .stepDown(let newMTU):
+                    lock.withLock {
+                        maxPayload = newMTU
+                        txLane0Queue.append((.control, Data(#"{"type":"tl_mtu_v1","mtu":\#(newMTU)}"#.utf8)))
+                    }
+                    onKeyframeReq?()
+                    return false
+                case .none, .sendProbe:
+                    if id >= 0x7000_0000 { return false }
+                    mtuDiscovery.noteSmallPong()
+                }
+            }
             let pongNow = tlNowNs()
             if keyBurst?.accept(id: id, now: pongNow, sentBytes: txTotalBytesSession) == true {
                 if keyBurst?.queueGrew == true {
@@ -3529,7 +3726,7 @@ final class TailLinkEngine: @unchecked Sendable {
             return false
         case .ack:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
-            latchPeerIfNeeded(fd: fd, len: len, now: now)
+            latchPeerIfNeeded(fd: fd, len: len, strongAuth: false, now: now)
             if (flags & kTLFlagLane1) != 0 {
                 if txReliableLane1.removeValue(forKey: id) != nil {
                     if id > lane1HighestAcked { lane1HighestAcked = id }
@@ -3562,15 +3759,16 @@ final class TailLinkEngine: @unchecked Sendable {
             return false
         case .nack:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
-            latchPeerIfNeeded(fd: fd, len: len, now: now)
+            latchPeerIfNeeded(fd: fd, len: len, strongAuth: false, now: now)
             let count = Int(shard)
             guard len >= kTLHeader + count * 2, let slotIdx = txRingByFID[id] else { return false }
             let slot = txRing[slotIdx]
             guard slot.fid == id else { return false }
+            let slotMTU = max(512, slot.shardMTU)
             let wireLen = slot.wireLen
-            let totalShards = (wireLen + mtu - 1) / mtu
-            let rem = wireLen % mtu
-            let lastShardLen = UInt16(rem == 0 ? mtu : rem)
+            let totalShards = (wireLen + slotMTU - 1) / slotMTU
+            let rem = wireLen % slotMTU
+            let lastShardLen = UInt16(rem == 0 ? slotMTU : rem)
             var baseFlags: UInt8 = (slot.isKF ? kTLFlagKeyframe : 0) | kTLFlagRetransmit
             if slot.encrypted { baseFlags |= kTLFlagEncrypted }
             let rttQ = (minRttMs < 9000 && fastRttMs > 0) ? max(0.0, fastRttMs - minRttMs) : 0.0
@@ -3583,8 +3781,8 @@ final class TailLinkEngine: @unchecked Sendable {
                     let s = Int(UInt16(raw[kTLHeader + i * 2]) | (UInt16(raw[kTLHeader + i * 2 + 1]) << 8))
                     guard s < totalShards, slot.repairs.enqueue(UInt16(s)) else { continue }
                     accepted += 1
-                    let off = s * mtu
-                    let sLen = min(mtu, wireLen - off)
+                    let off = s * slotMTU
+                    let sLen = min(slotMTU, wireLen - off)
                     pacerRetxQ.append(.videoShard(fid: id, shard: UInt16(s), total: UInt16(totalShards), lastLen: lastShardLen, flags: baseFlags, off: off, len: sLen))
                     pacerVideoBytes += sLen
                 }
@@ -3593,8 +3791,8 @@ final class TailLinkEngine: @unchecked Sendable {
                 for i in 0..<maxShards {
                     let s = Int(UInt16(raw[kTLHeader + i * 2]) | (UInt16(raw[kTLHeader + i * 2 + 1]) << 8))
                     guard s < totalShards else { continue }
-                    let off = s * mtu
-                    let sLen = min(mtu, wireLen - off)
+                    let off = s * slotMTU
+                    let sLen = min(slotMTU, wireLen - off)
                     sendVideoRawShard(
                         fd: fd, type: .video, flags: baseFlags, extra: txTick, id: id,
                         shard: UInt16(s), total: UInt16(totalShards), lastShardLen: lastShardLen,
@@ -3608,13 +3806,21 @@ final class TailLinkEngine: @unchecked Sendable {
             // and are authenticated+decrypted ONCE when the full frame is reassembled!
             let pktEncrypted = (flags & kTLFlagEncrypted) != 0
             guard pktEncrypted == (cipher != nil) else { return false }
-            guard total > 0, Int(total) * mtu <= kTLMaxFrameBytes + 64, rawPayloadLen > 0, rawPayloadLen <= mtu, len >= kTLHeader + rawPayloadLen else {
+            let frameMTU: Int
+            if type == .videoFEC {
+                frameMTU = rawPayloadLen
+            } else if total > 1 && Int(shard) < Int(total) - 1 {
+                frameMTU = rawPayloadLen
+            } else {
+                frameMTU = max(mtu, rawPayloadLen)
+            }
+            guard total > 0, frameMTU >= 512, frameMTU <= 1440, Int(total) * frameMTU <= kTLMaxFrameBytes + 64, rawPayloadLen > 0, rawPayloadLen <= 1440, len >= kTLHeader + rawPayloadLen else {
                 return false
             }
             handleVideoPacket(
                 type: type, flags: flags, nStripesHint: Int(extra),
                 frameID: id, shard: Int(shard), total: Int(total), lastShardLen: Int(meta),
-                mtu: mtu, ptr: UnsafePointer(raw.advanced(by: kTLHeader)), len: rawPayloadLen,
+                mtu: frameMTU, ptr: UnsafePointer(raw.advanced(by: kTLHeader)), len: rawPayloadLen,
                 cipher: cipher, rxFramePlainSlab: rxFramePlainSlab, now: now
             )
             return false
@@ -3643,10 +3849,10 @@ final class TailLinkEngine: @unchecked Sendable {
             guard decoded >= 0 else { return false }
             payloadPtr = UnsafePointer(decBuf)
             plainLen = decoded
-            latchPeerIfNeeded(fd: fd, len: len, now: now)
+            latchPeerIfNeeded(fd: fd, len: len, strongAuth: true, now: now)
         } else {
             guard cipher == nil, len >= kTLHeader + plainLen else { return false }
-            latchPeerIfNeeded(fd: fd, len: len, now: now)
+            latchPeerIfNeeded(fd: fd, len: len, strongAuth: true, now: now)
         }
 
         switch type {
@@ -4278,6 +4484,15 @@ final class TailLinkEngine: @unchecked Sendable {
             lock.lock(); peerSupportsBulkClipboard = true; lock.unlock()
         } else if s == #"{"type":"tl_file_receipts_v1"}"# {
             lock.withLock { peerSupportsFileReceipts = true }
+        } else if s.contains("tl_mtu_v1"),
+                  let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  message["type"] as? String == "tl_mtu_v1" {
+            lock.withLock {
+                peerSupportsDynamicMTU = true
+                if let newMTU = (message["mtu"] as? NSNumber)?.intValue, newMTU >= 800, newMTU <= 1440 {
+                    maxPayload = newMTU
+                }
+            }
         } else if s.contains("file_"), handleFileControl(data) {
             return
         } else if s.contains("keyframe_req"),

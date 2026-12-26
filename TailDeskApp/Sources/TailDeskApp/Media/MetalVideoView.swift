@@ -1279,17 +1279,26 @@ struct MetalVideoView: NSViewRepresentable {
     }
 }
 
-/// A single replaceable slot keeps Metal backpressure off the decoder thread.
+/// Bounded render relay keeping Metal backpressure off the decoder thread.
+/// Uses 1 replaceable slot on LAN (zero added delay) and a strictly bounded 2-slot
+/// queue on jittery WAN/Tailscale links (`AdaptiveRenderPacing`) so burst arrivals
+/// pace smoothly onto consecutive VSync ticks instead of dropping decoded frames.
 final class FrameRelay: @unchecked Sendable {
+    private struct FrameSlot {
+        let buffer: CVPixelBuffer
+        let ptsUs: UInt64?
+        let timing: FrameStageTimestamps?
+        let collector: BenchMetricsCollector?
+    }
+
     private weak var view: MetalRemoteCanvasView?
     private let renderQueue = DispatchQueue(label: "com.taildesk.metal.render", qos: .userInteractive)
     private let lock = NSLock()
-    private var pendingBuffer: CVPixelBuffer?
+    private var pendingSlot: FrameSlot?
+    private var queuedSlot: FrameSlot?
     private var lastDeliveredBuffer: CVPixelBuffer?
-    private var pendingTiming: FrameStageTimestamps?
-    private var pendingPTS: UInt64?
-    private var burstPacing: DecodeBurstPacing?
-    private var pendingCollector: BenchMetricsCollector?
+    private var renderPacing = AdaptiveRenderPacing()
+    private var wifiPacingEnabled = false
     private var renderScheduled = false
     private var metrics: BenchMetricsCollector?
     private var _onPresentedTiming: (@Sendable (FrameStageTimestamps) -> Void)?
@@ -1313,11 +1322,8 @@ final class FrameRelay: @unchecked Sendable {
             lock.unlock()
             return
         }
-        if pendingBuffer == nil {
-            pendingBuffer = pb
-            pendingPTS = nil
-            pendingTiming = nil
-            pendingCollector = nil
+        if pendingSlot == nil {
+            pendingSlot = FrameSlot(buffer: pb, ptsUs: nil, timing: nil, collector: nil)
         }
         let shouldSchedule = !renderScheduled
         renderScheduled = true
@@ -1333,9 +1339,15 @@ final class FrameRelay: @unchecked Sendable {
     }
 
     func setWiFiPacing(_ enabled: Bool) {
+        lock.withLock { wifiPacingEnabled = enabled }
+    }
+
+    func updateNetworkConditions(rttMs: Double, jitterMs: Double) {
         lock.withLock {
-            if enabled != (burstPacing != nil) {
-                burstPacing = enabled ? DecodeBurstPacing() : nil
+            renderPacing.updateNetwork(rttMs: rttMs, jitterMs: jitterMs)
+            if renderPacing.maxQueueDepth < 2, let newer = queuedSlot {
+                pendingSlot = newer
+                queuedSlot = nil
             }
         }
     }
@@ -1343,21 +1355,25 @@ final class FrameRelay: @unchecked Sendable {
     func attach(_ view: MetalRemoteCanvasView) {
         lock.lock()
         self.view = view
-        burstPacing?.submitted(ptsUs: nil, at: 0)
+        renderPacing.submitted(ptsUs: nil, at: 0)
         lock.unlock()
     }
 
     func render(_ pixelBuffer: CVPixelBuffer, ptsUs: UInt64, timing: FrameStageTimestamps? = nil) {
         lock.lock()
-        // Latest-frame-only slot: drop stale unrendered frame instead of piling up latency.
         metrics?.recordDecoded(hasTiming: timing != nil)
-        pendingBuffer = pixelBuffer
-        pendingPTS = ptsUs
-        lastDeliveredBuffer = pixelBuffer
-        pendingTiming = timing
         // Keep warm-up frames out of the measured window even if Metal
         // only acquires their drawable after collection starts.
-        pendingCollector = metrics
+        let slot = FrameSlot(buffer: pixelBuffer, ptsUs: ptsUs, timing: timing, collector: metrics)
+        if renderPacing.maxQueueDepth >= 2 && pendingSlot != nil {
+            // Bounded 2-slot WAN jitter queue: preserve front frame waiting on its VSync deadline;
+            // if a 3rd frame arrives during a burst, replace the back slot so latency never exceeds 1 frame.
+            queuedSlot = slot
+        } else {
+            pendingSlot = slot
+            queuedSlot = nil
+        }
+        lastDeliveredBuffer = pixelBuffer
         let frameTap = _onFrameTap
         let shouldSchedule = !renderScheduled
         renderScheduled = true
@@ -1376,14 +1392,20 @@ final class FrameRelay: @unchecked Sendable {
 
     private func renderOne() -> Bool {
         lock.lock()
-        guard pendingBuffer != nil else {
+        guard let current = pendingSlot else {
             renderScheduled = false
             lock.unlock()
             return false
         }
-        if let deadline = burstPacing?.deadline(ptsUs: pendingPTS, now: DispatchTime.now().uptimeNanoseconds) {
-            // Leave renderScheduled set: new frames replace this slot rather
-            // than enqueuing more timers. No drawable is held while waiting.
+        let queuedCount = queuedSlot != nil ? 1 : 0
+        if let deadline = renderPacing.deadline(
+            ptsUs: current.ptsUs,
+            now: DispatchTime.now().uptimeNanoseconds,
+            queuedCount: queuedCount,
+            wifiPacing: wifiPacingEnabled
+        ) {
+            // Leave renderScheduled set: new frames update the bounded queue
+            // rather than enqueuing extra timers. No drawable is held while waiting.
             lock.unlock()
             renderQueue.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: deadline)) { [weak self] in
                 self?.drainLatest()
@@ -1407,27 +1429,25 @@ final class FrameRelay: @unchecked Sendable {
         // If the canvas was replaced while waiting, keep the slot intact
         // for the next iteration. Never wait for Metal while holding lock.
         guard target === view else { lock.unlock(); return true }
-        let pb = pendingBuffer
-        let timing = pendingTiming
-        let collector = pendingCollector
+        let slotToDraw = pendingSlot
         if drawable != nil {
-            burstPacing?.submitted(ptsUs: pendingPTS, at: DispatchTime.now().uptimeNanoseconds)
+            renderPacing.submitted(ptsUs: slotToDraw?.ptsUs, at: DispatchTime.now().uptimeNanoseconds)
         }
-        pendingPTS = nil
+        // Promote queued WAN frame (if any) into the front slot for the next VSync tick.
+        pendingSlot = queuedSlot
+        queuedSlot = nil
         let presentedCB = _onPresentedTiming
-        pendingCollector = nil
-        pendingBuffer = nil
-        pendingTiming = nil
         lock.unlock()
 
-        if let pb, let target, let drawable {
-            let submitted = target.display(pixelBuffer: pb, drawable: drawable, timing: timing) { st in
+        if let slotToDraw, let target, let drawable {
+            let collector = slotToDraw.collector
+            let submitted = target.display(pixelBuffer: slotToDraw.buffer, drawable: drawable, timing: slotToDraw.timing) { st in
                 collector?.recordPresented(st)
                 presentedCB?(st)
             }
             collector?.recordRender(hasView: true, submitted: submitted)
         } else {
-            collector?.recordRender(hasView: target != nil, submitted: false)
+            slotToDraw?.collector?.recordRender(hasView: target != nil, submitted: false)
         }
         return true
     }

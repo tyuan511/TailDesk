@@ -37,6 +37,52 @@ struct DecodeBurstPacing {
     }
 }
 
+/// Adaptive WAN jitter render smoother with hysteresis.
+/// - Clean LAN (`rttMs < 7 && jitterMs < 1.5`): keeps `maxQueueDepth = 1` (zero extra buffering).
+/// - Jittery WAN / Tailscale (`rttMs >= 10 || jitterMs >= 3.0`): expands to a strictly bounded
+///   2-slot queue (`maxQueueDepth = 2`) so back-to-back burst frames pace onto consecutive VSync
+///   intervals instead of overwriting and dropping decoded frames before Metal presentation.
+struct AdaptiveRenderPacing {
+    private(set) var wanMode = false
+    private var burst = DecodeBurstPacing()
+    private var lastPTS: UInt64?
+    private var lastStart: UInt64 = 0
+
+    var maxQueueDepth: Int { wanMode ? 2 : 1 }
+
+    mutating func updateNetwork(rttMs: Double, jitterMs: Double) {
+        guard rttMs.isFinite, jitterMs.isFinite else { return }
+        if !wanMode {
+            if rttMs >= 10.0 || jitterMs >= 3.0 {
+                wanMode = true
+            }
+        } else if rttMs > 0 && rttMs < 7.0 && jitterMs < 1.5 {
+            wanMode = false
+        }
+    }
+
+    mutating func submitted(ptsUs: UInt64?, at now: UInt64) {
+        burst.submitted(ptsUs: ptsUs, at: now)
+        lastPTS = ptsUs
+        lastStart = now
+    }
+
+    func deadline(ptsUs: UInt64?, now: UInt64, queuedCount: Int, wifiPacing: Bool) -> UInt64? {
+        if !wanMode {
+            return wifiPacing ? burst.deadline(ptsUs: ptsUs, now: now) : nil
+        }
+        guard let ptsUs, let lastPTS, ptsUs > lastPTS, now >= lastStart else { return nil }
+        let delta = ptsUs - lastPTS
+        guard delta <= 50_000 else { return nil }
+        // Pace across consecutive VSync ticks (max 10ms when single, tighten to 8ms when a second frame is queued).
+        let spacing: UInt64 = queuedCount > 0
+            ? min(delta * 500, 8_000_000)
+            : min(delta * 600, 10_000_000)
+        guard now - lastStart < spacing else { return nil }
+        return lastStart + spacing
+    }
+}
+
 /// A 250 ms encoder rate window can spend most of its credit on one IDR.
 /// Reserve a short Wi-Fi refresh budget just before the hardware GOP limit;
 /// never wait for the network or defer a decoder's explicit refresh request.

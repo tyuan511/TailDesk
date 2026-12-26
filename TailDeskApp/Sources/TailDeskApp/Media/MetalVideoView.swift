@@ -441,8 +441,6 @@ final class MetalRemoteCanvasView: NSView {
             }
             if tap.start() {
                 globalShortcutTap = tap
-            } else {
-                onShortcutTapPermissionNeeded?()
             }
         }
 

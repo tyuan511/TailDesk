@@ -158,7 +158,7 @@ final class AppState {
         }
     }
     var remoteCursorShape: RemoteCursorShape = .arrow
-    var captureShortcuts: Bool = false
+    var captureShortcuts: Bool = true
     var clipboardSyncEnabled: Bool = true {
         didSet {
             savePreferences()

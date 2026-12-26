@@ -307,23 +307,6 @@ struct RemoteViewerView: View {
             ViewerDisplayTabs(session: session)
 
             HStack(spacing: 6) {
-                ViewerVideoDisplayMenu(session: session, hostedWindow: hostedWindow)
-
-                Button {
-                    session.toggleInputControl()
-                } label: {
-                    let effectiveInput = session.inputControlEnabled && !session.hostEnforcedViewOnly
-                    ViewerTitleBarIcon(
-                        icon: effectiveInput ? .cursor : .unavailable,
-                        active: effectiveInput
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(session.hostEnforcedViewOnly)
-                .help(session.hostEnforcedViewOnly
-                    ? L10n.t("Host enforced View-Only mode", "被控端已锁定为仅限观看（只读）")
-                    : (session.inputControlEnabled ? L10n.t("Input control enabled", "键鼠控制已开启") : L10n.t("Input control paused", "键鼠控制已暂停")))
-
                 Button {
                     session.toggleAudio()
                 } label: {
@@ -335,58 +318,7 @@ struct RemoteViewerView: View {
                 .buttonStyle(.plain)
                 .help(session.audioEnabled ? L10n.t("Audio enabled", "声音已开启") : L10n.t("Audio muted", "声音已静音"))
 
-                Button {
-                    session.toggleLaserAnnotate()
-                } label: {
-                    HugeIconView(session.laserAnnotateMode ? .target : .editPen, size: 15)
-                        .foregroundStyle(session.laserAnnotateMode ? Color.red : Color.secondary)
-                        .frame(width: 28, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(session.hostEnforcedViewOnly)
-                .help(session.laserAnnotateMode ? L10n.t("Laser Annotation ON", "激光笔批注已开启") : L10n.t("Laser Pointer & Annotation", "激光笔 / 屏幕批注"))
-
-                Button {
-                    session.showCollabDrawer.toggle()
-                    if session.showCollabDrawer { session.unreadChatCount = 0 }
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        HugeIconView(.chat, size: 15)
-                            .foregroundStyle(session.showCollabDrawer ? Color.cyan : Color.secondary)
-                            .frame(width: 28, height: 24)
-                        if session.unreadChatCount > 0 {
-                            Circle()
-                                .fill(.red)
-                                .frame(width: 7, height: 7)
-                                .offset(x: -2, y: 2)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(L10n.t("Quick Chat & Clipboard History", "远程对话与剪贴板历史"))
-
-                Button {
-                    showFileBrowser = true
-                } label: {
-                    ViewerTitleBarIcon(icon: .fileUpload)
-                }
-                .buttonStyle(.plain)
-                .disabled(!session.isConnected || session.hostEnforcedViewOnly)
-                .help(L10n.t("Remote File Browser", "远端文件浏览器"))
-
-                Button {
-                    session.toggleMicPassthrough()
-                } label: {
-                    HugeIconView(session.micPassthroughEnabled ? .mic : .micOff, size: 15)
-                        .foregroundStyle(session.micPassthroughEnabled ? Color.cyan : Color.secondary)
-                        .frame(width: 28, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!session.isConnected || session.hostEnforcedViewOnly)
-                .help(session.micPassthroughEnabled ? L10n.t("Microphone passthrough ON", "麦克风透传已开启") : L10n.t("Microphone passthrough OFF", "开启双向麦克风透传"))
+                ViewerVideoDisplayMenu(session: session, hostedWindow: hostedWindow)
 
                 ViewerMoreOptionsMenu(
                     session: session,
@@ -411,6 +343,7 @@ struct RemoteViewerView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(.red.opacity(0.88), in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .help(L10n.t("Disconnect", "断开连接"))
@@ -629,7 +562,47 @@ private struct ViewerVideoDisplayMenu: View {
                 }
                 Divider()
             }
-            Menu(L10n.t("Virtual Display Studio", "虚拟显示器预设")) {
+            Menu(L10n.t("Quality Preset", "画质模式")) {
+                ForEach(QualityPreset.allCases) { preset in
+                    Button("\(preset.title) — \(preset.subtitle)") {
+                        session.applyQualityPreset(preset)
+                    }
+                }
+            }
+            Picker(L10n.t("Resolution", "分辨率"), selection: Binding(
+                get: { session.currentResolutionChoice },
+                set: { session.setResolutionChoice($0) }
+            )) {
+                Text(session.resolutionTitle(for: "hidpi_100")).tag("hidpi_100")
+                Text(session.resolutionTitle(for: "hidpi_75")).tag("hidpi_75")
+                Text(session.resolutionTitle(for: "1x_100")).tag("1x_100")
+                Text(session.resolutionTitle(for: "1x_75")).tag("1x_75")
+            }
+            Picker(L10n.t("Frame Rate", "帧率"), selection: Binding(
+                get: { session.qualityConfig.targetFps },
+                set: { session.setTargetFps($0) }
+            )) {
+                Text("30 FPS").tag(UInt32(30))
+                Text("60 FPS").tag(UInt32(60))
+                Text("90 FPS").tag(UInt32(90))
+                Text("120 FPS").tag(UInt32(120))
+            }
+            Picker(L10n.t("Scaling", "画面比例"), selection: $session.videoScaleMode) {
+                ForEach(VideoScaleMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            Divider()
+            Toggle(L10n.t("10-bit Color", "10-bit 色彩"), isOn: Binding(
+                get: { session.qualityConfig.prefer10bit },
+                set: { _ in session.toggle10BitColor() }
+            ))
+            Toggle(L10n.t("YUV 4:4:4 Chroma", "YUV 4:4:4 全色度"), isOn: Binding(
+                get: { session.qualityConfig.prefer444 },
+                set: { _ in session.toggle444Color() }
+            ))
+            Divider()
+            Menu(L10n.t("Virtual Display", "虚拟显示器")) {
                 ForEach(VirtualDisplayPreset.allCases) { preset in
                     Button(preset.title) {
                         session.applyVirtualDisplayPreset(preset, window: hostedWindow)
@@ -642,91 +615,6 @@ private struct ViewerVideoDisplayMenu: View {
                     }
                 }
             }
-            Divider()
-            Menu(L10n.t("Quality Preset", "画质场景预设")) {
-                ForEach(QualityPreset.allCases) { preset in
-                    Button("\(preset.title) — \(preset.subtitle)") {
-                        session.applyQualityPreset(preset)
-                    }
-                }
-            }
-            Picker(L10n.t("Text Sharpness (CAS)", "画面锐化 (CAS)"), selection: $session.sharpnessLevel) {
-                ForEach(SharpnessLevel.allCases) { s in
-                    Text(s.title).tag(s)
-                }
-            }
-            Divider()
-            Section(L10n.t("Bitrate", "码率")) {
-                Picker(L10n.t("Bitrate", "码率"), selection: Binding(
-                    get: { session.currentBitrateChoice },
-                    set: { session.setBitrateChoice($0) }
-                )) {
-                    Text(L10n.t("Auto Adaptive", "自动自适应")).tag(0)
-                    Text("10 Mbps").tag(10)
-                    Text("20 Mbps").tag(20)
-                    Text("35 Mbps").tag(35)
-                    Text("50 Mbps").tag(50)
-                    Text("80 Mbps").tag(80)
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            }
-            Divider()
-            Section(L10n.t("Resolution", "分辨率")) {
-                Picker(L10n.t("Resolution", "分辨率"), selection: Binding(
-                    get: { session.currentResolutionChoice },
-                    set: { session.setResolutionChoice($0) }
-                )) {
-                    Text(session.resolutionTitle(for: "hidpi_100")).tag("hidpi_100")
-                    Text(session.resolutionTitle(for: "hidpi_75")).tag("hidpi_75")
-                    Text(session.resolutionTitle(for: "1x_100")).tag("1x_100")
-                    Text(session.resolutionTitle(for: "1x_75")).tag("1x_75")
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            }
-            Divider()
-            Section(L10n.t("Frame Rate", "目标帧率")) {
-                if let notice = session.frameRateLimitNotice {
-                    Text(notice)
-                }
-                Picker(L10n.t("Frame Rate", "目标帧率"), selection: Binding(
-                    get: { session.qualityConfig.targetFps },
-                    set: { session.setTargetFps($0) }
-                )) {
-                    Text("30 FPS").tag(UInt32(30))
-                    Text("60 FPS").tag(UInt32(60))
-                    Text("90 FPS").tag(UInt32(90))
-                    Text("120 FPS").tag(UInt32(120))
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            }
-            Divider()
-            Toggle(L10n.t("10-bit Color", "10-bit 色彩"), isOn: Binding(
-                get: { session.qualityConfig.prefer10bit },
-                set: { _ in session.toggle10BitColor() }
-            ))
-            Toggle(L10n.t("YUV 4:4:4 Chroma", "YUV 4:4:4 全色度"), isOn: Binding(
-                get: { session.qualityConfig.prefer444 },
-                set: { _ in session.toggle444Color() }
-            ))
-            Picker(L10n.t("Scaling", "缩放"), selection: $session.videoScaleMode) {
-                ForEach(VideoScaleMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .pickerStyle(.inline)
-            .labelsHidden()
-            Toggle(L10n.t("Wi-Fi Pacing", "Wi-Fi 平滑 (Pacing)"), isOn: Binding(
-                get: { session.qualityConfig.wifiPacing },
-                set: { v in
-                    var cfg = session.qualityConfig
-                    cfg.wifiPacing = v
-                    session.applyQualityConfig(cfg)
-                    session.showToast(v ? L10n.t("Wi-Fi pacing enabled", "已开启 Wi-Fi 突发平滑") : L10n.t("Wi-Fi pacing disabled", "已关闭 Wi-Fi 突发平滑"))
-                }
-            ))
         } label: {
             ViewerTitleBarIcon(icon: .sliders)
         }
@@ -736,7 +624,7 @@ private struct ViewerVideoDisplayMenu: View {
     }
 }
 
-/// Isolated More Options toolbar menu so submenus stay open without flickering during live streaming.
+/// Isolated More Options toolbar menu — streamlined to essential actions with optimal defaults out of the box.
 private struct ViewerMoreOptionsMenu: View {
     @Bindable var session: RemoteSession
     let hostedWindow: NSWindow?
@@ -748,13 +636,39 @@ private struct ViewerMoreOptionsMenu: View {
     var body: some View {
         let _ = AppLanguageObserver.shared.language
         Menu {
+            Button {
+                showFileBrowser = true
+            } label: {
+                HugeLabel(L10n.t("Remote File Browser", "远端文件浏览器"), icon: .transfers, size: 14)
+            }
+            .disabled(!session.isConnected || session.hostEnforcedViewOnly)
+            Button {
+                session.pickAndSendFiles()
+            } label: {
+                HugeLabel(L10n.t("Send Files / Folders", "发送文件 / 文件夹"), icon: .fileUpload, size: 14)
+            }
+            .disabled(!session.isConnected || session.hostEnforcedViewOnly)
+            Divider()
+            Button {
+                session.takeLocalScreenshot()
+            } label: {
+                HugeLabel(L10n.t("Save Screenshot", "截屏保存到桌面"), icon: .camera, size: 14)
+            }
+            Button {
+                session.toggleRecording()
+            } label: {
+                HugeLabel(
+                    session.isRecording ? L10n.t("Stop Recording", "停止录制") : L10n.t("Record Session (MP4)", "录制会话视频 (MP4)"),
+                    icon: session.isRecording ? .stopCircle : .record,
+                    size: 14
+                )
+            }
+            Divider()
             Menu(L10n.t("Send Shortcut", "发送快捷键")) {
                 Button(L10n.t("⌘ Tab  Switch App", "⌘ Tab  切换应用")) { session.sendShortcut(keyCode: 48, flags: [.command], label: "⌘ Tab") }
                 Button("⌘ Space  Spotlight") { session.sendShortcut(keyCode: 49, flags: [.command], label: "⌘ Space") }
                 Button(L10n.t("⌃ ↑  Mission Control", "⌃ ↑  调度中心")) { session.sendShortcut(keyCode: 126, flags: [.control], label: "⌃ ↑") }
                 Divider()
-                Button(L10n.t("⌘ W  Close Window", "⌘ W  关闭窗口")) { session.sendShortcut(keyCode: 13, flags: [.command], label: "⌘ W") }
-                Button(L10n.t("⌘ Q  Quit App", "⌘ Q  退出应用")) { session.sendShortcut(keyCode: 12, flags: [.command], label: "⌘ Q") }
                 Button(L10n.t("⌘ ⌥ Esc  Force Quit", "⌘ ⌥ Esc  强制退出")) { session.sendShortcut(keyCode: 53, flags: [.command, .option], label: "⌘ ⌥ Esc") }
                 Button(L10n.t("⌃ ⌘ Q  Lock Screen", "⌃ ⌘ Q  锁屏")) { session.sendShortcut(keyCode: 12, flags: [.control, .command], label: "⌃ ⌘ Q") }
                 if !session.customMacros.isEmpty {
@@ -767,91 +681,7 @@ private struct ViewerMoreOptionsMenu: View {
                 }
             }
             .disabled(session.hostEnforcedViewOnly)
-            Menu(L10n.t("Input & Gamepad", "操控映射与游戏手柄")) {
-                Picker(L10n.t("Modifier Remap", "修饰键映射"), selection: $session.modifierRemap) {
-                    ForEach(ModifierRemapMode.allCases) { m in
-                        Text(m.title).tag(m)
-                    }
-                }
-                Picker(L10n.t("Relative Mouse Sensitivity", "相对鼠标灵敏度"), selection: $session.mouseSensitivity) {
-                    ForEach([0.5, 0.75, 1.0, 1.5, 2.0], id: \.self) { sens in
-                        Text(String(format: "%.2gx", sens)).tag(sens)
-                    }
-                }
-                Divider()
-                Toggle(L10n.t("Gamepad Passthrough", "游戏手柄透传"), isOn: Binding(
-                    get: { session.gamepadEnabled },
-                    set: { _ in session.toggleGamepadPassthrough() }
-                ))
-                Picker(L10n.t("Gamepad Profile", "手柄映射方案"), selection: Binding(
-                    get: { session.gamepadProfile },
-                    set: { session.setGamepadProfile($0) }
-                )) {
-                    ForEach(GamepadMappingProfile.allCases) { p in
-                        Text(p.title).tag(p)
-                    }
-                }
-                if !session.connectedGamepads.isEmpty {
-                    Divider()
-                    Text(L10n.t("Connected: \(session.connectedGamepads.joined(separator: ", "))", "已连接手柄：\(session.connectedGamepads.joined(separator: ", "))"))
-                }
-            }
-            Toggle(L10n.t("Capture Shortcuts (⌃⌥Esc exit)", "快捷键透传（⌃⌥Esc 退出）"), isOn: Binding(
-                get: { session.captureShortcuts },
-                set: { _ in session.toggleCaptureShortcuts() }
-            ))
-            Toggle(L10n.t("Relative Mouse Lock (⌃⌥Esc exit)", "相对鼠标锁定（⌃⌥Esc 退出）"), isOn: Binding(
-                get: { session.relativeMouseMode },
-                set: { _ in session.toggleRelativeMouseMode() }
-            ))
-            Divider()
-            if isFullScreen {
-                Toggle(L10n.t("Pin Fullscreen Toolbar", "固定全屏顶部工具栏"), isOn: $fullScreenBarPinned)
-            }
-            Toggle(L10n.t("Local Zero-Latency Cursor", "本地零延迟光标"), isOn: Binding(
-                get: { session.localCursorEnabled },
-                set: { _ in session.toggleLocalCursor() }
-            ))
-            Toggle(L10n.t("Bidirectional Clipboard", "双向剪贴板"), isOn: Binding(
-                get: { session.clipboardSyncEnabled },
-                set: { _ in session.toggleClipboardSync() }
-            ))
-            Toggle(L10n.t("Remote Privacy Screen", "远端防窥黑屏"), isOn: Binding(
-                get: { session.remotePrivacyActive },
-                set: { _ in session.toggleRemotePrivacyScreen() }
-            ))
-            Toggle(L10n.t("Lock Host Physical Input", "锁定被控端物理键鼠"), isOn: Binding(
-                get: { session.remoteInputLocked },
-                set: { _ in session.toggleRemoteInputLock() }
-            ))
-            Divider()
-            Button {
-                showFileBrowser = true
-            } label: {
-                HugeLabel(L10n.t("Remote File Browser", "远端文件浏览器"), icon: .transfers, size: 14)
-            }
-            Button {
-                session.pickAndSendFiles()
-            } label: {
-                HugeLabel(L10n.t("Send Files / Folders", "发送文件 / 文件夹"), icon: .fileUpload, size: 14)
-            }
-            Divider()
-            Button {
-                session.takeLocalScreenshot()
-            } label: {
-                HugeLabel(L10n.t("Save Screenshot to Desktop", "截屏并保存到桌面"), icon: .camera, size: 14)
-            }
-            Button {
-                session.toggleRecording()
-            } label: {
-                HugeLabel(
-                    session.isRecording ? L10n.t("Stop Session Recording", "停止录制会话") : L10n.t("Record Session (HEVC MP4)", "录制会话视频 (MP4)"),
-                    icon: session.isRecording ? .stopCircle : .record,
-                    size: 14
-                )
-            }
-            Divider()
-            Menu(L10n.t("Remote Volume & Power", "远端音量与电源")) {
+            Menu(L10n.t("Remote Power & Volume", "远端音量与电源")) {
                 Button(L10n.t("Volume Up (+10%)", "调高远端音量 (+10%)")) { session.adjustRemoteVolume(delta: 0.1) }
                 Button(L10n.t("Volume Down (-10%)", "调低远端音量 (-10%)")) { session.adjustRemoteVolume(delta: -0.1) }
                 Divider()
@@ -861,22 +691,71 @@ private struct ViewerMoreOptionsMenu: View {
                 Button(L10n.t("Restart Remote Mac…", "重启远端 Mac…")) { confirmRestart = true }
                     .disabled(!session.isConnected || session.hostEnforcedViewOnly)
             }
-            Divider()
-            Button {
-                session.requestKeyframe()
-            } label: {
-                HugeLabel(L10n.t("Refresh Stream", "刷新画面"), icon: .reload, size: 14)
+            Menu(L10n.t("Privacy & Control", "隐私与控制")) {
+                Toggle(L10n.t("Remote Privacy Screen", "远端防窥黑屏"), isOn: Binding(
+                    get: { session.remotePrivacyActive },
+                    set: { _ in session.toggleRemotePrivacyScreen() }
+                ))
+                Toggle(L10n.t("Lock Host Physical Input", "锁定被控端物理键鼠"), isOn: Binding(
+                    get: { session.remoteInputLocked },
+                    set: { _ in session.toggleRemoteInputLock() }
+                ))
+                Divider()
+                Toggle(L10n.t("Input Control", "键鼠控制"), isOn: Binding(
+                    get: { session.inputControlEnabled && !session.hostEnforcedViewOnly },
+                    set: { _ in session.toggleInputControl() }
+                ))
+                .disabled(session.hostEnforcedViewOnly)
+                Toggle(L10n.t("Relative Mouse Lock (⌃⌥Esc)", "相对鼠标锁定（⌃⌥Esc 退出）"), isOn: Binding(
+                    get: { session.relativeMouseMode },
+                    set: { _ in session.toggleRelativeMouseMode() }
+                ))
+                .disabled(session.hostEnforcedViewOnly)
             }
-            Toggle(L10n.t("Titlebar Metrics", "顶部状态指标"), isOn: $session.showHUD)
-            Toggle(L10n.t("Live Latency HUD", "延迟拆解监控浮层"), isOn: $session.showStatsOverlay)
+            Menu(L10n.t("Tools & Diagnostics", "工具与诊断")) {
+                Toggle(L10n.t("Laser Pointer & Annotation", "激光笔 / 屏幕批注"), isOn: Binding(
+                    get: { session.laserAnnotateMode },
+                    set: { _ in session.toggleLaserAnnotate() }
+                ))
+                .disabled(session.hostEnforcedViewOnly)
+                Toggle(L10n.t("Microphone Passthrough", "双向麦克风透传"), isOn: Binding(
+                    get: { session.micPassthroughEnabled },
+                    set: { _ in session.toggleMicPassthrough() }
+                ))
+                .disabled(!session.isConnected || session.hostEnforcedViewOnly)
+                Button {
+                    session.showCollabDrawer.toggle()
+                    if session.showCollabDrawer { session.unreadChatCount = 0 }
+                } label: {
+                    HugeLabel(L10n.t("Chat & Clipboard History", "远程对话与剪贴板历史"), icon: .chat, size: 14)
+                }
+                Divider()
+                Button {
+                    session.requestKeyframe()
+                } label: {
+                    HugeLabel(L10n.t("Refresh Stream", "刷新画面"), icon: .reload, size: 14)
+                }
+                Toggle(L10n.t("Live Latency HUD", "延迟拆解监控浮层"), isOn: $session.showStatsOverlay)
+            }
             Divider()
+            if isFullScreen {
+                Toggle(L10n.t("Pin Fullscreen Toolbar", "固定全屏顶部工具栏"), isOn: $fullScreenBarPinned)
+            }
             Button {
                 hostedWindow?.toggleFullScreen(nil)
             } label: {
                 HugeLabel(L10n.t("Full Screen (⌃⌘F)", "全屏 (⌃⌘F)"), icon: .expand, size: 14)
             }
         } label: {
-            ViewerTitleBarIcon(icon: .moreCircle)
+            ZStack(alignment: .topTrailing) {
+                ViewerTitleBarIcon(icon: .moreCircle)
+                if session.unreadChatCount > 0 {
+                    Circle()
+                        .fill(.red)
+                        .frame(width: 7, height: 7)
+                        .offset(x: -3, y: 3)
+                }
+            }
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)

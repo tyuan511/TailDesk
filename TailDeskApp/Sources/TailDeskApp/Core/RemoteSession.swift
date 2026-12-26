@@ -29,7 +29,7 @@ final class RemoteSession: Identifiable {
     var hostEnforcedViewOnly: Bool = false
     var localCursorEnabled: Bool = true
     var remoteCursorShape: RemoteCursorShape = .arrow
-    var captureShortcuts: Bool = false
+    var captureShortcuts: Bool = true
     var relativeMouseMode: Bool = false
     var clipboardSyncEnabled: Bool = true
     var audioEnabled: Bool = true
@@ -169,7 +169,7 @@ final class RemoteSession: Identifiable {
         self.localCursorEnabled = localCursorEnabled
         self.clipboardSyncEnabled = clipboardSyncEnabled
         self.audioEnabled = machine.preferredAudio ?? audioEnabled
-        self.captureShortcuts = machine.preferredCaptureShortcuts ?? false
+        self.captureShortcuts = machine.preferredCaptureShortcuts ?? true
         self.matchClientResolution = machine.matchClientResolution
         self.sharpnessLevel = sharpnessLevel
         self.modifierRemap = modifierRemap

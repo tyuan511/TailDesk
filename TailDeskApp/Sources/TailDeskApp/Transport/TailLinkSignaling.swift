@@ -13,6 +13,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
     var encrypt: Bool = true
     var features: UInt32 = 0
     var forceTakeover: Bool = false
+    var maxPayload: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case protoVersion = "proto_version"
@@ -26,6 +27,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
         case encrypt
         case features
         case forceTakeover = "force_takeover"
+        case maxPayload = "max_payload"
     }
 
     init(
@@ -39,7 +41,8 @@ struct TailLinkConnectRequest: Codable, Sendable {
         clientUDPPort: UInt16,
         encrypt: Bool = true,
         features: UInt32 = 0,
-        forceTakeover: Bool = false
+        forceTakeover: Bool = false,
+        maxPayload: Int? = nil
     ) {
         self.protoVersion = protoVersion
         self.clientID = clientID
@@ -52,6 +55,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
         self.encrypt = encrypt
         self.features = features
         self.forceTakeover = forceTakeover
+        self.maxPayload = maxPayload
     }
 
     init(from decoder: Decoder) throws {
@@ -67,6 +71,7 @@ struct TailLinkConnectRequest: Codable, Sendable {
         encrypt = try c.decodeIfPresent(Bool.self, forKey: .encrypt) ?? true
         features = try c.decodeIfPresent(UInt32.self, forKey: .features) ?? 0
         forceTakeover = try c.decodeIfPresent(Bool.self, forKey: .forceTakeover) ?? false
+        maxPayload = try c.decodeIfPresent(Int.self, forKey: .maxPayload)
     }
 }
 

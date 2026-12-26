@@ -30,9 +30,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var lastSubmittedPts: CMTime = .invalid
     private var pending: (buffer: CVPixelBuffer, pts: CMTime, dirty: Double, displayNs: UInt64, arrivalNs: UInt64)?
     private var lastEmittedFrame: (buffer: CVPixelBuffer, pts: CMTime, dirty: Double)?
+    private var latestDeliveredFrame: (buffer: CVPixelBuffer, pts: CMTime)?
     private var sampleStreamID: ObjectIdentifier?
     private var trailingTimer: DispatchSourceTimer?
     private var crispSettleTimer: DispatchSourceTimer?
+    private var resubmitTimer: DispatchSourceTimer?
     private let diagnostics = ProcessInfo.processInfo.environment["TAILDESK_STAGE_TIMING"] == "1"
     private var nextLog: UInt64 = 0
     private var ticks = 0
@@ -364,12 +366,36 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             cadence = FrameCadence()
             pending = nil
             lastEmittedFrame = nil
+            latestDeliveredFrame = nil
             trailingTimer?.cancel()
             trailingTimer = nil
             crispSettleTimer?.cancel()
             crispSettleTimer = nil
+            resubmitTimer?.cancel()
+            resubmitTimer = nil
             staticFrameStreak = 0
             nextLog = 0
+        }
+    }
+
+    /// Re-submits the latest captured frame if ScreenCaptureKit stays idle (static desktop)
+    /// when a keyframe/LTR refresh is requested after NAT latching or packet loss.
+    func resubmitLatestFrameIfIdle() {
+        sampleQueue.async { [weak self] in
+            guard let self, self.latestDeliveredFrame != nil, self.resubmitTimer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(flags: [], queue: self.sampleQueue)
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.resubmitTimer?.cancel()
+                self.resubmitTimer = nil
+                guard let latest = self.latestDeliveredFrame else { return }
+                let nextPts = self.monotonicPts(CMTimeAdd(latest.pts, CMTime(value: 16, timescale: 1000)))
+                self.latestDeliveredFrame = (latest.buffer, nextPts)
+                self.onPixelBuffer?(latest.buffer, nextPts, 0.0, 0, tailDeskUptimeNs())
+            }
+            timer.schedule(deadline: .now() + .milliseconds(30))
+            self.resubmitTimer = timer
+            timer.activate()
         }
     }
 
@@ -475,7 +501,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             nextFrameNs = cadence.afterEmission(at: now, period: periodNs)
         }
         if diagnostics { submitted += 1 }
+        resubmitTimer?.cancel()
+        resubmitTimer = nil
         let safePts = monotonicPts(frame.pts)
+        latestDeliveredFrame = (frame.buffer, safePts)
         onPixelBuffer?(frame.buffer, safePts, frame.dirty, frame.displayNs, frame.arrivalNs)
 
         // Post-scroll crisp refinement: when motion stops, macOS stops delivering .complete

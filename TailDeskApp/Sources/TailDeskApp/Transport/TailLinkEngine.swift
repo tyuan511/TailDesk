@@ -72,7 +72,11 @@ private func xorSIMD(_ dst: UnsafeMutablePointer<UInt8>, _ src: UnsafePointer<UI
 }
 
 private func isTailscaleIP(_ ip: String) -> Bool {
-    let parts = ip.split(separator: ".").compactMap { Int($0) }
+    let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if trimmed.hasPrefix("fd7a:115c:a1e0:") {
+        return true
+    }
+    let parts = trimmed.split(separator: ".").compactMap { Int($0) }
     guard parts.count == 4 else { return false }
     return parts[0] == 100 && parts[1] >= 64 && parts[1] <= 127
 }
@@ -1466,7 +1470,12 @@ final class TailLinkEngine: @unchecked Sendable {
 
         let tag = derivedCipher.sessionTag
         let cKey = (derivedCipher.ctrlKey0, derivedCipher.ctrlKey1)
-        let mtuPayload = (viaTailscale || isTailscaleIP(peerIP)) ? 1172 : 1420
+        // A production host receiving a connection from loopback (127.0.0.1 / ::1) when not in
+        // `--dev-host` mode is behind a local tunnel/proxy (e.g. FlClash Tailscale inbound),
+        // whose outer WireGuard MTU is 1280 bytes -> clamp payload to 1172 so video shards fit!
+        let isProxiedLoopback = !allowLoopback && (peerIP == "127.0.0.1" || peerIP == "::1")
+        let hostMTU = (viaTailscale || isTailscaleIP(peerIP) || isProxiedLoopback) ? 1172 : 1420
+        let mtuPayload = req.maxPayload.map { max(800, min(hostMTU, $0)) } ?? hostMTU
         // Keep the host UDP socket unconnected until the first cryptographically authenticated
         // client datagram arrives, so symmetric NATs / FlClash Tailscale proxies that rewrite
         // the client's UDP source IP or port seamlessly latch instead of being dropped.
@@ -1558,6 +1567,7 @@ final class TailLinkEngine: @unchecked Sendable {
         let clientNonce = TailLinkSecurity.randomNonceBase64()
         let initDigest = Data(SHA256.hash(data: Data("TailLink-connect:\(clientEdPub):\(pubB64):\(clientNonce)".utf8)))
         let clientSig = TailLinkSecurity.sign(privateKey: identity.privateKey, label: "client-connect", transcript: initDigest)
+        let clientHintMTU: Int? = isTailscaleIP(host) ? 1172 : nil
         let req = TailLinkConnectRequest(
             protoVersion: TailLinkSecurity.protocolVersion,
             clientID: identity.deviceID,
@@ -1568,7 +1578,8 @@ final class TailLinkEngine: @unchecked Sendable {
             clientSig: clientSig,
             clientUDPPort: localUDPPort,
             encrypt: true,
-            forceTakeover: forceTakeover
+            forceTakeover: forceTakeover,
+            maxPayload: clientHintMTU
         )
 
         switch TailLinkSignalingClient.connectWithEndpoint(host: host, port: port, request: req) {

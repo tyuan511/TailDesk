@@ -761,7 +761,8 @@ struct Phase1Tests {
             clientSig: natSig,
             clientUDPPort: 59999,
             encrypt: true,
-            forceTakeover: true
+            forceTakeover: true,
+            maxPayload: 1172
         )
         var kfRequested = false
         let kfLock = NSLock()
@@ -772,6 +773,7 @@ struct Phase1Tests {
               natResp.ok, natResp.hostUDPPort == fixedUDPPort else {
             fatalError("NAT test connect failed")
         }
+        precondition(natResp.maxPayload == 1172, "expected client MTU hint 1172 to clamp host maxPayload, got \(natResp.maxPayload)")
         let natTranscript = TailLinkSecurity.transcriptHash(
             clientEdPubB64: natClientId.publicKeyBase64,
             hostEdPubB64: natResp.hostEdPub,

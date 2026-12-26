@@ -658,6 +658,7 @@ final class AppState {
 
         bridge.onKeyframeReq = { [weak self] in
             self?.encoder.requestKeyframe()
+            self?.capture.resubmitLatestFrameIfIdle()
         }
 
         bridge.onLTRAck = { [weak self] tok in
@@ -666,6 +667,7 @@ final class AppState {
 
         bridge.onRefreshReq = { [weak self] in
             self?.encoder.requestLTRRefresh()
+            self?.capture.resubmitLatestFrameIfIdle()
         }
 
         bridge.onFrameLost = { [weak self] in

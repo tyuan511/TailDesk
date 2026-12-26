@@ -15,6 +15,8 @@ final class VirtualDisplayManager {
     private(set) var currentLogicalHeight: UInt32 = 0
     private(set) var currentHiDPI: Bool = true
     private(set) var currentRefreshRate: Double = 60.0
+    private var maxPixelsWide: UInt32 = 0
+    private var maxPixelsHigh: UInt32 = 0
     private let queue = DispatchQueue(label: "com.taildesk.virtualdisplay", qos: .userInitiated)
 
     var isActive: Bool {
@@ -46,9 +48,13 @@ final class VirtualDisplayManager {
             return displayID
         }
 
-        // If already created and max bounds accommodate the new resolution, update settings in place.
+        // If already created with matching HiDPI flag and pixel bounds, update settings in place.
+        // Recreate cleanly when flipping HiDPI <-> 1x so WindowServer never retains a stale backing scale.
+        let reqPixelsW = w * (hiDPI ? 2 : 1)
+        let reqPixelsH = h * (hiDPI ? 2 : 1)
         if let existing = virtualDisplay, displayID != 0,
-           w * (hiDPI ? 2 : 1) <= 5120, h * (hiDPI ? 2 : 1) <= 3200 {
+           currentHiDPI == hiDPI,
+           reqPixelsW <= maxPixelsWide, reqPixelsH <= maxPixelsHigh {
             if applySettings(to: existing, logicalWidth: w, logicalHeight: h, hiDPI: hiDPI, refreshRate: hz) {
                 currentLogicalWidth = w
                 currentLogicalHeight = h
@@ -65,14 +71,16 @@ final class VirtualDisplayManager {
             return nil
         }
 
+        let maxW = max(5120, reqPixelsW)
+        let maxH = max(3200, reqPixelsH)
         let descriptor = descCls.init()
         setObject(descriptor, selector: "setName:", value: name as NSString)
         setObject(descriptor, selector: "setDispatchQueue:", value: queue)
         setUInt32(descriptor, selector: "setVendorID:", value: 0x5444) // "TD"
         setUInt32(descriptor, selector: "setProductID:", value: 0x0001)
         setUInt32(descriptor, selector: "setSerialNum:", value: 0x0001)
-        setUInt32(descriptor, selector: "setMaxPixelsWide:", value: max(5120, w * 2))
-        setUInt32(descriptor, selector: "setMaxPixelsHigh:", value: max(3200, h * 2))
+        setUInt32(descriptor, selector: "setMaxPixelsWide:", value: maxW)
+        setUInt32(descriptor, selector: "setMaxPixelsHigh:", value: maxH)
         // Reasonable 16" physical size in mm for proper macOS font scaling / DPI
         setCGSize(descriptor, selector: "setSizeInMillimeters:", value: CGSize(width: 345.0, height: 215.0))
         // sRGB primaries (D65)
@@ -98,6 +106,8 @@ final class VirtualDisplayManager {
         self.currentLogicalHeight = h
         self.currentHiDPI = hiDPI
         self.currentRefreshRate = hz
+        self.maxPixelsWide = maxW
+        self.maxPixelsHigh = maxH
         return did
     }
 
@@ -106,6 +116,8 @@ final class VirtualDisplayManager {
         displayID = 0
         currentLogicalWidth = 0
         currentLogicalHeight = 0
+        maxPixelsWide = 0
+        maxPixelsHigh = 0
     }
 
     private func applySettings(
@@ -120,15 +132,12 @@ final class VirtualDisplayManager {
             return false
         }
 
-        var modes: [AnyObject] = []
-        if let mPrimary = allocInitMode(modeCls, width: logicalWidth, height: logicalHeight, refreshRate: refreshRate) {
-            modes.append(mPrimary)
+        // Advertise a single deterministic mode so macOS WindowServer stays locked to the
+        // requested logical size and refresh rate instead of oscillating between modes.
+        guard let mPrimary = allocInitMode(modeCls, width: logicalWidth, height: logicalHeight, refreshRate: refreshRate) else {
+            return false
         }
-        if refreshRate != 60.0,
-           let m60 = allocInitMode(modeCls, width: logicalWidth, height: logicalHeight, refreshRate: 60.0) {
-            modes.append(m60)
-        }
-        guard !modes.isEmpty else { return false }
+        let modes: [AnyObject] = [mPrimary]
 
         let settings = settingsCls.init()
         setUInt32(settings, selector: "setHiDPI:", value: hiDPI ? 1 : 0)

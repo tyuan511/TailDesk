@@ -563,14 +563,39 @@ private struct ViewerVideoDisplayMenu: View {
                     }
                 }
             }
-            Picker(L10n.t("Resolution", "分辨率"), selection: Binding(
-                get: { session.currentResolutionChoice },
-                set: { session.setResolutionChoice($0) }
-            )) {
-                Text(session.resolutionTitle(for: "hidpi_100")).tag("hidpi_100")
-                Text(session.resolutionTitle(for: "hidpi_75")).tag("hidpi_75")
-                Text(session.resolutionTitle(for: "1x_100")).tag("1x_100")
-                Text(session.resolutionTitle(for: "1x_75")).tag("1x_75")
+            Menu(L10n.t("Resolution", "分辨率")) {
+                Section(L10n.t("Current Display", "当前屏幕")) {
+                    Picker(L10n.t("Current Display", "当前屏幕"), selection: Binding(
+                        get: { session.currentResolutionChoice },
+                        set: { session.setResolutionChoice($0) }
+                    )) {
+                        Text(session.resolutionTitle(for: "hidpi_100")).tag("hidpi_100")
+                        Text(session.resolutionTitle(for: "hidpi_75")).tag("hidpi_75")
+                        Text(session.resolutionTitle(for: "1x_100")).tag("1x_100")
+                        Text(session.resolutionTitle(for: "1x_75")).tag("1x_75")
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                }
+                Divider()
+                Section(L10n.t("Virtual Display", "虚拟屏")) {
+                    ForEach(VirtualDisplayPreset.allCases) { preset in
+                        Toggle(preset.title, isOn: Binding(
+                            get: { session.matchClientResolution && session.activeVirtualPreset == preset },
+                            set: { enabled in
+                                if enabled || session.activeVirtualPreset != preset {
+                                    session.applyVirtualDisplayPreset(preset, window: hostedWindow)
+                                }
+                            }
+                        ))
+                    }
+                    if session.matchClientResolution {
+                        Divider()
+                        Button(L10n.t("Restore Physical Display", "还原物理显示器")) {
+                            session.toggleMatchClientResolution(for: hostedWindow)
+                        }
+                    }
+                }
             }
             Picker(L10n.t("Frame Rate", "帧率"), selection: Binding(
                 get: { session.qualityConfig.targetFps },
@@ -595,20 +620,6 @@ private struct ViewerVideoDisplayMenu: View {
                 get: { session.qualityConfig.prefer444 },
                 set: { _ in session.toggle444Color() }
             ))
-            Divider()
-            Menu(L10n.t("Virtual Display", "虚拟显示器")) {
-                ForEach(VirtualDisplayPreset.allCases) { preset in
-                    Button(preset.title) {
-                        session.applyVirtualDisplayPreset(preset, window: hostedWindow)
-                    }
-                }
-                if session.matchClientResolution {
-                    Divider()
-                    Button(L10n.t("Restore Host Physical Display", "还原被控端物理显示器")) {
-                        session.toggleMatchClientResolution(for: hostedWindow)
-                    }
-                }
-            }
         } label: {
             ViewerTitleBarIcon(icon: .sliders)
         }

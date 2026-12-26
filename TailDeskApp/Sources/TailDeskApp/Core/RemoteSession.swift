@@ -171,6 +171,7 @@ final class RemoteSession: Identifiable {
         self.audioEnabled = machine.preferredAudio ?? audioEnabled
         self.captureShortcuts = machine.preferredCaptureShortcuts ?? true
         self.matchClientResolution = machine.matchClientResolution
+        self.activeVirtualPreset = machine.preferredVirtualPreset ?? .matchLocal
         self.sharpnessLevel = sharpnessLevel
         self.modifierRemap = modifierRemap
         self.preferTabbedWindows = preferTabbedWindows
@@ -257,11 +258,10 @@ final class RemoteSession: Identifiable {
                     if let payload = self.encodeQualityConfigJSON(self.qualityConfig) {
                         self.bridge.sendControlJSON(payload)
                     }
-                    if self.desiredRemoteDisplayID != 0 {
-                        self.selectRemoteDisplay(self.desiredRemoteDisplayID)
-                    }
                     if self.matchClientResolution {
-                        self.syncClientResolutionToHost()
+                        self.sendVirtualDisplayPresetToHost(self.activeVirtualPreset)
+                    } else if self.desiredRemoteDisplayID != 0 {
+                        self.selectRemoteDisplay(self.desiredRemoteDisplayID)
                     }
                 } else if state == "disconnected" {
                     self.isConnected = false
@@ -662,6 +662,7 @@ final class RemoteSession: Identifiable {
         updated.preferredCaptureShortcuts = captureShortcuts
         updated.preferredDisplayID = activeRemoteDisplayID != 0 ? activeRemoteDisplayID : nil
         updated.matchClientResolution = matchClientResolution
+        updated.preferredVirtualPreset = matchClientResolution ? activeVirtualPreset : nil
         machine = updated
         onPersistDevicePrefs?(updated)
     }
@@ -879,7 +880,31 @@ final class RemoteSession: Identifiable {
         }
         activeVirtualPreset = preset
         matchClientResolution = true
-        persistPerDevicePreferences()
+        let targetHiDPI: Bool
+        if let dims = preset.dimensions {
+            targetHiDPI = dims.hiDPI
+        } else {
+            let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+            targetHiDPI = (screen?.backingScaleFactor ?? 2.0) >= 1.5
+        }
+        if qualityConfig.hidpi != targetHiDPI || qualityConfig.scale < 0.99 {
+            var cfg = qualityConfig
+            cfg.hidpi = targetHiDPI
+            cfg.scale = 1.0
+            applyQualityConfig(cfg)
+        } else {
+            persistPerDevicePreferences()
+        }
+        sendVirtualDisplayPresetToHost(preset, window: window)
+        if preset == .matchLocal {
+            showToast(L10n.t("Matched virtual display to local screen", "虚拟屏已自适应匹配本机屏幕"))
+        } else {
+            showToast(L10n.t("Virtual display: \(preset.title)", "已切换虚拟屏：\(preset.title)"))
+        }
+    }
+
+    private func sendVirtualDisplayPresetToHost(_ preset: VirtualDisplayPreset, window: NSWindow? = nil) {
+        guard isConnected else { return }
         if let dims = preset.dimensions {
             if let json = encodeControlJSON([
                 "type": "match_resolution",
@@ -891,10 +916,8 @@ final class RemoteSession: Identifiable {
             ]) {
                 bridge.sendControlJSON(json)
             }
-            showToast(L10n.t("Virtual display: \(preset.title)", "已切换虚拟屏：\(preset.title)"))
         } else {
             syncClientResolutionToHost(window: window)
-            showToast(L10n.t("Matched virtual display to local screen", "虚拟屏已自适应匹配本机屏幕"))
         }
     }
 
@@ -1311,6 +1334,14 @@ final class RemoteSession: Identifiable {
             if let raw = obj["shape"] as? String,
                let shape = RemoteCursorShape(rawValue: raw) {
                 remoteCursorShape = shape
+            }
+        case "virtual_display_state":
+            if let active = obj["active"] as? Bool {
+                matchClientResolution = active
+                persistPerDevicePreferences()
+                if obj["headless_only"] as? Bool == true {
+                    showToast(L10n.t("Host has no physical monitor; keeping virtual display active", "被控端未接物理显示器，已保持虚拟屏开启"))
+                }
             }
         case "privacy_state":
             if let en = obj["enabled"] as? Bool {

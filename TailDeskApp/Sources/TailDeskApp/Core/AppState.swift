@@ -305,6 +305,8 @@ final class AppState {
     private var desiredRemoteDisplayID: UInt32 = 0
     private var dynamicScale: Double = 1.0
     private var lastDynamicScaleNs: UInt64 = 0
+    private var pendingDynamicScale: Double?
+    private var pendingDynamicScaleSinceNs: UInt64 = 0
     private var hostConfigTask: Task<Void, Never>?
     private var activeHostQuality: QualityConfig?
     private var hostQuality: QualityConfig { activeHostQuality ?? qualityConfig }
@@ -675,6 +677,7 @@ final class AppState {
                         self.resetDynamicScale()
                         if self.virtualDisplay.isActive {
                             self.virtualDisplay.destroy()
+                            self.capture.invalidateContentCache()
                             Task { await self.refreshLocalDisplays() }
                         }
                         if !self.isHosting {
@@ -719,7 +722,7 @@ final class AppState {
             Task { @MainActor in
                 guard let self else { return }
                 self.lastBitrateUpdate = update
-                self.evaluateDynamicResolution(targetMbps: update.targetBitrateMbps)
+                self.evaluateDynamicResolution(update: update)
             }
         }
 
@@ -1095,6 +1098,7 @@ final class AppState {
                 e.machine.preferredCaptureShortcuts = saved.preferredCaptureShortcuts
                 e.machine.preferredDisplayID = saved.preferredDisplayID
                 e.machine.matchClientResolution = saved.matchClientResolution
+                e.machine.preferredVirtualPreset = saved.preferredVirtualPreset
                 for alt in saved.alternateHosts where !alt.isEmpty && alt != e.host && !e.machine.alternateHosts.contains(alt) {
                     e.machine.alternateHosts.append(alt)
                 }
@@ -1306,6 +1310,7 @@ final class AppState {
         hostSessionViewOnly = (hostAccessPolicy == .viewOnly)
         if virtualDisplay.isActive {
             virtualDisplay.destroy()
+            capture.invalidateContentCache()
             Task { await refreshLocalDisplays() }
         }
         speakerMute.restore()
@@ -1464,6 +1469,7 @@ final class AppState {
         hostSessionViewOnly = (hostAccessPolicy == .viewOnly)
         if virtualDisplay.isActive {
             virtualDisplay.destroy()
+            capture.invalidateContentCache()
             Task { await refreshLocalDisplays() }
         }
         speakerMute.restore()
@@ -1487,32 +1493,55 @@ final class AppState {
         }
         dynamicScale = 1.0
         lastDynamicScaleNs = 0
+        pendingDynamicScale = nil
+        pendingDynamicScaleSinceNs = 0
         AudioAACELDEncoder.shared.reset()
     }
 
-    private func evaluateDynamicResolution(targetMbps: Double) {
+    private func evaluateDynamicResolution(update: BitrateUpdate) {
         guard isHostRoleActive, sessionState == "connected", hostQuality.preset == .auto else { return }
-        // Protect native Retina sharpness during normal scrolling/browsing; only downscale
-        // under sustained severe bandwidth starvation (< 8 Mbps) and recover promptly (>= 10.5 Mbps).
+        let targetMbps = update.targetBitrateMbps
+        let healthyLAN = update.rttMs > 0 && update.rttMs < 8.0 && update.lossPct < 1.0
+        // Protect native Retina sharpness on healthy LAN and during normal scrolling/browsing;
+        // only downscale under sustained severe bandwidth starvation (< 7.5 Mbps) and require
+        // continuous persistence so transient jitter never causes resolution ping-pong.
         let desiredScale: Double
-        if targetMbps < 4.5 {
+        if healthyLAN {
+            desiredScale = 1.0
+        } else if targetMbps < 4.0 {
             desiredScale = 0.60
-        } else if targetMbps < 8.0 {
+        } else if targetMbps < 7.5 {
             desiredScale = 0.80
-        } else if targetMbps >= 10.5 {
+        } else if targetMbps >= 11.5 {
             desiredScale = 1.0
         } else {
+            pendingDynamicScale = nil
+            pendingDynamicScaleSinceNs = 0
             return
         }
-        guard abs(desiredScale - dynamicScale) > 0.01 else { return }
+        if abs(desiredScale - dynamicScale) <= 0.01 {
+            pendingDynamicScale = nil
+            pendingDynamicScaleSinceNs = 0
+            return
+        }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let isDowngrade = desiredScale < dynamicScale
-        let cooldownNs: UInt64 = isDowngrade ? 3_500_000_000 : 2_500_000_000
-        if lastDynamicScaleNs != 0 && nowNs &- lastDynamicScaleNs < cooldownNs {
+        let holdNs: UInt64 = isDowngrade ? 3_000_000_000 : 2_500_000_000
+        if pendingDynamicScale != desiredScale {
+            pendingDynamicScale = desiredScale
+            pendingDynamicScaleSinceNs = nowNs
+            return
+        }
+        if nowNs &- pendingDynamicScaleSinceNs < holdNs {
+            return
+        }
+        if lastDynamicScaleNs != 0 && nowNs &- lastDynamicScaleNs < holdNs {
             return
         }
         dynamicScale = desiredScale
         lastDynamicScaleNs = nowNs
+        pendingDynamicScale = nil
+        pendingDynamicScaleSinceNs = 0
 
         updateHostCapture(targetMbps: targetMbps)
     }
@@ -1590,14 +1619,11 @@ final class AppState {
             await previousCapture?.value
             guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else { return }
             do {
-                if hostDisplays.isEmpty {
-                    await refreshLocalDisplays()
-                }
+                await refreshLocalDisplays()
                 if hostDisplays.isEmpty && headlessVirtualDisplay && VirtualDisplayManager.isSupported {
                     if let vid = virtualDisplay.createOrUpdate(logicalWidth: 1920, logicalHeight: 1200, hiDPI: true, refreshRate: 60.0) {
                         hostActiveDisplayID = vid
-                        try? await Task.sleep(nanoseconds: 250_000_000)
-                        await refreshLocalDisplays()
+                        await waitForVirtualDisplayReady(displayID: vid, expectedLogicalWidth: 1920, expectedLogicalHeight: 1200, expectedHiDPI: true)
                         appendLog(L10n.t("Created headless virtual display (\(vid))", "无头模式已自动创建虚拟显示器 (\(vid))"))
                     }
                 }
@@ -1664,18 +1690,46 @@ final class AppState {
         }
     }
 
-    func switchHostDisplay(to displayID: UInt32) {
+    func switchHostDisplay(to displayID: UInt32, forceRestart: Bool = false) {
         let sameDisplay = (hostActiveDisplayID == displayID)
         hostActiveDisplayID = displayID
         injector.activeDisplayID = displayID
         if isHosting && sessionState == "connected" {
-            if sameDisplay && captureTask != nil {
+            if sameDisplay && !forceRestart && captureTask != nil {
                 encoder.requestKeyframe()
                 capture.resubmitLatestFrameIfIdle()
             } else {
                 startHostCaptureIfNeeded()
             }
         }
+    }
+
+    private func waitForVirtualDisplayReady(
+        displayID: CGDirectDisplayID,
+        expectedLogicalWidth: UInt32,
+        expectedLogicalHeight: UInt32,
+        expectedHiDPI: Bool
+    ) async {
+        capture.invalidateContentCache()
+        let expectedScale = expectedHiDPI ? 2.0 : 1.0
+        for _ in 0..<15 {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
+            await refreshLocalDisplays()
+            if let disp = hostDisplays.first(where: { $0.id == displayID }),
+               disp.width > 0, disp.height > 0 {
+                let logicalW = UInt32((Double(disp.width) / max(1.0, disp.backingScale)).rounded())
+                let logicalH = UInt32((Double(disp.height) / max(1.0, disp.backingScale)).rounded())
+                let sizeMatches = abs(Int(logicalW) - Int(expectedLogicalWidth)) <= 4 &&
+                                  abs(Int(logicalH) - Int(expectedLogicalHeight)) <= 4
+                let scaleMatches = abs(disp.backingScale - expectedScale) < 0.25
+                if sizeMatches && scaleMatches {
+                    capture.invalidateContentCache()
+                    return
+                }
+            }
+        }
+        capture.invalidateContentCache()
     }
 
     private func sendDisplaysToClient() {
@@ -2000,6 +2054,7 @@ final class AppState {
             machines[idx].preferredCaptureShortcuts = updated.preferredCaptureShortcuts
             machines[idx].preferredDisplayID = updated.preferredDisplayID
             machines[idx].matchClientResolution = updated.matchClientResolution
+            machines[idx].preferredVirtualPreset = updated.preferredVirtualPreset
             HostEnvironment.saveMachines(machines)
         }
     }
@@ -2065,6 +2120,8 @@ final class AppState {
         activeHostQuality = cfg
         dynamicScale = 1.0
         lastDynamicScaleNs = 0
+        pendingDynamicScale = nil
+        pendingDynamicScaleSinceNs = 0
         bridge.setQuality(cfg)
         updateHostCapture()
     }
@@ -2410,23 +2467,49 @@ final class AppState {
                     let hiDPI = (obj["hidpi"] as? Bool) ?? true
                     let hz = (obj["refresh_rate"] as? NSNumber)?.doubleValue ?? 60.0
                     if let vid = virtualDisplay.createOrUpdate(logicalWidth: w, logicalHeight: h, hiDPI: hiDPI, refreshRate: hz) {
+                        capture.invalidateContentCache()
                         matchResolutionTask = Task { @MainActor [weak self] in
-                            try? await Task.sleep(nanoseconds: 250_000_000)
-                            guard let self, !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected", self.virtualDisplay.isActive, self.virtualDisplay.displayID == vid else { return }
-                            await self.refreshLocalDisplays()
-                            self.switchHostDisplay(to: vid)
+                            guard let self else { return }
+                            await self.waitForVirtualDisplayReady(
+                                displayID: vid,
+                                expectedLogicalWidth: w,
+                                expectedLogicalHeight: h,
+                                expectedHiDPI: hiDPI
+                            )
+                            guard !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected", self.virtualDisplay.isActive, self.virtualDisplay.displayID == vid else { return }
+                            self.switchHostDisplay(to: vid, forceRestart: true)
                             self.sendDisplaysToClient()
                             self.appendLog(L10n.t("Matched virtual display to \(w)×\(h) (\(hiDPI ? "HiDPI" : "1x"))", "已创建自适应虚拟屏 \(w)×\(h) (\(hiDPI ? "HiDPI" : "1x"))"))
                         }
                     }
                 } else if !enabled && virtualDisplay.isActive {
-                    virtualDisplay.destroy()
+                    let activeVirtualID = virtualDisplay.displayID
                     matchResolutionTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(nanoseconds: 200_000_000)
-                        guard let self, !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
-                        await self.refreshLocalDisplays()
+                        guard let self else { return }
+                        let current = await ScreenCaptureEngine.enumerateDisplays()
+                        let hasPhysical = current.contains(where: { $0.id != activeVirtualID })
+                        guard !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
+                        if !hasPhysical {
+                            // Headless Mac mini: keep the sole virtual display alive instead of going black.
+                            if let json = self.encodeControlJSON(["type": "virtual_display_state", "active": true, "headless_only": true]) {
+                                self.bridge.sendControlJSON(json)
+                            }
+                            self.sendDisplaysToClient()
+                            return
+                        }
+                        self.virtualDisplay.destroy()
+                        self.capture.invalidateContentCache()
+                        for _ in 0..<10 {
+                            try? await Task.sleep(nanoseconds: 60_000_000)
+                            guard !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
+                            await self.refreshLocalDisplays()
+                            if !self.hostDisplays.contains(where: { $0.id == activeVirtualID }), !self.hostDisplays.isEmpty {
+                                break
+                            }
+                        }
+                        self.capture.invalidateContentCache()
                         if let primary = self.hostDisplays.first(where: { $0.isPrimary }) ?? self.hostDisplays.first {
-                            self.switchHostDisplay(to: primary.id)
+                            self.switchHostDisplay(to: primary.id, forceRestart: true)
                             self.sendDisplaysToClient()
                         }
                     }

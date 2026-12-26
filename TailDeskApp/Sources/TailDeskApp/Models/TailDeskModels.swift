@@ -52,6 +52,7 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
     var preferredCaptureShortcuts: Bool? = nil
     var preferredDisplayID: UInt32? = nil
     var matchClientResolution: Bool = false
+    var preferredVirtualPreset: VirtualDisplayPreset? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, name, host, port, pin, notes
@@ -65,6 +66,7 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
         case preferredCaptureShortcuts = "preferred_capture_shortcuts"
         case preferredDisplayID = "preferred_display_id"
         case matchClientResolution = "match_client_resolution"
+        case preferredVirtualPreset = "preferred_virtual_preset"
     }
 
     init(
@@ -83,7 +85,8 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
         preferredAudio: Bool? = nil,
         preferredCaptureShortcuts: Bool? = nil,
         preferredDisplayID: UInt32? = nil,
-        matchClientResolution: Bool = false
+        matchClientResolution: Bool = false,
+        preferredVirtualPreset: VirtualDisplayPreset? = nil
     ) {
         self.id = id
         self.name = name
@@ -101,6 +104,7 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
         self.preferredCaptureShortcuts = preferredCaptureShortcuts
         self.preferredDisplayID = preferredDisplayID
         self.matchClientResolution = matchClientResolution
+        self.preferredVirtualPreset = preferredVirtualPreset
     }
 
     init(from decoder: Decoder) throws {
@@ -121,6 +125,7 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
         preferredCaptureShortcuts = try c.decodeIfPresent(Bool.self, forKey: .preferredCaptureShortcuts)
         preferredDisplayID = try c.decodeIfPresent(UInt32.self, forKey: .preferredDisplayID)
         matchClientResolution = try c.decodeIfPresent(Bool.self, forKey: .matchClientResolution) ?? false
+        preferredVirtualPreset = try c.decodeIfPresent(VirtualDisplayPreset.self, forKey: .preferredVirtualPreset)
     }
 }
 
@@ -347,7 +352,7 @@ struct ConnectionAuditRecord: Codable, Identifiable, Sendable {
     var durationSeconds: UInt64
 }
 
-enum VirtualDisplayPreset: String, CaseIterable, Identifiable, Sendable {
+enum VirtualDisplayPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     case matchLocal = "match_local"
     case fhd1080 = "1920x1080"
     case qhd1440 = "2560x1440"

@@ -4740,13 +4740,22 @@ final class TailLinkEngine: @unchecked Sendable {
         let isMildCongestion = !isHeavyCongestion && (sustainedQueue || earlyOwdQueue || (rttQueue > 22.0 && instLoss >= 1.5) || (instLoss >= 2.5 && rttQueue > 6.0))
         let isRandomLossOnly = !isHeavyCongestion && !isMildCongestion && (lossPct >= 0.25 || instLoss >= 0.4)
 
+        // Distinguish genuine link saturation from an app-limited static/idle desktop
+        // (e.g. 2 Mbps idle traffic on a 32+ Mbps LAN) so a brief jitter blip never
+        // crashes bitrate down to minBitrate and triggers resolution ping-pong.
+        let appLimited = (deliv < max(6.0, targetBitrateMbps * 0.35)) && (pacerVideoBytes < 16 * 1024) && (lossStreak < 3)
+
         let reason: String
         if isHeavyCongestion {
             lossStreak += 1; cleanStreak = 0
-            let delivCap = deliv > 2.0 ? max(cfg.minBitrateMbps, deliv * 0.85) : targetBitrateMbps * 0.75
+            let severeLoss = instLoss >= 5.0 || lossPct >= 8.0
+            let rawDelivCap = deliv > 2.0 ? max(cfg.minBitrateMbps, deliv * 0.85) : targetBitrateMbps * 0.75
+            let delivCap = (appLimited && !severeLoss) ? max(targetBitrateMbps * 0.70, rawDelivCap) : rawDelivCap
             targetBitrateMbps = max(cfg.minBitrateMbps, min(targetBitrateMbps * 0.75, delivCap))
             drainUntilNs = now &+ 280_000_000
-            pacingRateMbps = max(cfg.minBitrateMbps, min(targetBitrateMbps * 0.88, deliv > 2.0 ? deliv * 0.78 : targetBitrateMbps * 0.85))
+            let rawPaceCap = deliv > 2.0 ? deliv * 0.78 : targetBitrateMbps * 0.85
+            let paceCap = (appLimited && !severeLoss) ? max(targetBitrateMbps * 0.82, rawPaceCap) : rawPaceCap
+            pacingRateMbps = max(cfg.minBitrateMbps, min(targetBitrateMbps * 0.88, paceCap))
             if hasActiveFile {
                 targetBitrateMbps = min(targetBitrateMbps, max(cfg.minBitrateMbps, pacingRateMbps * 0.64))
             }
@@ -4756,7 +4765,8 @@ final class TailLinkEngine: @unchecked Sendable {
             reason = "congestion_drain"
         } else if isMildCongestion {
             lossStreak += 1; cleanStreak = 0
-            let delivCap = (deliv > 2.0 && targetBitrateMbps > deliv * 0.94) ? deliv * 0.92 : targetBitrateMbps * 0.92
+            let rawDelivCap = (deliv > 2.0 && targetBitrateMbps > deliv * 0.94) ? deliv * 0.92 : targetBitrateMbps * 0.92
+            let delivCap = appLimited ? max(targetBitrateMbps * 0.85, rawDelivCap) : rawDelivCap
             targetBitrateMbps = max(cfg.minBitrateMbps, min(targetBitrateMbps * 0.92, delivCap))
             pacingRateMbps = max(cfg.minBitrateMbps, min(cfg.maxBitrateMbps * 1.12, targetBitrateMbps * 0.96))
             if hasActiveFile {

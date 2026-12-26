@@ -281,8 +281,14 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         var content: SCShareableContent
         var usedCache = false
         let existingCache = cacheLock.withLock { cachedContent }
+        let cacheMatchesDisplay = existingCache.map { cached in
+            if displayID != 0 {
+                return cached.displays.contains(where: { $0.displayID == displayID })
+            }
+            return !cached.displays.isEmpty
+        } ?? false
         if let cached = existingCache,
-           cached.displays.contains(where: { $0.displayID == displayID }) || !cached.displays.isEmpty,
+           cacheMatchesDisplay,
            (targetWindowID == nil || cached.windows.contains(where: { $0.windowID == targetWindowID })) {
             content = cached
             usedCache = true

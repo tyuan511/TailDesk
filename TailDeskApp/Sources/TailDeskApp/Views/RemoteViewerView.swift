@@ -273,12 +273,6 @@ struct RemoteViewerView: View {
                     Text(session.machine.name)
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
-                    Text(session.connectionPathLabel)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.07), in: Capsule())
                     if session.hostEnforcedViewOnly {
                         Text(L10n.t("View-Only", "仅限观看"))
                             .font(.caption2.weight(.semibold))

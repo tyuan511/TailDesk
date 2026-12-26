@@ -83,13 +83,4 @@ enum L10n {
     nonisolated static func t(_ en: String, _ zh: String) -> String {
         LocalizationStore.shared.isChinese ? zh : en
     }
-
-    nonisolated static func sourceLabel(for code: String) -> String {
-        switch code {
-        case "saved": t("Saved", "已保存")
-        case "lan": t("LAN", "局域网")
-        case "tailscale": "Tailscale"
-        default: code
-        }
-    }
 }

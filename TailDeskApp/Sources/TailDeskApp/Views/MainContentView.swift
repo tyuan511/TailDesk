@@ -806,7 +806,7 @@ private struct DeviceCard: View {
                     .frame(height: 24)
 
                     HStack(spacing: 5) {
-                        Text("\(entry.host) · \(L10n.sourceLabel(for: entry.source))")
+                        Text(entry.host)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)

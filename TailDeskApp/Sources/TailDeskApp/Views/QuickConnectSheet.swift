@@ -89,7 +89,7 @@ struct QuickConnectSheet: View {
                                                     .background(Color.primary.opacity(0.06), in: Capsule())
                                             }
                                         }
-                                        Text("\(entry.host) · \(L10n.sourceLabel(for: entry.source))")
+                                        Text(entry.host)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }

@@ -232,6 +232,8 @@ final class AppState {
     private let inputDecoder = JSONDecoder()
 
     private var captureTask: Task<Void, Never>?
+    private var prewarmTask: Task<Void, Never>?
+    private var hostSessionGen: UInt64 = 0
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
@@ -581,6 +583,7 @@ final class AppState {
                 self.sessionMessage = msg
                 self.appendLog("[\(state)] \(msg)")
                 if state == "connected" {
+                    self.hostSessionGen &+= 1
                     if self.isHostRoleActive {
                         self.powerAssertions.wakeDisplay()
                         self.audioPlayer.start()
@@ -603,6 +606,8 @@ final class AppState {
                         self.syncHostControlBar()
                     }
                 } else if state == "disconnected" || (state == "listening" && wasConnected) {
+                    self.hostSessionGen &+= 1
+                    let gen = self.hostSessionGen
                     self.clipboardSync.stop()
                     self.cursorMonitor.stop()
                     self.audioPlayer.stop()
@@ -633,7 +638,9 @@ final class AppState {
                         self.connectedHostPeerName = ""
                         self.hostSessionViewOnly = (self.hostAccessPolicy == .viewOnly)
                         self.injector.releaseAll()
-                        self.captureTask?.cancel()
+                        let prevCapture = self.captureTask
+                        self.captureTask = nil
+                        prevCapture?.cancel()
                         self.matchResolutionTask?.cancel()
                         self.matchResolutionTask = nil
                         self.resetDynamicScale()
@@ -642,10 +649,13 @@ final class AppState {
                             Task { await self.refreshLocalDisplays() }
                         }
                         if !self.isHosting {
-                            self.encoder.invalidate()
+                            let enc = self.encoder
+                            Task.detached(priority: .userInitiated) { enc.invalidate() }
                         } else {
                             self.encoder.requestKeyframe()
                         }
+                        await prevCapture?.value
+                        guard self.hostSessionGen == gen, self.sessionState != "connected" else { return }
                         await self.capture.stop()
                         if self.autoLockOnDisconnect && self.devHostPort == nil && self.benchScene == nil && self.benchConnectTarget == nil {
                             PrivacyShield.lockHostScreen()
@@ -1271,8 +1281,10 @@ final class AppState {
         }
         speakerMute.restore()
         injector.releaseAll()
+        hostSessionGen &+= 1
         Task { await capture.stop() }
-        encoder.invalidate()
+        let enc = encoder
+        Task.detached(priority: .userInitiated) { enc.invalidate() }
         bridge.stopHost()
         isHosting = false
         isHostRoleActive = false
@@ -1428,7 +1440,8 @@ final class AppState {
         speakerMute.restore()
         injector.releaseAll()
         Task { await capture.stop() }
-        encoder.invalidate()
+        let enc = encoder
+        Task.detached(priority: .userInitiated) { enc.invalidate() }
         bridge.disconnect()
         sessionState = isHosting ? "listening" : "idle"
         sessionMessage = L10n.t("Disconnected", "已断开远端连接")
@@ -1489,8 +1502,14 @@ final class AppState {
             let use10 = cfg.prefer10bit && self.codecStatus.supports10Bit
             if let dims = await self.capture.updateConfig(config: cfg, use10Bit: use10, use444: use444, showsCursor: !self.hostHideCursor) {
                 guard !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
-                if self.encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps) {
+                let enc = self.encoder
+                let recreated = await Task.detached(priority: .userInitiated) {
+                    enc.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
+                }.value
+                guard !Task.isCancelled, self.isHostRoleActive, self.sessionState == "connected" else { return }
+                if recreated {
                     self.encoder.requestKeyframe()
+                    self.capture.resubmitLatestFrameIfIdle()
                 }
                 guard let targetMbps else { return }
                 let pct = Int((cfg.scale * 100).rounded())
@@ -1503,12 +1522,14 @@ final class AppState {
     }
 
     private func prewarmHostPipeline() {
+        prewarmTask?.cancel()
         let displayID = hostActiveDisplayID
         let cfg = qualityConfig
         let targetWID = benchWindowID
-        Task { [weak self] in
-            guard let self else { return }
+        prewarmTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.sessionState != "connected" else { return }
             if let dims = await self.capture.prewarm(displayID: displayID, config: cfg, targetWindowID: targetWID) {
+                guard !Task.isCancelled, self.isHostRoleActive, self.sessionState != "connected" else { return }
                 let enc = self.encoder
                 await Task.detached(priority: .userInitiated) {
                     enc.prewarm(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
@@ -1518,12 +1539,18 @@ final class AppState {
     }
 
     private func startHostCaptureIfNeeded() {
-        captureTask?.cancel()
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        let previousCapture = captureTask
+        previousCapture?.cancel()
         resetDynamicScale(endingSession: false)
         let cfg = effectiveHostQuality
         let hideCursor = hostHideCursor
+        let gen = hostSessionGen
         let tConnect = tailDeskUptimeNs()
         captureTask = Task {
+            await previousCapture?.value
+            guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else { return }
             do {
                 if hostDisplays.isEmpty {
                     await refreshLocalDisplays()
@@ -1536,11 +1563,25 @@ final class AppState {
                         appendLog(L10n.t("Created headless virtual display (\(vid))", "无头模式已自动创建虚拟显示器 (\(vid))"))
                     }
                 }
+                guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else { return }
                 let currentDisplayID = hostActiveDisplayID
                 let targetDisplayID = hostDisplays.contains(where: { $0.id == currentDisplayID }) ? currentDisplayID : (hostDisplays.first?.id ?? currentDisplayID)
                 hostActiveDisplayID = targetDisplayID
                 let use444 = cfg.prefer444 && codecStatus.supports444
                 let use10 = cfg.prefer10bit && codecStatus.supports10Bit
+
+                // Pre-configure HEVCEncoder off MainActor BEFORE SCStream starts so the
+                // very first frame(s) emitted on a static display never race with AVE rebuild.
+                var preconfiguredDims: (width: Int32, height: Int32, fps: UInt32)?
+                if benchWindowID == nil,
+                   let expected = ScreenCaptureEngine.expectedDimensions(displayID: targetDisplayID, config: cfg) {
+                    let enc = encoder
+                    _ = await Task.detached(priority: .userInitiated) {
+                        enc.configure(width: expected.width, height: expected.height, config: cfg, captureFPS: expected.fps)
+                    }.value
+                    preconfiguredDims = expected
+                }
+                guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else { return }
                 encoder.requestKeyframe()
                 let dims = try await capture.start(
                     displayID: targetDisplayID,
@@ -1551,15 +1592,24 @@ final class AppState {
                     capturesAudio: benchWindowID == nil,
                     targetWindowID: benchWindowID
                 )
-                guard !Task.isCancelled, isHostRoleActive, sessionState == "connected" else {
+                guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else {
                     await capture.stop()
                     return
                 }
                 injector.activeDisplayID = targetDisplayID
-                let recreated = encoder.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
-                if recreated {
-                    encoder.requestKeyframe()
+                var recreated = false
+                if preconfiguredDims?.width != dims.width || preconfiguredDims?.height != dims.height || preconfiguredDims?.fps != dims.fps {
+                    let enc = encoder
+                    recreated = await Task.detached(priority: .userInitiated) {
+                        enc.configure(width: dims.width, height: dims.height, config: cfg, captureFPS: dims.fps)
+                    }.value
                 }
+                guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else {
+                    await capture.stop()
+                    return
+                }
+                encoder.requestKeyframe()
+                capture.resubmitLatestFrameIfIdle()
                 if ProcessInfo.processInfo.environment["TAILDESK_STAGE_TIMING"] == "1" {
                     let ms = Double(tailDeskUptimeNs() - tConnect) / 1e6
                     FileHandle.standardError.write(Data(String(format: "[startup] host_capture_ready=%.1fms (recreated=%@)\n", ms, recreated ? "yes" : "no").utf8))
@@ -1577,10 +1627,16 @@ final class AppState {
     }
 
     func switchHostDisplay(to displayID: UInt32) {
+        let sameDisplay = (hostActiveDisplayID == displayID)
         hostActiveDisplayID = displayID
         injector.activeDisplayID = displayID
         if isHosting && sessionState == "connected" {
-            startHostCaptureIfNeeded()
+            if sameDisplay && captureTask != nil {
+                encoder.requestKeyframe()
+                capture.resubmitLatestFrameIfIdle()
+            } else {
+                startHostCaptureIfNeeded()
+            }
         }
     }
 

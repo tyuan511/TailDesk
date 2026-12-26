@@ -3581,16 +3581,16 @@ final class TailLinkEngine: @unchecked Sendable {
         guard isHostSession, rxFromAddrLen > 0 else { return }
 
         if !hostPeerLatched {
-            let addrChanged = (udpPeerAddrLen == 0) || !Self.sockaddrsEqual(udpPeerAddr, udpPeerAddrLen, rxFromAddr, rxFromAddrLen)
             udpPeerAddr = rxFromAddr
             udpPeerAddrLen = rxFromAddrLen
             hostPeerLatched = true
-            if addrChanged {
-                for seq in Array(txReliableLane0.keys) {
-                    txReliableLane0[seq]?.lastSentNs = 0
-                }
-                onKeyframeReq?()
+            // First authenticated packet proves the client's UDP ioLoop is live (and latches
+            // any NAT/proxy-rewritten source port). Flush pending Lane 0 controls (displays,
+            // codec_info) immediately and trigger an IDR keyframe for static displays.
+            for seq in Array(txReliableLane0.keys) {
+                txReliableLane0[seq]?.lastSentNs = 0
             }
+            onKeyframeReq?()
             return
         }
 

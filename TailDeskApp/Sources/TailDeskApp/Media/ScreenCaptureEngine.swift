@@ -11,12 +11,43 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     var onAudioBuffer: ((CMSampleBuffer) -> Void)?
     var onError: ((String) -> Void)?
 
+    private struct AppliedStreamConfig: Equatable {
+        var displayID: CGDirectDisplayID
+        var width: Int
+        var height: Int
+        var fps: UInt32
+        var use10Bit: Bool
+        var use444: Bool
+        var showsCursor: Bool
+        var capturesAudio: Bool
+        var targetWindowID: CGWindowID?
+    }
+
+    private struct SnapshotContext: @unchecked Sendable {
+        let streamID: ObjectIdentifier
+        let filter: SCContentFilter
+        let width: Int
+        let height: Int
+        let pixelFormat: OSType
+        let showsCursor: Bool
+        let use10Bit: Bool
+        let use444: Bool
+    }
+
+    private final class SendablePixelBuffer: @unchecked Sendable {
+        let buffer: CVPixelBuffer
+        init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
+    }
+
     private let cacheLock = NSLock()
     private var stream: SCStream?
+    private var appliedConfig: AppliedStreamConfig?
+    private var snapshotContext: SnapshotContext?
     private var cachedContent: SCShareableContent?
     private var cachedDisplays: [SCDisplay] = []
     private var cachedBackingScales: [CGDirectDisplayID: Double] = [:]
     private var activeWindowSize: (width: Int, height: Int)?
+    private var activeWindowID: CGWindowID?
     private let sampleQueue = DispatchQueue(label: "com.taildesk.capture", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "com.taildesk.capture.audio", qos: .userInteractive)
     private(set) var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
@@ -35,6 +66,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var trailingTimer: DispatchSourceTimer?
     private var crispSettleTimer: DispatchSourceTimer?
     private var resubmitTimer: DispatchSourceTimer?
+    private var oneShotInFlight = false
     private let diagnostics = ProcessInfo.processInfo.environment["TAILDESK_STAGE_TIMING"] == "1"
     private var nextLog: UInt64 = 0
     private var ticks = 0
@@ -127,6 +159,19 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let outW = max(640, Int(rawW.rounded()) & ~1)
         let outH = max(360, Int(rawH.rounded()) & ~1)
         return (outW, outH)
+    }
+
+    static func expectedDimensions(displayID: CGDirectDisplayID, config: QualityConfig) -> (width: Int32, height: Int32, fps: UInt32)? {
+        guard let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0, mode.height > 0 else { return nil }
+        let rawScale = Double(mode.pixelWidth) / Double(mode.width)
+        let backingScale = (rawScale >= 1.0 && rawScale <= 4.0) ? rawScale : 1.0
+        let userScale = max(0.5, min(1.0, config.scale))
+        let pixelFactor = config.hidpi ? max(1.0, backingScale) : 1.0
+        let outW = max(640, Int((Double(mode.width) * pixelFactor * userScale).rounded()) & ~1)
+        let outH = max(360, Int((Double(mode.height) * pixelFactor * userScale).rounded()) & ~1)
+        let displayMaxHz = mode.refreshRate > 1.0 ? Int(mode.refreshRate.rounded()) : 60
+        let effectiveFps = max(15, min(120, Int(config.targetFps), displayMaxHz))
+        return (Int32(outW), Int32(outH), UInt32(effectiveFps))
     }
 
     static func hasScreenCapturePermission() -> Bool {
@@ -253,7 +298,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
         cachedBackingScales = scales
 
-        func makeStream(from content: SCShareableContent) throws -> (SCStream, Int32, Int32, UInt32, Bool) {
+        func makeStream(from content: SCShareableContent) throws -> (SCStream, Int32, Int32, UInt32, Bool, SCContentFilter, SCStreamConfiguration, AppliedStreamConfig) {
             guard let target = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
                 throw NSError(domain: "TailDesk", code: -1, userInfo: [NSLocalizedDescriptionKey: L10n.t("No available display found", "未找到可用显示器")])
             }
@@ -271,10 +316,12 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 let w = max(640, Int((scWin.frame.width * factor * max(0.5, min(1.0, config.scale))).rounded()) & ~1)
                 let h = max(360, Int((scWin.frame.height * factor * max(0.5, min(1.0, config.scale))).rounded()) & ~1)
                 activeWindowSize = (w, h)
+                activeWindowID = wid
                 streamCfg.width = w
                 streamCfg.height = h
             } else {
                 activeWindowSize = nil
+                activeWindowID = nil
                 filter = SCContentFilter(display: target, excludingWindows: [])
             }
 
@@ -288,14 +335,38 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     streamCfg.capturesAudio = false
                 }
             }
-            return (sc, Int32(streamCfg.width), Int32(streamCfg.height), fps, isNative)
+            let key = AppliedStreamConfig(
+                displayID: target.displayID,
+                width: streamCfg.width,
+                height: streamCfg.height,
+                fps: fps,
+                use10Bit: use10Bit,
+                use444: use444,
+                showsCursor: showsCursor,
+                capturesAudio: self.capturesAudio,
+                targetWindowID: activeWindowID
+            )
+            return (sc, Int32(streamCfg.width), Int32(streamCfg.height), fps, isNative, filter, streamCfg, key)
         }
 
         do {
-            let (sc, w, h, fps, isNative) = try makeStream(from: content)
-            setCadence(fps, nativeRefresh: isNative, for: sc)
+            let (sc, w, h, fps, isNative, filter, streamCfg, key) = try makeStream(from: content)
+            setCadence(fps, nativeRefresh: isNative, for: sc, clearLatestFrame: true)
+            cacheLock.withLock {
+                snapshotContext = SnapshotContext(
+                    streamID: ObjectIdentifier(sc),
+                    filter: filter,
+                    width: streamCfg.width,
+                    height: streamCfg.height,
+                    pixelFormat: streamCfg.pixelFormat,
+                    showsCursor: streamCfg.showsCursor,
+                    use10Bit: use10Bit,
+                    use444: use444
+                )
+            }
             try await sc.startCapture()
             self.stream = sc
+            self.appliedConfig = key
             if diagnostics {
                 let tDone = tailDeskUptimeNs()
                 FileHandle.standardError.write(Data(String(
@@ -308,12 +379,25 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             guard usedCache else { throw error }
             // Stale cached SCShareableContent: refresh once and retry cleanly.
             let fresh = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            cachedContent = fresh
+            cacheLock.withLock { cachedContent = fresh }
             cachedDisplays = fresh.displays
-            let (sc, w, h, fps, isNative) = try makeStream(from: fresh)
-            setCadence(fps, nativeRefresh: isNative, for: sc)
+            let (sc, w, h, fps, isNative, filter, streamCfg, key) = try makeStream(from: fresh)
+            setCadence(fps, nativeRefresh: isNative, for: sc, clearLatestFrame: true)
+            cacheLock.withLock {
+                snapshotContext = SnapshotContext(
+                    streamID: ObjectIdentifier(sc),
+                    filter: filter,
+                    width: streamCfg.width,
+                    height: streamCfg.height,
+                    pixelFormat: streamCfg.pixelFormat,
+                    showsCursor: streamCfg.showsCursor,
+                    use10Bit: use10Bit,
+                    use444: use444
+                )
+            }
             try await sc.startCapture()
             self.stream = sc
+            self.appliedConfig = key
             return (w, h, fps)
         }
     }
@@ -333,10 +417,43 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             streamCfg.width = winSize.width
             streamCfg.height = winSize.height
         }
+        let nextKey = AppliedStreamConfig(
+            displayID: target.displayID,
+            width: streamCfg.width,
+            height: streamCfg.height,
+            fps: fps,
+            use10Bit: use10Bit,
+            use444: use444,
+            showsCursor: self.showsCursor,
+            capturesAudio: self.capturesAudio,
+            targetWindowID: activeWindowID
+        )
+        if appliedConfig == nextKey {
+            return (Int32(streamCfg.width), Int32(streamCfg.height), fps)
+        }
+        let formatOrSizeChanged = appliedConfig.map {
+            $0.width != nextKey.width || $0.height != nextKey.height ||
+            $0.use10Bit != nextKey.use10Bit || $0.use444 != nextKey.use444
+        } ?? true
         do {
             try await sc.updateConfiguration(streamCfg)
             guard stream === sc else { return nil }
-            setCadence(fps, nativeRefresh: isNative, for: sc)
+            appliedConfig = nextKey
+            cacheLock.withLock {
+                if let prev = snapshotContext, prev.streamID == ObjectIdentifier(sc) {
+                    snapshotContext = SnapshotContext(
+                        streamID: prev.streamID,
+                        filter: prev.filter,
+                        width: streamCfg.width,
+                        height: streamCfg.height,
+                        pixelFormat: streamCfg.pixelFormat,
+                        showsCursor: streamCfg.showsCursor,
+                        use10Bit: use10Bit,
+                        use444: use444
+                    )
+                }
+            }
+            setCadence(fps, nativeRefresh: isNative, for: sc, clearLatestFrame: formatOrSizeChanged)
             return (Int32(streamCfg.width), Int32(streamCfg.height), fps)
         } catch {
             return nil
@@ -351,13 +468,16 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     func stop() async {
         guard let sc = stream else { return }
         stream = nil
-        setCadence(0, nativeRefresh: false, for: nil)
+        appliedConfig = nil
+        cacheLock.withLock { snapshotContext = nil }
+        setCadence(0, nativeRefresh: false, for: nil, clearLatestFrame: true)
         try? await sc.stopCapture()
     }
 
-    private func setCadence(_ fps: UInt32, nativeRefresh: Bool, for source: SCStream?) {
+    private func setCadence(_ fps: UInt32, nativeRefresh: Bool, for source: SCStream?, clearLatestFrame: Bool = true) {
         let sourceID = source.map(ObjectIdentifier.init)
         sampleQueue.async { [self] in
+            let sameStream = (sampleStreamID == sourceID && sourceID != nil)
             sampleStreamID = sourceID
             periodNs = fps == 0 ? 0 : 1_000_000_000 / UInt64(fps)
             nativeRefreshPassthrough = nativeRefresh
@@ -366,7 +486,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             cadence = FrameCadence()
             pending = nil
             lastEmittedFrame = nil
-            latestDeliveredFrame = nil
+            if clearLatestFrame || !sameStream {
+                latestDeliveredFrame = nil
+                oneShotInFlight = false
+            }
             trailingTimer?.cancel()
             trailingTimer = nil
             crispSettleTimer?.cancel()
@@ -379,23 +502,61 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     /// Re-submits the latest captured frame if ScreenCaptureKit stays idle (static desktop)
-    /// when a keyframe/LTR refresh is requested after NAT latching or packet loss.
+    /// when a keyframe/LTR refresh is requested after NAT latching, config change, or packet loss.
+    /// Falls back to a one-shot `SCScreenshotManager` grab if `SCStream` has not yet emitted a
+    /// matching frame on an idle display.
     func resubmitLatestFrameIfIdle() {
         sampleQueue.async { [weak self] in
-            guard let self, self.latestDeliveredFrame != nil, self.resubmitTimer == nil else { return }
+            guard let self, let expectedStreamID = self.sampleStreamID, self.resubmitTimer == nil else { return }
+            let delayMs = self.latestDeliveredFrame != nil ? 30 : 60
             let timer = DispatchSource.makeTimerSource(flags: [], queue: self.sampleQueue)
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
                 self.resubmitTimer?.cancel()
                 self.resubmitTimer = nil
-                guard let latest = self.latestDeliveredFrame else { return }
-                let nextPts = self.monotonicPts(CMTimeAdd(latest.pts, CMTime(value: 16, timescale: 1000)))
-                self.latestDeliveredFrame = (latest.buffer, nextPts)
-                self.onPixelBuffer?(latest.buffer, nextPts, 0.0, 0, tailDeskUptimeNs())
+                guard self.sampleStreamID == expectedStreamID else { return }
+                if let latest = self.latestDeliveredFrame {
+                    let nextPts = self.monotonicPts(CMTimeAdd(latest.pts, CMTime(value: 16, timescale: 1000)))
+                    self.latestDeliveredFrame = (latest.buffer, nextPts)
+                    self.onPixelBuffer?(latest.buffer, nextPts, 0.0, 0, tailDeskUptimeNs())
+                    return
+                }
+                self.triggerOneShotFallbackLocked(expectedStreamID: expectedStreamID)
             }
-            timer.schedule(deadline: .now() + .milliseconds(30))
+            timer.schedule(deadline: .now() + .milliseconds(delayMs))
             self.resubmitTimer = timer
             timer.activate()
+        }
+    }
+
+    private func triggerOneShotFallbackLocked(expectedStreamID: ObjectIdentifier) {
+        guard !oneShotInFlight else { return }
+        guard let ctx = cacheLock.withLock({ snapshotContext }), ctx.streamID == expectedStreamID else { return }
+        guard #available(macOS 15.2, *) else { return }
+        oneShotInFlight = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let shotCfg = SCStreamConfiguration()
+            shotCfg.width = ctx.width
+            shotCfg.height = ctx.height
+            shotCfg.pixelFormat = ctx.pixelFormat
+            shotCfg.showsCursor = ctx.showsCursor
+            shotCfg.capturesAudio = false
+            shotCfg.colorSpaceName = CGColorSpace.sRGB
+            if !ctx.use10Bit && !ctx.use444 {
+                shotCfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+            }
+            let sample = try? await SCScreenshotManager.captureSampleBuffer(contentFilter: ctx.filter, configuration: shotCfg)
+            let wrapped = sample.flatMap { CMSampleBufferGetImageBuffer($0) }.map(SendablePixelBuffer.init)
+            guard let self else { return }
+            self.sampleQueue.async { [weak self] in
+                guard let self else { return }
+                self.oneShotInFlight = false
+                guard self.sampleStreamID == expectedStreamID, self.latestDeliveredFrame == nil, let pb = wrapped?.buffer else { return }
+                let rawPts = CMTime(value: Int64(tailDeskUptimeNs() / 1_000_000), timescale: 1000)
+                let nextPts = self.monotonicPts(rawPts)
+                self.latestDeliveredFrame = (pb, nextPts)
+                self.onPixelBuffer?(pb, nextPts, 0.0, 0, tailDeskUptimeNs())
+            }
         }
     }
 

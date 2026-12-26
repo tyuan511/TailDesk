@@ -71,6 +71,9 @@ final class HEVCEncoder: @unchecked Sendable {
     private var dynamicStaticMode = false
     private var lastQualitySwitchNs: UInt64 = 0
     private var warmedUp = false
+    private var sessionPrimed = false
+    private var primingInFlight = false
+    private var primingStartedNs: UInt64 = 0
     private var warmupPtsUs: UInt64?
     private let warmupSem = DispatchSemaphore(value: 0)
     // Only submission/configuration take sessionLock. VideoToolbox can wait for
@@ -104,7 +107,6 @@ final class HEVCEncoder: @unchecked Sendable {
         let newH = max(64, height & ~1)
 
         sessionLock.lock()
-        defer { sessionLock.unlock() }
         self.staticSharp = config.staticSharp
         if wifiPacing != config.wifiPacing { keyframePacing = KeyframePacing() }
         self.wifiPacing = config.wifiPacing
@@ -119,15 +121,20 @@ final class HEVCEncoder: @unchecked Sendable {
             self.use444 = target444
             self.warmedUp = false
             keyframePacing = KeyframePacing()
-            if let old = oldSession { VTCompressionSessionInvalidate(old) }
             outputLock.withLock {
                 lastEncodeStartNs.removeAll(keepingCapacity: true)
                 warmupPtsUs = nil
+                sessionPrimed = false
+                primingInFlight = false
+                primingStartedNs = 0
             }
             createSessionLocked()
+            sessionLock.unlock()
+            if let old = oldSession { VTCompressionSessionInvalidate(old) }
             return true
         } else {
             applyDynamicPropertiesLocked()
+            sessionLock.unlock()
             return false
         }
     }
@@ -137,7 +144,8 @@ final class HEVCEncoder: @unchecked Sendable {
     func prewarm(width: Int32, height: Int32, config: QualityConfig, captureFPS: UInt32) {
         configure(width: width, height: height, config: config, captureFPS: captureFPS)
         sessionLock.lock()
-        guard let s = session, !warmedUp else {
+        let alreadyActive = outputLock.withLock { sessionPrimed || primingInFlight }
+        guard let s = session, !warmedUp, !alreadyActive else {
             sessionLock.unlock()
             return
         }
@@ -163,7 +171,11 @@ final class HEVCEncoder: @unchecked Sendable {
         }
 
         let warmPts = CMTime(value: 1, timescale: 1_000_000)
-        outputLock.withLock { warmupPtsUs = 1 }
+        outputLock.withLock {
+            warmupPtsUs = 1
+            primingInFlight = true
+            primingStartedNs = tailDeskUptimeNs()
+        }
         let ref = Unmanaged.passUnretained(self).toOpaque()
         let rc = VTCompressionSessionEncodeFrame(
             s,
@@ -182,7 +194,10 @@ final class HEVCEncoder: @unchecked Sendable {
             sessionLock.unlock()
             requestKeyframe()
         } else {
-            outputLock.withLock { warmupPtsUs = nil }
+            outputLock.withLock {
+                warmupPtsUs = nil
+                if !sessionPrimed { primingInFlight = false }
+            }
         }
     }
 
@@ -213,6 +228,28 @@ final class HEVCEncoder: @unchecked Sendable {
         sessionLock.lock()
         defer { sessionLock.unlock() }
         guard let s = session else { return }
+
+        let nowNs = tailDeskUptimeNs()
+        // Prevent macOS 26 VideoToolbox XPC re-entrancy deadlock: do not submit Frame #2 into
+        // a newly created VTCompressionSession while Frame #1 is still completing VTEncoderXPCService
+        // initial setup (`RemoteVideoEncoder_EncodeFrame` <-> `VTEncoderSessionSetPixelBufferAttributes`).
+        let canSubmit: Bool = outputLock.withLock {
+            if sessionPrimed { return true }
+            if primingInFlight {
+                if nowNs &- primingStartedNs < 2_000_000_000 {
+                    return false
+                }
+            }
+            primingInFlight = true
+            primingStartedNs = nowNs
+            return true
+        }
+        guard canSubmit else { return }
+
+        let pf = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let is10BitBuf = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                          pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+
         controlLock.lock()
         let rate = pendingRate
         pendingRate = nil
@@ -236,7 +273,6 @@ final class HEVCEncoder: @unchecked Sendable {
         if rate != nil || keyframePacing.budget != previousBudget {
             applyDynamicPropertiesLocked(rateOnly: true)
         }
-        let nowNs = tailDeskUptimeNs()
         // Dynamic static/motion QP switching: razor-sharp text when static, smooth when scrolling.
         // Bypass the 300ms cooldown for an explicit post-scroll settle pass (dirtyRatio == 0.0)
         // so stopped text snaps immediately to Quality=0.92, while keeping hysteresis during motion.
@@ -259,9 +295,6 @@ final class HEVCEncoder: @unchecked Sendable {
         // Preserve existing SCK color attachments (present on 8-bit 420v). On 10-bit x420/xf20,
         // SCK ignores colorMatrix, omits all three attachments, and encodes with BT.601 coefficients;
         // missing attachments also trigger a VT sRGB->BT.709 darkening pass (Y=502 -> 463).
-        let pf = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        let is10BitBuf = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-                          pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
         if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) == nil {
             CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
         }
@@ -296,22 +329,29 @@ final class HEVCEncoder: @unchecked Sendable {
             infoFlagsOut: nil
         )
         if result != noErr {
-            _ = outputLock.withLock { lastEncodeStartNs.removeValue(forKey: ptsUs) }
+            outputLock.withLock {
+                _ = lastEncodeStartNs.removeValue(forKey: ptsUs)
+                if !sessionPrimed { primingInFlight = false }
+            }
             requestKeyframe()
         }
     }
 
     func invalidate() {
         sessionLock.lock()
-        defer { sessionLock.unlock() }
-        if let old = session {
-            session = nil
-            warmedUp = false
+        let old = session
+        session = nil
+        warmedUp = false
+        sessionLock.unlock()
+        if let old {
             VTCompressionSessionInvalidate(old)
         }
         outputLock.withLock {
             lastEncodeStartNs.removeAll(keepingCapacity: true)
             warmupPtsUs = nil
+            sessionPrimed = false
+            primingInFlight = false
+            primingStartedNs = 0
         }
         controlLock.withLock {
             pendingRate = nil
@@ -319,6 +359,21 @@ final class HEVCEncoder: @unchecked Sendable {
             forceNextLTRRefresh = false
             forceNextKeyframe = true
         }
+    }
+
+    private func handleEncodeFailure() {
+        let shouldSignalWarmup = outputLock.withLock { () -> Bool in
+            primingInFlight = false
+            if warmupPtsUs != nil {
+                warmupPtsUs = nil
+                return true
+            }
+            return false
+        }
+        if shouldSignalWarmup {
+            warmupSem.signal()
+        }
+        requestKeyframe()
     }
 
     private func createSessionLocked() {
@@ -339,8 +394,12 @@ final class HEVCEncoder: @unchecked Sendable {
         }
         var out: VTCompressionSession?
         let callback: VTCompressionOutputCallback = { _, sourceFrameRefCon, status, _, sampleBuffer in
-            guard status == noErr, let ref = sourceFrameRefCon, let sb = sampleBuffer else { return }
+            guard let ref = sourceFrameRefCon else { return }
             let encoder = Unmanaged<HEVCEncoder>.fromOpaque(ref).takeUnretainedValue()
+            guard status == noErr, let sb = sampleBuffer else {
+                encoder.handleEncodeFailure()
+                return
+            }
             encoder.handleEncodedSampleBuffer(sb)
         }
 
@@ -461,6 +520,8 @@ final class HEVCEncoder: @unchecked Sendable {
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
         let ptsUs = UInt64(max(0, pts.seconds * 1_000_000.0))
         let isWarmFrame: Bool = outputLock.withLock {
+            sessionPrimed = true
+            primingInFlight = false
             if let wp = warmupPtsUs, wp == ptsUs {
                 warmupPtsUs = nil
                 return true
@@ -649,11 +710,19 @@ final class HEVCDecoder: @unchecked Sendable {
         if changed {
             decodeLogOnce = false
             let old = session
+            let hadActiveSession = (old != nil || formatDesc != nil)
             session = nil
             formatDesc = nil
+            if hadActiveSession {
+                awaitingCleanRefresh = true
+                recoveryWaitStartNs = tailDeskUptimeNs()
+            }
             lock.unlock()
             if let old {
                 VTDecompressionSessionInvalidate(old)
+            }
+            if hadActiveSession {
+                onDecodeError?()
             }
             return
         }

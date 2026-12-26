@@ -127,6 +127,8 @@ final class RemoteSession: Identifiable {
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
+    private var startupKeyframeTask: Task<Void, Never>?
+    private let firstFrameDecodedState = PeerByeState()
     private var browseTimeoutTask: Task<Void, Never>?
     private let statsOverlayThrottle = StatsOverlayThrottle()
     private var connectedAtEpoch: UInt64 = 0
@@ -187,6 +189,10 @@ final class RemoteSession: Identifiable {
         bridge.setDeviceID(deviceID)
         bridge.setDownloadDir(path: downloadDir)
         frameRelay.setWiFiPacing(qualityConfig.wifiPacing)
+        decoder.setExpectedFormat(
+            is10Bit: self.qualityConfig.prefer10bit,
+            is444: self.qualityConfig.prefer444
+        )
         bridge.setQuality(self.qualityConfig)
         wireCallbacks()
     }
@@ -247,6 +253,7 @@ final class RemoteSession: Identifiable {
                     }
                     self.sendCursorModeToHost()
                     self.startKeepalive()
+                    self.armStartupKeyframeWatchdog()
                     if let payload = self.encodeQualityConfigJSON(self.qualityConfig) {
                         self.bridge.sendControlJSON(payload)
                     }
@@ -260,6 +267,9 @@ final class RemoteSession: Identifiable {
                     self.isConnected = false
                     self.clipboardSync.stop()
                     self.stopKeepalive()
+                    self.startupKeyframeTask?.cancel()
+                    self.startupKeyframeTask = nil
+                    self.firstFrameDecodedState.reset()
                     self.browseTimeoutTask?.cancel()
                     self.browseTimeoutTask = nil
                     self.remoteBrowseLoading = false
@@ -364,6 +374,7 @@ final class RemoteSession: Identifiable {
 
         decoder.onDecodedFrame = { [weak self] pb, ptsUs, decMs, timing in
             self?.frameRelay.render(pb, ptsUs: ptsUs, timing: timing)
+            self?.firstFrameDecodedState.mark()
             guard let sample = self?.decodeMeter.record(decMs) else { return }
             Task { @MainActor in
                 guard let self else { return }
@@ -418,6 +429,9 @@ final class RemoteSession: Identifiable {
             sessionMessage = L10n.t("Connecting to \(activeHostAddress):\(machine.port)…", "正在连接 \(activeHostAddress):\(machine.port)…")
         }
         renderFps = 0
+        firstFrameDecodedState.reset()
+        startupKeyframeTask?.cancel()
+        startupKeyframeTask = nil
         decodeMeter.reset()
 
         let port = machine.port
@@ -568,6 +582,21 @@ final class RemoteSession: Identifiable {
     private func stopKeepalive() {
         keepaliveTask?.cancel()
         keepaliveTask = nil
+    }
+
+    /// Ensures the first screen on connect never stalls black if the initial IDR was
+    /// dropped during NAT latching, MTU probing, or host encoder reconfiguration.
+    private func armStartupKeyframeWatchdog() {
+        startupKeyframeTask?.cancel()
+        firstFrameDecodedState.reset()
+        startupKeyframeTask = Task { @MainActor [weak self] in
+            for delayMs in [450, 750, 1000] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard let self, !Task.isCancelled, self.isConnected, !self.isClosed else { return }
+                if self.firstFrameDecodedState.isSet() { return }
+                self.bridge.requestKeyframe()
+            }
+        }
     }
 
     // MARK: - Controls

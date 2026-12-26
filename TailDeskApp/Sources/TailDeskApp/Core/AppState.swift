@@ -139,6 +139,17 @@ final class AppState {
     var hostActiveDisplayID: UInt32 = CGMainDisplayID()
     var hasScreenPermission: Bool = ScreenCaptureEngine.hasScreenCapturePermission()
     var hasAccessibilityPermission: Bool = InputInjector.hasAccessibilityPermission(prompt: false)
+    /// Set true when ScreenCaptureKit actually rejects capture with TCC (-3801) even if
+    /// `CGPreflightScreenCaptureAccess()` reported a stale `true` (common after app updates).
+    var screenCaptureTCCFailed: Bool = false
+
+    var needsScreenPermissionAttention: Bool {
+        !hasScreenPermission || screenCaptureTCCFailed
+    }
+
+    var needsAccessibilityAttention: Bool {
+        !hasAccessibilityPermission
+    }
 
     // Client / Multi-session viewer state
     var sessions: [String: RemoteSession] = [:]
@@ -944,8 +955,14 @@ final class AppState {
 
         capture.onError = { [weak self] err in
             Task { @MainActor in
-                self?.appendLog(L10n.t("Capture error: \(err)", "采集错误: \(err)"))
-                self?.errorBanner = L10n.t("Screen capture error: \(err)", "屏幕采集异常: \(err)")
+                guard let self else { return }
+                self.appendLog(L10n.t("Capture error: \(err)", "采集错误: \(err)"))
+                if ScreenCaptureEngine.isScreenCapturePermissionMessage(err) {
+                    self.handleHostScreenPermissionDenied(rawDetail: err)
+                } else {
+                    self.errorBanner = L10n.t("Screen capture error: \(err)", "屏幕采集异常: \(err)")
+                    self.sendHostCaptureError(code: "capture_failed", message: err)
+                }
             }
         }
 
@@ -991,6 +1008,8 @@ final class AppState {
 
     // MARK: - Permissions & Displays
 
+    static let screenPermissionResetCommand = "tccutil reset ScreenCapture dev.fastvibe.taildesk"
+
     func refreshPermissions() {
         hasScreenPermission = ScreenCaptureEngine.hasScreenCapturePermission()
         hasAccessibilityPermission = InputInjector.hasAccessibilityPermission(prompt: false)
@@ -998,10 +1017,73 @@ final class AppState {
 
     func requestScreenPermission() {
         hasScreenPermission = ScreenCaptureEngine.requestScreenCapturePermission()
+        openScreenRecordingSettings()
     }
 
     func requestAccessibilityPermission() {
         hasAccessibilityPermission = InputInjector.hasAccessibilityPermission(prompt: true)
+        if !hasAccessibilityPermission {
+            openAccessibilitySettings()
+        }
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func copyScreenPermissionResetCommand() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(Self.screenPermissionResetCommand, forType: .string)
+        showToast(L10n.t("Copied Screen Recording reset command", "已复制录屏权限重置命令"))
+    }
+
+    func relaunchApp() {
+        let bundlePath = Bundle.main.bundleURL.path
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", "sleep 0.6; open -n \"$1\"", "_", bundlePath]
+        try? proc.run()
+        NSApp.terminate(nil)
+    }
+
+    func retryHostCapture() {
+        screenCaptureTCCFailed = false
+        refreshPermissions()
+        errorBanner = nil
+        if isHosting && isHostRoleActive && sessionState == "connected" {
+            startHostCaptureIfNeeded(preferInPlaceSwitch: false)
+        }
+    }
+
+    private func handleHostScreenPermissionDenied(rawDetail: String) {
+        screenCaptureTCCFailed = true
+        hasScreenPermission = false
+        let friendly = L10n.t(
+            "Screen Recording permission is missing or expired. Re-add TailDesk in System Settings → Privacy & Security → Screen & System Audio Recording, then relaunch TailDesk.",
+            "缺少「屏幕录制」权限（或更新后系统授权已失效）。请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中移除并重新添加 TailDesk，然后重启本应用。"
+        )
+        errorBanner = friendly
+        appendLog(L10n.t("Screen Recording TCC denied: \(rawDetail)", "屏幕录制 TCC 被拒绝: \(rawDetail)"))
+        sendHostCaptureError(code: "screen_permission_denied", message: friendly)
+    }
+
+    private func sendHostCaptureError(code: String, message: String) {
+        guard isHostRoleActive, sessionState == "connected" else { return }
+        if let json = encodeControlJSON([
+            "type": "host_capture_error",
+            "code": code,
+            "message": message,
+        ]) {
+            bridge.sendControlJSON(json)
+        }
     }
 
     func refreshLocalDisplays() async {
@@ -1846,11 +1928,22 @@ final class AppState {
                 let modeLabel = cfg.hidpi ? "HiDPI" : "1x"
                 let fmtLabel = use444 ? (use10 ? "10-bit 4:4:4" : "8-bit 4:4:4") : (use10 ? "10-bit P010" : "8-bit NV12")
                 appendLog(L10n.t("Capturing display \(targetDisplayID) (\(dims.width)×\(dims.height) \(modeLabel), \(fmtLabel), stereo audio)", "开始采集显示器 \(targetDisplayID) (\(dims.width)×\(dims.height) \(modeLabel), \(fmtLabel), 立体声音频)"))
+                if screenCaptureTCCFailed {
+                    screenCaptureTCCFailed = false
+                    hasScreenPermission = true
+                    errorBanner = nil
+                }
+                sendHostCaptureError(code: "resolved", message: "")
                 sendDisplaysToClient()
             } catch {
-                let msg = L10n.t("Failed to start capture: \(error.localizedDescription)", "屏幕采集启动失败: \(error.localizedDescription)")
-                errorBanner = msg
-                appendLog(msg)
+                if ScreenCaptureEngine.isScreenCapturePermissionError(error) {
+                    handleHostScreenPermissionDenied(rawDetail: error.localizedDescription)
+                } else {
+                    let msg = L10n.t("Failed to start capture: \(error.localizedDescription)", "屏幕采集启动失败: \(error.localizedDescription)")
+                    errorBanner = msg
+                    appendLog(msg)
+                    sendHostCaptureError(code: "capture_failed", message: msg)
+                }
             }
         }
     }
@@ -2729,6 +2822,10 @@ final class AppState {
             if isHostRoleActive, let idNum = obj["display_id"] as? NSNumber {
                 switchHostDisplay(to: idNum.uint32Value)
                 sendDisplaysToClient()
+            }
+        case "retry_capture":
+            if isHostRoleActive {
+                retryHostCapture()
             }
         case "quality_config":
             if isHostRoleActive,

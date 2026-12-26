@@ -246,7 +246,88 @@ struct SettingsView: View {
                 }
             }
 
-            // 3. Host Service & Pairing Security
+            // 3. System Permissions
+            SettingsGroup(
+                title: L10n.t("System Permissions", "系统权限"),
+                footer: L10n.t(
+                    "After updating TailDesk, macOS may keep a stale Screen Recording entry. Remove TailDesk with \"−\" and re-add it (or run tccutil reset ScreenCapture dev.fastvibe.taildesk), then relaunch TailDesk.",
+                    "更新版本后若提示录屏 TCC 权限被拒，请在「录屏与系统录音」中选中 TailDesk 点「−」删除后重新添加（或运行重置命令），再重启 TailDesk。"
+                )
+            ) {
+                SettingsRow(
+                    title: L10n.t("Screen & System Audio Recording", "录屏与系统录音"),
+                    subtitle: state.needsScreenPermissionAttention
+                        ? L10n.t("Required to stream this Mac's screen (relaunch after granting)", "用于共享本机画面与音频（授权后需重启应用）")
+                        : L10n.t("Granted · Screen streaming ready", "已授权 · 可正常共享本机画面")
+                ) {
+                    HStack(spacing: 8) {
+                        StatusDot(active: !state.needsScreenPermissionAttention, color: .green)
+                        if state.needsScreenPermissionAttention {
+                            Button(L10n.t("Copy Reset Cmd", "复制重置命令")) {
+                                state.copyScreenPermissionResetCommand()
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                            .help(AppState.screenPermissionResetCommand)
+                        }
+                        if state.needsScreenPermissionAttention {
+                            Button(L10n.t("Open Settings", "打开设置")) {
+                                state.openScreenRecordingSettings()
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                        } else {
+                            Button(L10n.t("Open Settings", "打开设置")) {
+                                state.openScreenRecordingSettings()
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("Accessibility", "辅助功能"),
+                    subtitle: state.needsAccessibilityAttention
+                        ? L10n.t("Required to inject remote mouse and keyboard input", "用于响应远端鼠标点击与键盘输入")
+                        : L10n.t("Granted · Remote input control ready", "已授权 · 可正常响应远程键鼠控制")
+                ) {
+                    HStack(spacing: 8) {
+                        StatusDot(active: !state.needsAccessibilityAttention, color: .green)
+                        if state.needsAccessibilityAttention {
+                            Button(L10n.t("Open Settings", "打开设置")) {
+                                state.requestAccessibilityPermission()
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                        } else {
+                            Button(L10n.t("Open Settings", "打开设置")) {
+                                state.requestAccessibilityPermission()
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                if state.needsScreenPermissionAttention || state.needsAccessibilityAttention {
+                    SettingsDivider()
+                    SettingsRow(
+                        title: L10n.t("Apply New Permissions", "使新权限生效"),
+                        subtitle: L10n.t("macOS requires relaunching TailDesk after granting Screen Recording", "授予录屏权限后，需要重启 TailDesk 才能生效")
+                    ) {
+                        Button(L10n.t("Relaunch TailDesk", "重启 TailDesk")) {
+                            state.relaunchApp()
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            // 4. Host Service & Pairing Security
             SettingsGroup(
                 title: L10n.t("Host Service & Pairing", "被控服务与设备配对"),
                 footer: L10n.t(

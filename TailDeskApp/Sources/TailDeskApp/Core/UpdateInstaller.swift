@@ -79,10 +79,13 @@ enum UpdateInstaller {
         try validate(prepared.candidate, version: prepared.version, assess: false)
         try exchange(installed, prepared.candidate)
         if restart {
-            let successor = Process()
-            successor.executableURL = installed.appendingPathComponent("Contents/MacOS/TailDesk")
-            successor.arguments = ["--after-update", String(getpid())]
-            do { try successor.run() } catch {
+            // Launch through LaunchServices (`/usr/bin/open -n`) instead of direct posix_spawn
+            // so macOS TCC assigns a fresh responsible process rooted at `/Applications/TailDesk.app`
+            // rather than inheriting the retiring process's path (which is about to move to Trash
+            // and would trigger ScreenCaptureKit -3801 once Trash is emptied).
+            do {
+                try run("/usr/bin/open", ["-n", installed.path, "--args", "--after-update", String(getpid())])
+            } catch {
                 do { try exchange(installed, prepared.candidate) } catch { throw UpdateFailure.rollback }
                 throw UpdateFailure.replace
             }
@@ -96,11 +99,13 @@ enum UpdateInstaller {
 
     static func waitForPreviousInstance() {
         let args = CommandLine.arguments
-        guard args.count == 3, args[1] == "--after-update", let pid = Int32(args[2]),
-              pid > 1, pid == getppid() else { return }
+        guard let flagIdx = args.firstIndex(of: "--after-update"),
+              flagIdx + 1 < args.count,
+              let pid = Int32(args[flagIdx + 1]),
+              pid > 1, pid != getpid() else { return }
         // Let the previous process release its listener before starting the host.
         for _ in 0..<200 {
-            if getppid() != pid { break }
+            if kill(pid, 0) != 0 && errno == ESRCH { break }
             usleep(50_000)
         }
     }

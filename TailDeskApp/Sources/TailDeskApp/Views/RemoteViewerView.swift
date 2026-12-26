@@ -63,7 +63,7 @@ struct RemoteViewerView: View {
                     ViewerRemoteUnlockOverlay(session: session)
                 }
 
-                if session.isReconnecting || (session.codecStatus.width == 0 && !session.remoteScreenLocked) {
+                if session.isReconnecting || session.remoteCaptureErrorCode != nil || (session.codecStatus.width == 0 && !session.remoteScreenLocked) {
                     ViewerConnectingOverlay(session: session, onClose: closeViewer)
                 }
 
@@ -414,6 +414,8 @@ private struct ViewerConnectingOverlay: View {
 
     var body: some View {
         let _ = AppLanguageObserver.shared.language
+        let isPermissionError = (session.remoteCaptureErrorCode == "screen_permission_denied")
+        let hasCaptureError = (session.remoteCaptureErrorCode != nil)
         VStack {
             Spacer()
             VStack(spacing: 16) {
@@ -422,67 +424,155 @@ private struct ViewerConnectingOverlay: View {
                         Circle()
                             .fill(
                                 LinearGradient(
-                                    colors: [
-                                        Color.primary.opacity(0.11),
-                                        Color.primary.opacity(0.05),
-                                    ],
+                                    colors: isPermissionError
+                                        ? [Color.orange.opacity(0.22), Color.orange.opacity(0.08)]
+                                        : [Color.primary.opacity(0.11), Color.primary.opacity(0.05)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
                             )
                         Circle()
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                            .strokeBorder(
+                                isPermissionError ? Color.orange.opacity(0.32) : Color.primary.opacity(0.12),
+                                lineWidth: 0.75
+                            )
 
-                        ProgressView()
-                            .controlSize(.small)
+                        if isPermissionError {
+                            HugeIconView(.shieldKey, size: 20)
+                                .foregroundStyle(.orange)
+                        } else if hasCaptureError {
+                            HugeIconView(.alert, size: 20)
+                                .foregroundStyle(.orange)
+                        } else {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
                     }
                     .frame(width: 44, height: 44)
 
-                    VStack(spacing: 4) {
-                        Text(session.isReconnecting
-                            ? L10n.t("Reconnecting to \(session.machine.name)…", "正在重新连接 \(session.machine.name)…")
-                            : L10n.t("Connecting to \(session.machine.name)…", "正在连接 \(session.machine.name)…"))
+                    VStack(spacing: 5) {
+                        Text(isPermissionError
+                            ? L10n.t("Remote Mac Needs Screen Recording", "远端 Mac 缺少屏幕录制权限")
+                            : (hasCaptureError
+                                ? L10n.t("Remote Screen Capture Failed", "远端屏幕采集启动失败")
+                                : (session.isReconnecting
+                                    ? L10n.t("Reconnecting to \(session.machine.name)…", "正在重新连接 \(session.machine.name)…")
+                                    : L10n.t("Connecting to \(session.machine.name)…", "正在连接 \(session.machine.name)…"))))
                             .font(.system(size: 15, weight: .semibold))
                             .lineLimit(1)
 
-                        Text(session.sessionMessage)
-                            .font(.system(size: 12))
+                        if isPermissionError {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(L10n.t("On \(session.machine.name), fix macOS Screen Recording TCC:", "请在「\(session.machine.name)」上按以下步骤授权："))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.primary.opacity(0.88))
+                                Text(L10n.t("1. Open System Settings → Privacy & Security → Screen & System Audio Recording.", "1. 打开「系统设置 → 隐私与安全性 → 录屏与系统录音」。"))
+                                Text(L10n.t("2. If TailDesk is listed, remove it with \"−\" and re-add /Applications/TailDesk.app (or run the reset command).", "2. 若已有 TailDesk，选中点「−」删除后重新添加（或运行重置命令）。"))
+                                Text(L10n.t("3. Fully quit and reopen TailDesk on that Mac, then click Retry.", "3. 完全退出并重新打开远端 TailDesk，再点下方「重试」。"))
+                            }
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        } else {
+                            Text(session.remoteCaptureErrorMessage ?? session.sessionMessage)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                                .multilineTextAlignment(.center)
+                        }
                     }
                 }
 
-                HStack(spacing: 10) {
-                    if session.isReconnecting {
+                if isPermissionError {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Button {
+                                session.requestHostRetryCapture()
+                            } label: {
+                                Text(L10n.t("Retry Capture", "重试画面"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .frame(maxWidth: .infinity, minHeight: 20)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.glassProminent)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.large)
+
+                            Button {
+                                onClose()
+                            } label: {
+                                Text(L10n.t("Close", "关闭"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .frame(maxWidth: .infinity, minHeight: 20)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.glass)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.large)
+                        }
+
                         Button {
-                            session.reconnectNow()
+                            session.copyScreenPermissionResetCommand()
                         } label: {
-                            Text(L10n.t("Reconnect Now", "立即重试"))
+                            HStack(spacing: 5) {
+                                HugeIconView(.copy, size: 12)
+                                Text(L10n.t("Copy TCC Reset Command", "复制录屏 TCC 重置命令"))
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 18)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                        .help(AppState.screenPermissionResetCommand)
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        if hasCaptureError {
+                            Button {
+                                session.requestHostRetryCapture()
+                            } label: {
+                                Text(L10n.t("Retry", "重试"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .frame(maxWidth: .infinity, minHeight: 20)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.glassProminent)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.large)
+                        } else if session.isReconnecting {
+                            Button {
+                                session.reconnectNow()
+                            } label: {
+                                Text(L10n.t("Reconnect Now", "立即重试"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .frame(maxWidth: .infinity, minHeight: 20)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.glassProminent)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.large)
+                        }
+                        Button {
+                            onClose()
+                        } label: {
+                            Text(session.isReconnecting ? L10n.t("Cancel Reconnect", "取消重连") : L10n.t("Cancel", "取消连接"))
                                 .font(.system(size: 13, weight: .medium))
                                 .frame(maxWidth: .infinity, minHeight: 20)
                                 .contentShape(Capsule())
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.glass)
                         .buttonBorderShape(.capsule)
                         .controlSize(.large)
                     }
-                    Button {
-                        onClose()
-                    } label: {
-                        Text(session.isReconnecting ? L10n.t("Cancel Reconnect", "取消重连") : L10n.t("Cancel", "取消连接"))
-                            .font(.system(size: 13, weight: .medium))
-                            .frame(maxWidth: .infinity, minHeight: 20)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.large)
                 }
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 20)
-            .frame(width: 332)
+            .frame(width: isPermissionError ? 378 : 332)
             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)

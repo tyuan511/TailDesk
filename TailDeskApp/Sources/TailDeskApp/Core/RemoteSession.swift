@@ -43,6 +43,8 @@ final class RemoteSession: Identifiable {
     var isUnlockingRemote: Bool = false
     var remoteUnlockError: String? = nil
     var remoteLockPromptDismissed: Bool = false
+    var remoteCaptureErrorCode: String? = nil
+    var remoteCaptureErrorMessage: String? = nil
     var autoUnlockOnConnect: Bool = false
     var hasSavedUnlockPassword: Bool = false
     var laserAnnotateMode: Bool = false
@@ -304,6 +306,8 @@ final class RemoteSession: Identifiable {
                     self.isUnlockingRemote = false
                     self.remoteUnlockError = nil
                     self.remoteLockPromptDismissed = false
+                    self.remoteCaptureErrorCode = nil
+                    self.remoteCaptureErrorMessage = nil
                     self.autoUnlockAttemptedThisConnection = false
                     self.laserAnnotateMode = false
                     self.remoteCursorShape = .arrow
@@ -1403,8 +1407,24 @@ final class RemoteSession: Identifiable {
                 is10Bit: codecStatus.bitDepth >= 10,
                 is444: codecStatus.chroma == "4:4:4"
             )
-            if let w = obj["width"] as? NSNumber { codecStatus.width = w.uint32Value }
+            if let w = obj["width"] as? NSNumber {
+                codecStatus.width = w.uint32Value
+                if w.uint32Value > 0 {
+                    remoteCaptureErrorCode = nil
+                    remoteCaptureErrorMessage = nil
+                }
+            }
             if let h = obj["height"] as? NSNumber { codecStatus.height = h.uint32Value }
+        case "host_capture_error":
+            let code = (obj["code"] as? String) ?? "capture_failed"
+            let msg = (obj["message"] as? String) ?? ""
+            if code == "resolved" {
+                remoteCaptureErrorCode = nil
+                remoteCaptureErrorMessage = nil
+            } else {
+                remoteCaptureErrorCode = code
+                remoteCaptureErrorMessage = msg
+            }
         case "cursor_shape":
             if let raw = obj["shape"] as? String,
                let shape = RemoteCursorShape(rawValue: raw) {
@@ -1547,6 +1567,22 @@ final class RemoteSession: Identifiable {
         default:
             break
         }
+    }
+
+    func requestHostRetryCapture() {
+        remoteCaptureErrorCode = nil
+        remoteCaptureErrorMessage = nil
+        sessionMessage = L10n.t("Requesting remote screen capture…", "正在重试请求远端画面…")
+        if let json = encodeControlJSON(["type": "retry_capture"]) {
+            bridge.sendControlJSON(json)
+        }
+        bridge.requestKeyframe()
+    }
+
+    func copyScreenPermissionResetCommand() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(AppState.screenPermissionResetCommand, forType: .string)
+        showToast(L10n.t("Copied Screen Recording reset command", "已复制录屏权限重置命令"))
     }
 
     private func encodeQualityConfigJSON(_ cfg: QualityConfig) -> String? {

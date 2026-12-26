@@ -182,6 +182,28 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         CGRequestScreenCaptureAccess()
     }
 
+    /// Detects ScreenCaptureKit TCC / Screen Recording denial (`SCStreamError.userDeclined`, -3801)
+    /// even when `CGPreflightScreenCaptureAccess()` returns a stale `true` after an app upgrade.
+    static func isScreenCapturePermissionError(_ error: any Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == SCStreamErrorDomain && ns.code == SCStreamError.userDeclined.rawValue {
+            return true
+        }
+        return isScreenCapturePermissionMessage(error.localizedDescription)
+    }
+
+    static func isScreenCapturePermissionMessage(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("tcc")
+            || lower.contains("declined")
+            || lower.contains("user declined")
+            || lower.contains("not permitted")
+            || lower.contains("screen recording")
+            || text.contains("拒绝")
+            || text.contains("捕捉")
+            || text.contains("录屏")
+    }
+
     private func buildStreamConfig(display: SCDisplay, config: QualityConfig, use10Bit: Bool, use444: Bool = false, showsCursor: Bool, capturesAudio: Bool) -> (SCStreamConfiguration, UInt32, Bool) {
         let streamCfg = SCStreamConfiguration()
         let backingScale = cachedBackingScales[display.displayID] ?? Self.backingScale(for: display.displayID)

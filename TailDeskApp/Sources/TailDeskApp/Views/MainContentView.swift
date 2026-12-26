@@ -193,13 +193,22 @@ struct MainContentView: View {
                         .foregroundStyle(.orange)
                     Text(err)
                         .font(.callout)
+                        .lineLimit(2)
+                    if state.screenCaptureTCCFailed {
+                        Button(L10n.t("Open Settings", "打开设置")) {
+                            state.openScreenRecordingSettings()
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+                    }
                     Button(L10n.t("Dismiss", "关闭")) { state.errorBanner = nil }
                         .buttonStyle(.glass)
                         .controlSize(.small)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .glassEffect(.regular, in: Capsule())
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, 24)
                 .padding(.bottom, 18)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if let toast = state.transientToast {
@@ -376,15 +385,17 @@ struct MainContentView: View {
                     HStack(spacing: 14) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Color.cyan.opacity(0.14))
+                                .fill((state.needsScreenPermissionAttention ? Color.orange : Color.cyan).opacity(0.14))
                                 .frame(width: 40, height: 40)
-                            HugeIconView(.macMini, size: 20)
-                                .foregroundStyle(.cyan)
+                            HugeIconView(state.needsScreenPermissionAttention ? .shieldKey : .macMini, size: 20)
+                                .foregroundStyle(state.needsScreenPermissionAttention ? .orange : .cyan)
                         }
 
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text(L10n.t("This Mac · Ready for Remote Control", "本机被控就绪"))
+                                Text(state.needsScreenPermissionAttention
+                                     ? L10n.t("This Mac · Screen Recording Needed", "本机缺少屏幕录制权限")
+                                     : L10n.t("This Mac · Ready for Remote Control", "本机被控就绪"))
                                     .font(.subheadline.weight(.semibold))
                                 Text(state.hostAccessPolicy.title)
                                     .font(.caption2)
@@ -450,25 +461,85 @@ struct MainContentView: View {
                 }
             }
 
-            if !state.hasScreenPermission || !state.hasAccessibilityPermission {
-                HStack(spacing: 12) {
-                    HugeIconView(.shieldKey, size: 16).foregroundStyle(.orange)
-                    Text(L10n.t("Grant Screen Recording and Accessibility permissions to allow remote control.", "作为被控端需要授予「屏幕录制」与「辅助功能」权限。"))
-                        .font(.callout)
-                    Spacer()
-                    if !state.hasScreenPermission {
-                        Button(L10n.t("Screen Recording", "授权录屏")) { state.requestScreenPermission() }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
-                    }
-                    if !state.hasAccessibilityPermission {
-                        Button(L10n.t("Accessibility", "授权控制")) { state.requestAccessibilityPermission() }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
+            if state.needsScreenPermissionAttention || state.needsAccessibilityAttention {
+                GlassCard(cornerRadius: 16, padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            HugeIconView(.shieldKey, size: 18)
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(state.screenCaptureTCCFailed
+                                     ? L10n.t("Screen Recording Permission Blocked by macOS", "macOS 拒绝了屏幕录制权限（TCC 授权失效）")
+                                     : L10n.t("Permissions Required for Remote Control", "作为被控端需要授予系统权限"))
+                                    .font(.subheadline.weight(.semibold))
+                                Text(state.needsScreenPermissionAttention
+                                     ? L10n.t(
+                                         "In System Settings → Privacy & Security → Screen & System Audio Recording, if TailDesk is already listed, remove it with \"−\", add /Applications/TailDesk.app again, then relaunch TailDesk.",
+                                         "请打开「系统设置 → 隐私与安全性 → 录屏与系统录音」：若列表已有 TailDesk，先选中点左下角「−」移除，再重新添加 /Applications/TailDesk.app，最后重启本应用。"
+                                     )
+                                     : L10n.t(
+                                         "Grant Accessibility permission so connected devices can control the mouse and keyboard.",
+                                         "请授予「辅助功能」权限，连接后才能控制本机鼠标与键盘。"
+                                     ))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                        }
+
+                        HStack(spacing: 8) {
+                            if state.needsScreenPermissionAttention {
+                                Button {
+                                    state.requestScreenPermission()
+                                } label: {
+                                    HugeLabel(L10n.t("Open Screen Recording", "打开录屏设置"), icon: .settings, size: 13)
+                                }
+                                .buttonStyle(.glassProminent)
+                                .controlSize(.small)
+
+                                Button {
+                                    state.copyScreenPermissionResetCommand()
+                                } label: {
+                                    HugeLabel(L10n.t("Copy Reset Command", "复制重置命令"), icon: .copy, size: 13)
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                                .help(AppState.screenPermissionResetCommand)
+
+                                Button {
+                                    state.relaunchApp()
+                                } label: {
+                                    HugeLabel(L10n.t("Relaunch TailDesk", "重启应用"), icon: .reload, size: 13)
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                            }
+
+                            if state.needsAccessibilityAttention {
+                                if state.needsScreenPermissionAttention {
+                                    Button {
+                                        state.requestAccessibilityPermission()
+                                    } label: {
+                                        HugeLabel(L10n.t("Open Accessibility", "打开辅助功能"), icon: .shieldKey, size: 13)
+                                    }
+                                    .buttonStyle(.glass)
+                                    .controlSize(.small)
+                                } else {
+                                    Button {
+                                        state.requestAccessibilityPermission()
+                                    } label: {
+                                        HugeLabel(L10n.t("Open Accessibility", "打开辅助功能"), icon: .shieldKey, size: 13)
+                                    }
+                                    .buttonStyle(.glassProminent)
+                                    .controlSize(.small)
+                                }
+                            }
+
+                            Spacer()
+                        }
                     }
                 }
-                .padding(12)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
 
             if state.discoveredDevices.isEmpty {

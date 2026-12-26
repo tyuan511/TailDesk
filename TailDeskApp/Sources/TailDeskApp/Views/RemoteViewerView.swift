@@ -388,139 +388,263 @@ private struct ViewerRemoteUnlockOverlay: View {
     @State private var saveToKeychain: Bool = true
     @State private var enableAutoUnlock: Bool = true
     @State private var showManualEntry: Bool = false
+    @State private var hoverClose: Bool = false
 
     var body: some View {
         let _ = AppLanguageObserver.shared.language
         VStack {
             Spacer()
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    HugeIconView(.lock, size: 20)
-                        .foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 2) {
+            VStack(spacing: 16) {
+                VStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.primary.opacity(0.11),
+                                        Color.primary.opacity(0.05),
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+
+                        if session.isUnlockingRemote {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            HugeIconView(.lock, size: 20)
+                                .foregroundStyle(.primary.opacity(0.88))
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+
+                    VStack(spacing: 4) {
                         Text(session.remoteIsLoginWindow
-                            ? L10n.t("Remote Mac is at Login Window", "远端 Mac 处于系统登录界面")
+                            ? L10n.t("Remote Mac is at Login Window", "远端 Mac 处于登录界面")
                             : L10n.t("Remote Screen is Locked", "远端屏幕已锁定"))
-                            .font(.headline)
-                        Text(session.remoteSystemServiceInstalled
-                            ? L10n.t("System Service active · encrypted unlock ready", "系统后台服务运行中 · 支持加密远程解锁")
-                            : L10n.t("Desktop stream will resume immediately after unlock", "解锁后将立即恢复桌面画面"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 15, weight: .semibold))
+                            .lineLimit(1)
+
+                        HStack(spacing: 5) {
+                            if session.remoteSystemServiceInstalled {
+                                StatusDot(active: true, color: .green)
+                            }
+                            Text(session.remoteSystemServiceInstalled
+                                ? L10n.t("Encrypted remote unlock ready", "加密远程解锁已就绪")
+                                : L10n.t("Stream resumes automatically after unlock", "解锁后将自动恢复桌面画面"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
-                    Spacer()
-                    Button {
-                        session.dismissRemoteLockPrompt()
-                    } label: {
-                        HugeIconView(.cancel, size: 14)
-                            .frame(width: 26, height: 26)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(L10n.t("Hide Unlock Card", "收起解锁卡片"))
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 2)
 
                 if session.hostEnforcedViewOnly {
-                    Text(L10n.t("This session is View-Only and cannot unlock the host.", "当前为只读模式，无法执行远程解锁。"))
-                        .font(.callout)
-                        .foregroundStyle(.orange)
+                    unlockNoticeBanner(
+                        icon: .eye,
+                        tint: .orange,
+                        text: L10n.t("View-Only session cannot unlock the remote Mac.", "当前为只读模式，无法执行远程解锁。")
+                    )
                 } else if !session.remoteUnlockAllowed {
-                    Text(L10n.t("Enable \"Allow Remote Screen Unlock\" in Settings → Host on the remote Mac to unlock remotely.", "请在被控端「设置 → 被控端」中开启「允许受信任设备远程解锁锁屏」。"))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    unlockNoticeBanner(
+                        icon: .settings,
+                        tint: .secondary,
+                        text: L10n.t("Enable \"Allow Remote Screen Unlock\" in Settings → Host on the remote Mac.", "请在被控端「设置 → 被控端」中开启「允许受信任设备远程解锁锁屏」。")
+                    )
                 } else if session.isUnlockingRemote {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(L10n.t("Unlocking remote Mac…", "正在解锁远端 Mac…"))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
+                    Text(L10n.t("Unlocking remote Mac…", "正在解锁远端 Mac…"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                 } else if session.hasSavedUnlockPassword && !showManualEntry {
                     HStack(spacing: 10) {
                         Button {
+                            showManualEntry = true
+                        } label: {
+                            Text(L10n.t("Enter Password", "手动输入"))
+                                .font(.system(size: 13, weight: .medium))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 20)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+
+                        Button {
                             session.unlockWithSavedCredential()
                         } label: {
-                            HStack(spacing: 6) {
-                                HugeIconView(.unlock, size: 14)
-                                Text(L10n.t("Unlock with Keychain Password", "使用钥匙串密码立即解锁"))
+                            HStack(spacing: 5) {
+                                HugeIconView(.unlock, size: 13)
+                                Text(L10n.t("Unlock with Keychain", "钥匙串解锁"))
+                                    .lineLimit(1)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(maxWidth: .infinity, minHeight: 20)
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.glassProminent)
-
-                        Button(L10n.t("Enter Password…", "手动输入…")) {
-                            showManualEntry = true
-                        }
-                        .buttonStyle(.glass)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
                         if session.remoteIsLoginWindow {
-                            TextField(
-                                L10n.t("Username (optional)", "用户名（可选，单用户可留空）"),
-                                text: $manualUsername
+                            unlockInputField {
+                                TextField(
+                                    L10n.t("Username (optional)", "用户名（可选，单用户可留空）"),
+                                    text: $manualUsername
+                                )
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13))
+                            }
+                        }
+
+                        unlockInputField {
+                            SecureField(
+                                L10n.t("Mac login password", "输入被控端 Mac 登录密码"),
+                                text: $manualPassword
                             )
-                            .textFieldStyle(.roundedBorder)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            .onSubmit {
+                                submitManual()
+                            }
                         }
-                        SecureField(
-                            L10n.t("Mac login password", "输入被控端 Mac 登录密码"),
-                            text: $manualPassword
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            submitManual()
-                        }
+
                         HStack(spacing: 14) {
-                            Toggle(L10n.t("Save in Keychain", "记住密码到钥匙串"), isOn: $saveToKeychain)
+                            Toggle(L10n.t("Save in Keychain", "记住到钥匙串"), isOn: $saveToKeychain)
                                 .toggleStyle(.checkbox)
-                                .font(.caption)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
                             if saveToKeychain {
                                 Toggle(L10n.t("Auto-Unlock", "下次自动解锁"), isOn: $enableAutoUnlock)
                                     .toggleStyle(.checkbox)
-                                    .font(.caption)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
                             }
                         }
+                        .padding(.horizontal, 2)
+
                         HStack(spacing: 10) {
+                            if session.hasSavedUnlockPassword {
+                                Button {
+                                    showManualEntry = false
+                                    manualPassword = ""
+                                } label: {
+                                    Text(L10n.t("Use Keychain", "返回钥匙串"))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, minHeight: 20)
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.large)
+                            }
+
                             Button {
                                 submitManual()
                             } label: {
-                                HStack(spacing: 6) {
-                                    HugeIconView(.unlock, size: 14)
-                                    Text(L10n.t("Unlock", "解锁"))
+                                HStack(spacing: 5) {
+                                    HugeIconView(.unlock, size: 13)
+                                    Text(L10n.t("Unlock", "立即解锁"))
+                                        .lineLimit(1)
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
+                                .font(.system(size: 13, weight: .medium))
+                                .frame(maxWidth: .infinity, minHeight: 20)
                                 .contentShape(Capsule())
                             }
                             .buttonStyle(.glassProminent)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.large)
                             .disabled(manualPassword.isEmpty)
-
-                            if session.hasSavedUnlockPassword {
-                                Button(L10n.t("Use Saved Password", "使用已存密码")) {
-                                    showManualEntry = false
-                                    manualPassword = ""
-                                }
-                                .buttonStyle(.glass)
-                            }
                         }
                     }
                 }
 
                 if let err = session.remoteUnlockError {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                    unlockNoticeBanner(icon: .alert, tint: .red, text: err)
                 }
             }
-            .padding(20)
-            .frame(width: 400)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 20)
+            .frame(width: 348)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    session.dismissRemoteLockPrompt()
+                } label: {
+                    HugeIconView(.cancel, size: 11)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(Color.primary.opacity(hoverClose ? 0.10 : 0.0))
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hoverClose = $0 }
+                .help(L10n.t("Hide Unlock Card", "收起解锁卡片"))
+                .padding(12)
+            }
+            .shadow(color: .black.opacity(0.28), radius: 24, y: 10)
+            .animation(.snappy(duration: 0.2), value: showManualEntry)
+            .animation(.snappy(duration: 0.2), value: session.isUnlockingRemote)
             Spacer()
+        }
+    }
+
+    @ViewBuilder
+    private func unlockInputField<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+    }
+
+    @ViewBuilder
+    private func unlockNoticeBanner(icon: HugeIcon, tint: Color, text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            HugeIconView(icon, size: 13)
+                .foregroundStyle(tint)
+                .padding(.top, 1)
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(tint == .secondary ? Color.secondary : tint)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill((tint == .secondary ? Color.primary : tint).opacity(0.08))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder((tint == .secondary ? Color.primary : tint).opacity(0.16), lineWidth: 0.5)
+                .allowsHitTesting(false)
         }
     }
 

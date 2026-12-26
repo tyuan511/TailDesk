@@ -118,6 +118,21 @@ enum CadenceTests {
         precondition(adaptive.wanMode)
         adaptive.updateNetwork(rttMs: 5.0, jitterMs: 0.8)
         precondition(!adaptive.wanMode && adaptive.maxQueueDepth == 1)
-        print("PASS: Adaptive WAN jitter render pacing, LAN zero-buffer & hysteresis")
+
+        // VSync phase alignment: if a burst deadline falls inside [nextVSync - 3ms, nextVSync + 1.5ms],
+        // pull it earlier to nextVSync - 3ms (or submit immediately) so Metal never narrowly misses scanout.
+        var vsyncPacing = AdaptiveRenderPacing()
+        vsyncPacing.updateNetwork(rttMs: 25.0, jitterMs: 4.0)
+        let vsync0: UInt64 = 1_000_000_000
+        let period60: UInt64 = 16_666_667
+        vsyncPacing.recordVSync(presentedNs: vsync0, refreshHz: 60.0)
+        // Next VSync is at vsync0 + 16.667ms; safeSubmit = vsync0 + 13.667ms.
+        // Frame 1 submitted at +10ms; Frame 2 arrives at +11ms -> rawDeadline (+16ms) lands inside danger zone -> snaps to +13.667ms.
+        vsyncPacing.submitted(ptsUs: 2_000_000, at: vsync0 + 10_000_000)
+        let aligned = vsyncPacing.deadline(ptsUs: 2_016_666, now: vsync0 + 11_000_000, queuedCount: 0, wifiPacing: true)
+        precondition(aligned == vsync0 + period60 - 3_000_000)
+        // If Frame 2 arrives at +14ms (past safeSubmit), submit immediately (nil) to catch upcoming VSync.
+        precondition(vsyncPacing.deadline(ptsUs: 2_016_666, now: vsync0 + 14_000_000, queuedCount: 0, wifiPacing: true) == nil)
+        print("PASS: Adaptive WAN jitter render pacing, LAN zero-buffer, hysteresis & VSync alignment")
     }
 }

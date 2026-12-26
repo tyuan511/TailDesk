@@ -287,6 +287,7 @@ final class MetalRemoteCanvasView: NSView {
     nonisolated(unsafe) private var renderSharpness: SharpnessLevel = .auto
     nonisolated(unsafe) private var renderZoomScale: Double = 1.0
     nonisolated(unsafe) private var renderPanOffset: CGPoint = .zero
+    nonisolated(unsafe) private var cachedDisplayHz: Double = 60.0
     private let videoSizeLock = NSLock()
     private var trackingArea: NSTrackingArea?
     private var lastMoveSentAt: CFTimeInterval = 0
@@ -529,12 +530,24 @@ final class MetalRemoteCanvasView: NSView {
     override func layout() {
         super.layout()
         let scale = window?.backingScaleFactor ?? 2.0
+        if let hz = window?.screen?.maximumFramesPerSecond, hz >= 24 {
+            videoSizeLock.lock()
+            cachedDisplayHz = Double(hz)
+            videoSizeLock.unlock()
+        }
         metalLayer.contentsScale = scale
         let newSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
         if metalLayer.drawableSize != newSize {
             metalLayer.drawableSize = newSize
             onNeedsRedraw?()
         }
+    }
+
+    nonisolated func displayRefreshHz() -> Double {
+        videoSizeLock.lock()
+        let hz = cachedDisplayHz
+        videoSizeLock.unlock()
+        return hz
     }
 
     override func updateTrackingAreas() {
@@ -854,7 +867,17 @@ final class MetalRemoteCanvasView: NSView {
     }
 
     override func magnify(with event: NSEvent) {
-        let next = max(1.0, min(4.0, zoomScale * (1.0 + Double(event.magnification))))
+        var next = max(1.0, min(4.0, zoomScale * (1.0 + Double(event.magnification))))
+        if event.phase == .ended && next < 1.04 {
+            next = 1.0
+        }
+        zoomScale = next
+        onZoomChanged?(next)
+    }
+
+    override func smartMagnify(with event: NSEvent) {
+        // Two-finger double-tap toggles between 1.0x fit and 2.0x detail zoom.
+        let next = zoomScale > 1.15 ? 1.0 : 2.0
         zoomScale = next
         onZoomChanged?(next)
     }
@@ -1452,7 +1475,11 @@ final class FrameRelay: @unchecked Sendable {
 
         if let slotToDraw, let target, let drawable {
             let collector = slotToDraw.collector
-            let submitted = target.display(pixelBuffer: slotToDraw.buffer, drawable: drawable, timing: slotToDraw.timing) { st in
+            let hz = target.displayRefreshHz()
+            let submitted = target.display(pixelBuffer: slotToDraw.buffer, drawable: drawable, timing: slotToDraw.timing) { [weak self] st in
+                if st.presentedNs > 0 {
+                    self?.recordVSync(presentedNs: st.presentedNs, refreshHz: hz)
+                }
                 collector?.recordPresented(st)
                 presentedCB?(st)
             }
@@ -1461,5 +1488,11 @@ final class FrameRelay: @unchecked Sendable {
             slotToDraw?.collector?.recordRender(hasView: target != nil, submitted: false)
         }
         return true
+    }
+
+    private func recordVSync(presentedNs: UInt64, refreshHz: Double) {
+        lock.withLock {
+            renderPacing.recordVSync(presentedNs: presentedNs, refreshHz: refreshHz)
+        }
     }
 }

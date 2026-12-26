@@ -141,6 +141,8 @@ private final class TLIncomingFile {
     let needsReceipt: Bool
     private var ownsTemp = false
     private var handle: FileHandle?
+    private var writeBuffer = Data(capacity: 256 * 1024)
+    private static let writeBufferThreshold = 256 * 1024
     var receivedBytes: UInt64 = 0
     var hasher = SHA256()
     var lastStatsNs: UInt64 = 0
@@ -205,26 +207,44 @@ private final class TLIncomingFile {
         } catch { writeError = error.localizedDescription }
     }
 
+    private func flushWriteBuffer() {
+        guard !writeBuffer.isEmpty else { return }
+        guard let h = handle else {
+            writeError = L10n.t("File handle unavailable", "文件句柄不可用")
+            writeBuffer.removeAll(keepingCapacity: true)
+            return
+        }
+        do {
+            try h.write(contentsOf: writeBuffer)
+            writeBuffer.removeAll(keepingCapacity: true)
+        } catch {
+            writeError = error.localizedDescription
+            writeBuffer.removeAll(keepingCapacity: true)
+        }
+    }
+
     func writeChunk(_ chunk: Data) {
         guard writeError == nil else { return }
         guard receivedBytes <= totalBytes, UInt64(chunk.count) <= totalBytes - receivedBytes else {
             writeError = L10n.t("Unexpected file size", "文件大小异常")
             return
         }
-        guard let h = handle else {
+        guard handle != nil else {
             writeError = L10n.t("File handle unavailable", "文件句柄不可用")
             return
         }
-        do {
-            try h.write(contentsOf: chunk)
-            hasher.update(data: chunk)
-            receivedBytes += UInt64(chunk.count)
-        } catch {
-            writeError = error.localizedDescription
+        hasher.update(data: chunk)
+        receivedBytes += UInt64(chunk.count)
+        writeBuffer.append(chunk)
+        if writeBuffer.count >= Self.writeBufferThreshold {
+            flushWriteBuffer()
         }
     }
 
     func finalizeAndCommit() -> (verified: Bool, savedPath: String?, error: String?) {
+        if writeError == nil {
+            flushWriteBuffer()
+        }
         if let h = handle {
             handle = nil
             do {
@@ -267,6 +287,11 @@ private final class TLIncomingFile {
     func abortAndCleanup(keepPartial: Bool = false) -> UInt64 {
         guard ownsTemp else { return 0 }
         ownsTemp = false
+        if writeError == nil && keepPartial {
+            flushWriteBuffer()
+        } else {
+            writeBuffer.removeAll(keepingCapacity: false)
+        }
         if let h = handle {
             handle = nil
             do {
@@ -461,6 +486,28 @@ struct TLShardRepairs {
 struct TLABRFeedback {
     static func timerDue(now: UInt64, lastDecision: UInt64, lastFeedback: UInt64, paced: Bool) -> Bool {
         now >= lastDecision && now - lastDecision >= 150_000_000 && (!paced || lastFeedback > lastDecision)
+    }
+}
+
+/// Gigabit LAN adaptive ceiling & bulk-lane pacing policy (pure & unit-testable).
+struct TLLANPolicy {
+    static func isUltraCleanLAN(minRttMs: Double, rttQueueMs: Double, observedLossPct: Double,
+                                lastFeedbackLossPct: Double, owdTrendMs: Double) -> Bool {
+        minRttMs < 3.0 && rttQueueMs < 1.5 && observedLossPct < 0.02 && lastFeedbackLossPct == 0 && owdTrendMs < 1.5
+    }
+
+    static func effectiveMaxBitrateMbps(baseMaxMbps: Double, isAutoPreset: Bool, targetFps: Int,
+                                        prefer10Bit: Bool, ultraCleanLAN: Bool, cleanStreak: Int) -> Double {
+        guard isAutoPreset && ultraCleanLAN && cleanStreak >= 4 else { return baseMaxMbps }
+        let lanCap: Double = (targetFps >= 90 || prefer10Bit) ? 150.0 : 120.0
+        return max(baseMaxMbps, lanCap)
+    }
+
+    static func lane1MaxCwnd(minRttMs: Double, rttQueueMs: Double, observedLossPct: Double) -> Int {
+        if minRttMs < 3.0 && rttQueueMs < 2.0 && observedLossPct < 0.05 {
+            return 256
+        }
+        return 64
     }
 }
 
@@ -879,6 +926,7 @@ final class TailLinkEngine: @unchecked Sendable {
     private var lane1Cwnd: Int = 24
     private var lane1HighestAcked: UInt32 = 0
     private var lane1AckCounter: Int = 0
+    private var bulkLanPaceMbps: Double = 120.0
 
     private var lane0RxExpected: UInt32 = 1
     private var lane0OOO: [UInt32: (TLMType, UInt16, UInt16, Data)] = [:]
@@ -2024,6 +2072,7 @@ final class TailLinkEngine: @unchecked Sendable {
         lane1Cwnd = 24
         lane1HighestAcked = 0
         lane1AckCounter = 0
+        bulkLanPaceMbps = 120.0
         lastStatsNs = now
         lastAbrNs = now
         lastFeedbackNs = now
@@ -2300,7 +2349,6 @@ final class TailLinkEngine: @unchecked Sendable {
         let tid = nextTransferID
         nextTransferID &+= 1
         let peer = filePeerID
-        let chunkMTU = max(512, maxPayload - 16)
         txFileMeta[tid] = OutgoingFile(name: name, source: path, peer: peer)
         txFileTasks[tid] = Task.detached(priority: .utility) { [weak self] in
             guard let self, !Task.isCancelled else { return }
@@ -2383,10 +2431,12 @@ final class TailLinkEngine: @unchecked Sendable {
                 var lastProgNs: UInt64 = 0
                 while sent < size {
                     try Task.checkCancellation()
-                    if self.lock.withLock({ self.txLane1Queue.count - self.bulkHead > 48 }) {
-                        try await Task.sleep(nanoseconds: 3_000_000)
+                    let (queuedBulk, curPayload) = self.lock.withLock { (self.txLane1Queue.count - self.bulkHead, self.maxPayload) }
+                    if queuedBulk > 256 {
+                        try await Task.sleep(nanoseconds: 1_000_000)
                         continue
                     }
+                    let chunkMTU = max(512, curPayload - 16)
                     guard let chunk = try fh.read(upToCount: Int(min(UInt64(chunkMTU), size - sent))), !chunk.isEmpty else {
                         throw TailDeskError(message: L10n.t("File changed during transfer", "传输期间文件已变化"))
                     }
@@ -2987,17 +3037,41 @@ final class TailLinkEngine: @unchecked Sendable {
             effectivePaceMbps = max(6.0, effectivePaceMbps * 0.90)
         }
         var cleanBurst = false
+        var ultraCleanLAN = false
+        var bulkLanBurst = false
+        let isUltraClean = TLLANPolicy.isUltraCleanLAN(
+            minRttMs: minRttMs, rttQueueMs: rttQ,
+            observedLossPct: observedRemoteLossPct,
+            lastFeedbackLossPct: lastFeedbackLossPct, owdTrendMs: owdTrendMs
+        )
         if activeToggles.frameBurstPacing && now >= keyBackoffUntilNs && now >= keyDrainUntilNs && !hasBulkQueued && pacerVideoBytes > 0 &&
             rttQ < 6.5 && observedRemoteLossPct < 0.15 && now >= drainUntilNs && owdTrendMs < 4.0 {
-            let wantFrameBurstMbps = (Double(pacerVideoBytes) * 8.0) / (0.003 * 1_000_000.0)
+            // Ultra-clean Gigabit LAN (`minRtt < 3ms`, zero queue & zero loss): drain large 4K/HiDPI scroll
+            // frames in ~1.2–1.5ms instead of stretching across multiple pacing ticks, while instantly
+            // falling back to smooth pacing on any Wi-Fi/WAN RTT or loss.
+            ultraCleanLAN = isUltraClean
+            let steadyLAN = ultraCleanLAN && cleanStreak >= 6
+            let drainWindowSec = steadyLAN ? 0.0012 : (ultraCleanLAN ? 0.0015 : 0.003)
+            let wantFrameBurstMbps = (Double(pacerVideoBytes) * 8.0) / (drainWindowSec * 1_000_000.0)
             // Taper burst headroom as shallow-queue RTT rises above 2.5ms.
             let taper = rttQ <= 2.5 ? 1.0 : max(0.35, 1.0 - (rttQ - 2.5) / 5.0)
-            let burstMult = 1.0 + 0.50 * taper
-            let deliveryFloor = rttQ <= 2.5 ? 40.0 : 32.0
-            let deliveryCap = min(68.0, max(deliveryFloor, smoothedDeliveryMbps * burstMult))
+            let burstMult = steadyLAN ? 3.0 : (ultraCleanLAN ? 2.2 : (1.0 + 0.50 * taper))
+            let deliveryFloor = steadyLAN ? 140.0 : (ultraCleanLAN ? 95.0 : (rttQ <= 2.5 ? 40.0 : 32.0))
+            let maxBurstMbps = steadyLAN ? 320.0 : (ultraCleanLAN ? 160.0 : 68.0)
+            let deliveryCap = min(maxBurstMbps, max(deliveryFloor, smoothedDeliveryMbps * burstMult))
             let capMbps = max(effectivePaceMbps * burstMult, deliveryCap)
             effectivePaceMbps = max(effectivePaceMbps, min(capMbps, wantFrameBurstMbps))
             cleanBurst = true
+        } else if hasBulkQueued && now >= drainUntilNs && minRttMs < 3.0 && rttQ < 2.0 && observedRemoteLossPct < 0.05 && lastFeedbackLossPct == 0 {
+            // Gigabit LAN file transfer decoupling: when video is idle/light, let Lane 1 utilize
+            // clean LAN headroom up to bulkLanPaceMbps (<= 480 Mbps), yielding immediately when
+            // video frames arrive or queue RTT rises.
+            if pacerVideoBytes < 8 * 1024 {
+                effectivePaceMbps = max(effectivePaceMbps, bulkLanPaceMbps)
+                bulkLanBurst = true
+            } else {
+                effectivePaceMbps = max(effectivePaceMbps, min(220.0, bulkLanPaceMbps * 0.55))
+            }
         }
         if let burst = keyBurst {
             if !cleanBurst || !burst.active(at: now) || queuedKeyBytes == 0 ||
@@ -3005,14 +3079,21 @@ final class TailLinkEngine: @unchecked Sendable {
                 keyBurst = nil
             } else if rttQ <= 5.5 && burst.canAccelerate(now: now, sentBytes: txTotalBytesSession) {
                 let keyDrainMbps = Double(queuedKeyBytes) * 8 / 3000 // remaining bytes over 3 ms
-                let stageCap = burst.level >= 2 ? 115.0 : 62.0
+                let stageCap = ultraCleanLAN ? 260.0 : (burst.level >= 2 ? 115.0 : 62.0)
                 effectivePaceMbps = max(effectivePaceMbps, min(stageCap, effectivePaceMbps * burst.rateMultiplier, keyDrainMbps))
             }
         }
         let rateBps = effectivePaceMbps * 1_000_000.0 / 8.0
-        let maxBurst = cleanBurst
-            ? max(Double(6 * mtu), min(Double(18 * mtu), rateBps * 0.0045))
-            : max(Double(4 * mtu), min(Double(10 * mtu), rateBps * 0.003))
+        let maxBurst: Double
+        if ultraCleanLAN && cleanStreak >= 6 {
+            maxBurst = max(Double(24 * mtu), min(Double(96 * mtu), rateBps * 0.006))
+        } else if ultraCleanLAN || bulkLanBurst {
+            maxBurst = max(Double(12 * mtu), min(Double(64 * mtu), rateBps * 0.005))
+        } else if cleanBurst {
+            maxBurst = max(Double(6 * mtu), min(Double(18 * mtu), rateBps * 0.0045))
+        } else {
+            maxBurst = max(Double(4 * mtu), min(Double(10 * mtu), rateBps * 0.003))
+        }
         pacerTokensBytes = min(maxBurst, pacerTokensBytes + rateBps * dtS)
 
         // Predict only since the last feedback snapshot. Do not add a measured
@@ -3232,8 +3313,10 @@ final class TailLinkEngine: @unchecked Sendable {
         txScratch: UnsafeMutablePointer<UInt8>,
         now: UInt64
     ) {
+        let rttQ = (minRttMs < 9000 && fastRttMs > 0) ? max(0.0, fastRttMs - minRttMs) : 0.0
+        let bulkQueueCap = (minRttMs < 3.0 && rttQ < 2.0 && observedRemoteLossPct < 0.05) ? 192 : 32
         while txReliableLane1.count < lane1Cwnd {
-            if wifiPacing && (pacerBulkQ.count - pacerBulkHead) >= 32 { break }
+            if wifiPacing && (pacerBulkQ.count - pacerBulkHead) >= bulkQueueCap { break }
             lock.lock()
             guard bulkHead < txLane1Queue.count else { lock.unlock(); break }
             let (type, payload) = txLane1Queue[bulkHead]
@@ -3301,7 +3384,7 @@ final class TailLinkEngine: @unchecked Sendable {
             let fastRetxNs = UInt64(max(15.0, rtt * 1.15)) * 1_000_000
             var sentCount = 0
             for (seq, var entry) in map {
-                if sentCount >= 8 { break }
+                if sentCount >= 16 { break }
                 if entry.inPacer { continue } // Still queued in pacerBulkQ; never duplicate before wire emit!
                 let elapsed = now &- entry.lastSentNs
                 let isFastRetx = Int32(bitPattern: lane1HighestAcked &- entry.seq) >= 3 && elapsed >= fastRetxNs
@@ -3758,8 +3841,15 @@ final class TailLinkEngine: @unchecked Sendable {
                     if id > lane1HighestAcked { lane1HighestAcked = id }
                     lane1AckCounter += 1
                     let rttQ = (minRttMs < 9000 && fastRttMs > 0) ? max(0.0, fastRttMs - minRttMs) : 0.0
+                    let maxCwnd = TLLANPolicy.lane1MaxCwnd(minRttMs: minRttMs, rttQueueMs: rttQ, observedLossPct: observedRemoteLossPct)
                     if rttQ < 20.0 {
-                        lane1Cwnd = min(64, lane1Cwnd + 1)
+                        let step = maxCwnd > 64 ? 2 : 1
+                        lane1Cwnd = min(maxCwnd, lane1Cwnd + step)
+                    }
+                    if maxCwnd > 64 {
+                        bulkLanPaceMbps = min(480.0, bulkLanPaceMbps + 2.5)
+                    } else if rttQ >= 2.5 {
+                        bulkLanPaceMbps = max(80.0, bulkLanPaceMbps * 0.92)
                     }
                     if !txPendingFileEnds.isEmpty {
                         var completedTIDs: [UInt64] = []
@@ -4537,7 +4627,7 @@ final class TailLinkEngine: @unchecked Sendable {
     private func handleLane1Reliable(seq: UInt32, type: TLMType, data: Data) {
         if seq < lane1RxExpected { return }
         if seq > lane1RxExpected {
-            if seq &- lane1RxExpected <= 256 && lane1OOO.count < 256 {
+            if seq &- lane1RxExpected <= 512 && lane1OOO.count < 512 {
                 lane1OOO[seq] = (type, data)
             }
             return
@@ -4745,6 +4835,19 @@ final class TailLinkEngine: @unchecked Sendable {
         // crashes bitrate down to minBitrate and triggers resolution ping-pong.
         let appLimited = (deliv < max(6.0, targetBitrateMbps * 0.35)) && (pacerVideoBytes < 16 * 1024) && (lossStreak < 3)
 
+        let ultraCleanLAN = TLLANPolicy.isUltraCleanLAN(
+            minRttMs: minRttMs, rttQueueMs: rttQueue,
+            observedLossPct: lossPct, lastFeedbackLossPct: instLoss, owdTrendMs: owdTrendMs
+        )
+        let effMaxBitrate = TLLANPolicy.effectiveMaxBitrateMbps(
+            baseMaxMbps: cfg.maxBitrateMbps,
+            isAutoPreset: cfg.preset == .auto,
+            targetFps: Int(cfg.targetFps),
+            prefer10Bit: cfg.prefer10bit,
+            ultraCleanLAN: ultraCleanLAN,
+            cleanStreak: cleanStreak
+        )
+
         let reason: String
         if isHeavyCongestion {
             lossStreak += 1; cleanStreak = 0
@@ -4762,18 +4865,20 @@ final class TailLinkEngine: @unchecked Sendable {
             // Anti-snowball FEC cap: never pour parity into an overflowing queue!
             activeFecK = 0
             lane1Cwnd = max(16, (lane1Cwnd * 2) / 3)
+            bulkLanPaceMbps = max(60.0, bulkLanPaceMbps * 0.65)
             reason = "congestion_drain"
         } else if isMildCongestion {
             lossStreak += 1; cleanStreak = 0
             let rawDelivCap = (deliv > 2.0 && targetBitrateMbps > deliv * 0.94) ? deliv * 0.92 : targetBitrateMbps * 0.92
             let delivCap = appLimited ? max(targetBitrateMbps * 0.85, rawDelivCap) : rawDelivCap
             targetBitrateMbps = max(cfg.minBitrateMbps, min(targetBitrateMbps * 0.92, delivCap))
-            pacingRateMbps = max(cfg.minBitrateMbps, min(cfg.maxBitrateMbps * 1.12, targetBitrateMbps * 0.96))
+            pacingRateMbps = max(cfg.minBitrateMbps, min(effMaxBitrate * 1.12, targetBitrateMbps * 0.96))
             if hasActiveFile {
                 targetBitrateMbps = min(targetBitrateMbps, max(cfg.minBitrateMbps, pacingRateMbps * 0.64))
             }
             activeFecK = (lossPct >= 1.2 && rttQueue < 22.0) ? 10 : 0
             lane1Cwnd = max(16, (lane1Cwnd * 4) / 5)
+            bulkLanPaceMbps = max(60.0, bulkLanPaceMbps * 0.80)
             reason = "rtt_queue"
         } else if isRandomLossOnly {
             cleanStreak += 1; lossStreak = 0
@@ -4786,10 +4891,10 @@ final class TailLinkEngine: @unchecked Sendable {
                 activeFecK = 10
             }
             let fecMult = activeFecK > 0 ? (1.0 + 1.0 / Double(activeFecK)) : 1.0
-            if cleanStreak >= 3 && rttQueue < 8.0 && targetBitrateMbps * fecMult < cfg.maxBitrateMbps * 0.85 {
-                targetBitrateMbps = min(cfg.maxBitrateMbps, targetBitrateMbps + min(1.5, targetBitrateMbps * 0.06))
+            if cleanStreak >= 3 && rttQueue < 8.0 && targetBitrateMbps * fecMult < effMaxBitrate * 0.85 {
+                targetBitrateMbps = min(effMaxBitrate, targetBitrateMbps + min(1.5, targetBitrateMbps * 0.06))
             }
-            pacingRateMbps = max(10.0, min(cfg.maxBitrateMbps * 1.10, targetBitrateMbps * fecMult * 1.12))
+            pacingRateMbps = max(10.0, min(effMaxBitrate * 1.10, targetBitrateMbps * fecMult * 1.12))
             reason = "random_loss_fec"
         } else {
             cleanStreak += 1; lossStreak = 0
@@ -4800,24 +4905,28 @@ final class TailLinkEngine: @unchecked Sendable {
             if hasActiveFile {
                 // Decouple total link pacing budget from video's 64% fair share (leaves 33% for Lane 1 files, 0 backlog!)
                 if cleanStreak >= 2 {
-                    let paceInc = min(3.5, max(1.5, pacingRateMbps * 0.14))
-                    pacingRateMbps = min(cfg.maxBitrateMbps * 1.12, pacingRateMbps + paceInc)
+                    let paceInc = ultraCleanLAN
+                        ? min(8.0, max(2.5, pacingRateMbps * 0.20))
+                        : min(3.5, max(1.5, pacingRateMbps * 0.14))
+                    pacingRateMbps = min(effMaxBitrate * 1.12, pacingRateMbps + paceInc)
                 }
                 if now < drainUntilNs {
                     pacingRateMbps = max(10.0, pacingRateMbps * 0.90)
                 }
-                targetBitrateMbps = max(cfg.minBitrateMbps, min(cfg.maxBitrateMbps, (pacingRateMbps * 0.64) / fecMult))
+                targetBitrateMbps = max(cfg.minBitrateMbps, min(effMaxBitrate, (pacingRateMbps * 0.64) / fecMult))
             } else {
                 if cleanStreak >= 2 {
-                    let inc = min(3.5, max(1.2, targetBitrateMbps * 0.13))
-                    targetBitrateMbps = min(cfg.maxBitrateMbps, targetBitrateMbps + inc)
+                    let inc = ultraCleanLAN
+                        ? min(8.0, max(2.5, targetBitrateMbps * 0.22))
+                        : min(3.5, max(1.2, targetBitrateMbps * 0.13))
+                    targetBitrateMbps = min(effMaxBitrate, targetBitrateMbps + inc)
                 }
                 let gain = now < drainUntilNs ? 0.85 : (1.12 * fecMult)
-                pacingRateMbps = max(10.0, min(cfg.maxBitrateMbps * 1.14, targetBitrateMbps * gain))
+                pacingRateMbps = max(10.0, min(effMaxBitrate * 1.14, targetBitrateMbps * gain))
             }
             reason = "ramp_up"
         }
-        targetBitrateMbps = max(cfg.minBitrateMbps, min(cfg.maxBitrateMbps, targetBitrateMbps))
+        targetBitrateMbps = max(cfg.minBitrateMbps, min(effMaxBitrate, targetBitrateMbps))
 
         if isHostSession && abs(targetBitrateMbps - lastEmittedBitrateMbps) >= 0.4 {
             lastEmittedBitrateMbps = targetBitrateMbps

@@ -466,6 +466,65 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
     }
 
+    /// Switches an already-running display stream to another cached display in-place via
+    /// `updateContentFilter` + `updateConfiguration`, avoiding full XPC teardown/restart
+    /// (~35ms vs ~200ms) during multi-monitor tab switching. Returns nil to fall back to `start()`.
+    func switchDisplayInPlace(
+        displayID: CGDirectDisplayID,
+        config: QualityConfig,
+        use10Bit: Bool = false,
+        use444: Bool = false,
+        showsCursor: Bool,
+        capturesAudio: Bool
+    ) async -> (width: Int32, height: Int32, fps: UInt32)? {
+        guard let sc = stream, activeWindowID == nil else { return nil }
+        guard let target = cachedDisplays.first(where: { $0.displayID == displayID }) else { return nil }
+        let filter = SCContentFilter(display: target, excludingWindows: [])
+        let (streamCfg, fps, isNative) = buildStreamConfig(
+            display: target,
+            config: config,
+            use10Bit: use10Bit,
+            use444: use444,
+            showsCursor: showsCursor,
+            capturesAudio: capturesAudio
+        )
+        let nextKey = AppliedStreamConfig(
+            displayID: target.displayID,
+            width: streamCfg.width,
+            height: streamCfg.height,
+            fps: fps,
+            use10Bit: use10Bit,
+            use444: use444,
+            showsCursor: showsCursor,
+            capturesAudio: self.capturesAudio,
+            targetWindowID: nil
+        )
+        do {
+            try await sc.updateContentFilter(filter)
+            try await sc.updateConfiguration(streamCfg)
+            guard stream === sc else { return nil }
+            activeDisplayID = target.displayID
+            self.showsCursor = showsCursor
+            appliedConfig = nextKey
+            cacheLock.withLock {
+                snapshotContext = SnapshotContext(
+                    streamID: ObjectIdentifier(sc),
+                    filter: filter,
+                    width: streamCfg.width,
+                    height: streamCfg.height,
+                    pixelFormat: streamCfg.pixelFormat,
+                    showsCursor: streamCfg.showsCursor,
+                    use10Bit: use10Bit,
+                    use444: use444
+                )
+            }
+            setCadence(fps, nativeRefresh: isNative, for: sc, clearLatestFrame: true)
+            return (Int32(streamCfg.width), Int32(streamCfg.height), fps)
+        } catch {
+            return nil
+        }
+    }
+
     func setShowsCursor(_ show: Bool, config: QualityConfig, use10Bit: Bool, use444: Bool = false) async {
         guard showsCursor != show else { return }
         _ = await updateConfig(config: config, use10Bit: use10Bit, use444: use444, showsCursor: show)

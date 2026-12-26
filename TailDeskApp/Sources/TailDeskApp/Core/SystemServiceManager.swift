@@ -1,15 +1,17 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 /// Shared non-secret host configuration synchronized to `/Library/Application Support/TailDesk/`
 /// so the pre-login `LoginWindow` agent serves the exact same ports, access policy, and unlock
 /// authorization as the user's logged-in desktop session.
-struct SystemHostServiceConfig: Codable, Sendable {
+struct SystemHostServiceConfig: Codable, Equatable, Sendable {
     var hostPort: UInt16
     var hostUDPPort: UInt16
     var allowRemoteUnlock: Bool
     var headlessVirtualDisplay: Bool
     var hostAccessPolicy: HostAccessPolicy
+    var trustedPeersHash: String? = nil
 }
 
 struct SystemServiceStatus: Equatable, Sendable {
@@ -17,6 +19,7 @@ struct SystemServiceStatus: Equatable, Sendable {
     let aquaAgentInstalled: Bool
     let configSynced: Bool
     let appInApplications: Bool
+    let needsSync: Bool
 
     var isInstalled: Bool {
         loginWindowAgentInstalled && aquaAgentInstalled
@@ -41,17 +44,43 @@ enum SystemServiceManager {
     static let canonicalAppPath = "/Applications/TailDesk.app"
     static let canonicalBinaryPath = "\(canonicalAppPath)/Contents/MacOS/TailDesk"
 
-    static func currentStatus() -> SystemServiceStatus {
+    static func peersDigest(_ peers: [TrustedPeerRecord]) -> String {
+        let canonical = peers
+            .sorted { $0.deviceID < $1.deviceID }
+            .map { "\($0.deviceID):\($0.pubKeyB64)" }
+            .joined(separator: "\n")
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func currentStatus(
+        liveConfig: SystemHostServiceConfig? = nil,
+        trustedPeers: [TrustedPeerRecord]? = nil
+    ) -> SystemServiceStatus {
         let fm = FileManager.default
         let lw = fm.fileExists(atPath: loginWindowPlistPath)
         let aq = fm.fileExists(atPath: aquaPlistPath)
-        let cfg = fm.fileExists(atPath: configFilePath)
+        let cfgExists = fm.fileExists(atPath: configFilePath)
         let inApps = fm.isExecutableFile(atPath: canonicalBinaryPath)
+        var needsSync = false
+        if lw && aq {
+            if let synced = loadSyncedConfig() {
+                if var expected = liveConfig {
+                    if let peers = trustedPeers {
+                        expected.trustedPeersHash = peersDigest(peers)
+                    }
+                    needsSync = (synced != expected)
+                }
+            } else {
+                needsSync = true
+            }
+        }
         return SystemServiceStatus(
             loginWindowAgentInstalled: lw,
             aquaAgentInstalled: aq,
-            configSynced: cfg,
-            appInApplications: inApps
+            configSynced: cfgExists,
+            appInApplications: inApps,
+            needsSync: needsSync
         )
     }
 
@@ -107,7 +136,9 @@ enum SystemServiceManager {
             try peersData.write(to: stagePeers, options: .atomic)
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stagePeers.path)
 
-            let cfgData = try JSONEncoder().encode(config)
+            var stampedConfig = config
+            stampedConfig.trustedPeersHash = peersDigest(trustedPeers)
+            let cfgData = try JSONEncoder().encode(stampedConfig)
             try cfgData.write(to: stageConfig, options: .atomic)
             try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: stageConfig.path)
 

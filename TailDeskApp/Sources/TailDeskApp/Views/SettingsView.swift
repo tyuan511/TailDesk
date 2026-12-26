@@ -443,27 +443,42 @@ struct SettingsView: View {
                 ) {
                     VStack(alignment: .trailing, spacing: 6) {
                         HStack(spacing: 8) {
-                            Text(state.systemServiceStatus.isInstalled
-                                ? L10n.t("Installed", "已安装")
-                                : L10n.t("Not Installed", "未安装"))
+                            let badgeTitle: String = {
+                                if !state.systemServiceStatus.isInstalled {
+                                    return L10n.t("Not Installed", "未安装")
+                                }
+                                return state.systemServiceStatus.needsSync
+                                    ? L10n.t("Sync Needed", "需同步配置")
+                                    : L10n.t("Installed", "已安装")
+                            }()
+                            let badgeColor: Color = {
+                                if !state.systemServiceStatus.isInstalled { return .secondary }
+                                return state.systemServiceStatus.needsSync ? .orange : .green
+                            }()
+                            Text(badgeTitle)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(state.systemServiceStatus.isInstalled ? .green : .secondary)
+                                .foregroundStyle(badgeColor)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(
-                                    (state.systemServiceStatus.isInstalled ? Color.green : Color.secondary).opacity(0.14),
-                                    in: Capsule()
-                                )
+                                .background(badgeColor.opacity(0.14), in: Capsule())
 
                             if state.systemServiceBusy {
                                 ProgressView()
                                     .controlSize(.small)
                             } else if state.systemServiceStatus.isInstalled {
-                                Button(L10n.t("Sync Config", "同步配置")) {
-                                    state.installOrSyncSystemService()
+                                if state.systemServiceStatus.needsSync {
+                                    Button(L10n.t("Sync Config", "同步配置")) {
+                                        state.installOrSyncSystemService()
+                                    }
+                                    .buttonStyle(.glassProminent)
+                                    .controlSize(.small)
+                                } else {
+                                    Button(L10n.t("Sync Config", "同步配置")) {
+                                        state.installOrSyncSystemService()
+                                    }
+                                    .buttonStyle(.glass)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.glass)
-                                .controlSize(.small)
                                 Button(L10n.t("Uninstall", "卸载")) {
                                     state.uninstallSystemService()
                                 }
@@ -481,6 +496,12 @@ struct SettingsView: View {
                             Text(L10n.t("Move TailDesk.app to /Applications first", "请先将 TailDesk.app 放入「应用程序」"))
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
+                        } else if state.systemServiceStatus.isInstalled && state.systemServiceStatus.needsSync {
+                            Text(L10n.t("Host settings or trusted peers changed — click Sync Config so Login Window uses the latest config.", "端口、解锁开关或信任列表已变更，请点击「同步配置」以同步到登录界面服务。"))
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.trailing)
                         } else if let notice = state.systemServiceNotice {
                             Text(notice)
                                 .font(.caption2)

@@ -431,6 +431,9 @@ final class AppState {
             allowRemoteUnlock = prefs.allowRemoteUnlock
         }
         trustedPeers = isLoginWindowHost ? [] : TrustedPeerStore.shared.allPeers()
+        if !isLoginWindowHost {
+            refreshSystemServiceStatus()
+        }
         preventSleepWhileHosting = prefs.preventSleepWhileHosting
         localCursorEnabled = prefs.localCursorEnabled
         clipboardSyncEnabled = isLoginWindowHost ? false : prefs.clipboardSyncEnabled
@@ -527,6 +530,7 @@ final class AppState {
             modifierRemap: modifierRemap,
             customMacros: customMacros
         ))
+        refreshSystemServiceStatus()
     }
 
     private func updatePowerAssertions() {
@@ -559,21 +563,29 @@ final class AppState {
         }
     }
 
-    func refreshSystemServiceStatus() {
-        systemServiceStatus = SystemServiceManager.currentStatus()
-    }
-
-    func installOrSyncSystemService() {
-        guard !systemServiceBusy else { return }
-        systemServiceBusy = true
-        systemServiceNotice = nil
-        let cfg = SystemHostServiceConfig(
+    private func currentSystemServiceConfig() -> SystemHostServiceConfig {
+        SystemHostServiceConfig(
             hostPort: hostPort,
             hostUDPPort: hostUDPPort,
             allowRemoteUnlock: allowRemoteUnlock,
             headlessVirtualDisplay: headlessVirtualDisplay,
             hostAccessPolicy: hostAccessPolicy
         )
+    }
+
+    func refreshSystemServiceStatus() {
+        guard !isLoginWindowHost else { return }
+        systemServiceStatus = SystemServiceManager.currentStatus(
+            liveConfig: currentSystemServiceConfig(),
+            trustedPeers: trustedPeers
+        )
+    }
+
+    func installOrSyncSystemService() {
+        guard !systemServiceBusy else { return }
+        systemServiceBusy = true
+        systemServiceNotice = nil
+        let cfg = currentSystemServiceConfig()
         let peers = TrustedPeerStore.shared.allPeers()
         let idMgr = identity
         Task { @MainActor [weak self] in
@@ -1738,7 +1750,7 @@ final class AppState {
         }
     }
 
-    private func startHostCaptureIfNeeded() {
+    private func startHostCaptureIfNeeded(preferInPlaceSwitch: Bool = false) {
         prewarmTask?.cancel()
         prewarmTask = nil
         let previousCapture = captureTask
@@ -1787,15 +1799,28 @@ final class AppState {
                 }
                 guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else { return }
                 encoder.requestKeyframe()
-                let dims = try await capture.start(
-                    displayID: targetDisplayID,
-                    config: cfg,
-                    use10Bit: use10,
-                    use444: use444,
-                    showsCursor: !hideCursor,
-                    capturesAudio: benchWindowID == nil,
-                    targetWindowID: benchWindowID
-                )
+                let dims: (width: Int32, height: Int32, fps: UInt32)
+                if preferInPlaceSwitch, benchWindowID == nil,
+                   let fastDims = await capture.switchDisplayInPlace(
+                       displayID: targetDisplayID,
+                       config: cfg,
+                       use10Bit: use10,
+                       use444: use444,
+                       showsCursor: !hideCursor,
+                       capturesAudio: true
+                   ) {
+                    dims = fastDims
+                } else {
+                    dims = try await capture.start(
+                        displayID: targetDisplayID,
+                        config: cfg,
+                        use10Bit: use10,
+                        use444: use444,
+                        showsCursor: !hideCursor,
+                        capturesAudio: benchWindowID == nil,
+                        targetWindowID: benchWindowID
+                    )
+                }
                 guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else {
                     await capture.stop()
                     return
@@ -1839,7 +1864,7 @@ final class AppState {
                 encoder.requestKeyframe()
                 capture.resubmitLatestFrameIfIdle()
             } else {
-                startHostCaptureIfNeeded()
+                startHostCaptureIfNeeded(preferInPlaceSwitch: !forceRestart)
             }
         }
     }
@@ -1967,6 +1992,7 @@ final class AppState {
 
     func refreshTrustedPeers() {
         trustedPeers = TrustedPeerStore.shared.allPeers()
+        refreshSystemServiceStatus()
         activePairingCode = bridge.currentPairingCode()
     }
 

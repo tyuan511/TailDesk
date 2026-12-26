@@ -47,6 +47,8 @@ struct AdaptiveRenderPacing {
     private var burst = DecodeBurstPacing()
     private var lastPTS: UInt64?
     private var lastStart: UInt64 = 0
+    private var lastVSyncNs: UInt64 = 0
+    private var refreshPeriodNs: UInt64 = 16_666_667
 
     var maxQueueDepth: Int { wanMode ? 2 : 1 }
 
@@ -61,6 +63,17 @@ struct AdaptiveRenderPacing {
         }
     }
 
+    /// Records the hardware display's latest Metal `presentedTime` VSync anchor and refresh rate
+    /// so paced burst submissions align ahead of scanout instead of narrowly missing VSync.
+    mutating func recordVSync(presentedNs: UInt64, refreshHz: Double) {
+        if presentedNs > 0 {
+            lastVSyncNs = presentedNs
+        }
+        if refreshHz.isFinite, refreshHz >= 24.0, refreshHz <= 240.0 {
+            refreshPeriodNs = UInt64((1_000_000_000.0 / refreshHz).rounded())
+        }
+    }
+
     mutating func submitted(ptsUs: UInt64?, at now: UInt64) {
         burst.submitted(ptsUs: ptsUs, at: now)
         lastPTS = ptsUs
@@ -68,20 +81,46 @@ struct AdaptiveRenderPacing {
     }
 
     func deadline(ptsUs: UInt64?, now: UInt64, queuedCount: Int, wifiPacing: Bool) -> UInt64? {
+        let rawDeadline: UInt64?
         if !wanMode {
-            return wifiPacing ? burst.deadline(ptsUs: ptsUs, now: now) : nil
+            rawDeadline = wifiPacing ? burst.deadline(ptsUs: ptsUs, now: now) : nil
+        } else if let ptsUs, let lastPTS, ptsUs > lastPTS, now >= lastStart {
+            let delta = ptsUs - lastPTS
+            if delta <= 50_000 {
+                // When only a single frame is pending, only pace true back-to-back post-stall bursts
+                // (< 5ms) so normal jittered arrivals (6-12ms) never get pushed past the next VSync.
+                // When a 2nd frame is queued behind it, pace cleanly across consecutive VSync ticks (<= 7.5ms).
+                let spacing: UInt64 = queuedCount > 0
+                    ? min(delta * 450, 7_500_000)
+                    : min(delta * 300, 5_000_000)
+                rawDeadline = (now - lastStart < spacing) ? (lastStart + spacing) : nil
+            } else {
+                rawDeadline = nil
+            }
+        } else {
+            rawDeadline = nil
         }
-        guard let ptsUs, let lastPTS, ptsUs > lastPTS, now >= lastStart else { return nil }
-        let delta = ptsUs - lastPTS
-        guard delta <= 50_000 else { return nil }
-        // When only a single frame is pending, only pace true back-to-back post-stall bursts
-        // (< 5ms) so normal jittered arrivals (6-12ms) never get pushed past the next VSync.
-        // When a 2nd frame is queued behind it, pace cleanly across consecutive VSync ticks (<= 7.5ms).
-        let spacing: UInt64 = queuedCount > 0
-            ? min(delta * 450, 7_500_000)
-            : min(delta * 300, 5_000_000)
-        guard now - lastStart < spacing else { return nil }
-        return lastStart + spacing
+        guard let target = rawDeadline else { return nil }
+        return alignBeforeVSync(rawDeadline: target, now: now)
+    }
+
+    /// If a burst pacing deadline lands in the VSync danger zone (within 3ms before or 1.5ms after
+    /// an upcoming hardware VSync), pull it slightly earlier to `nextVSync - 3.0ms` (or submit now)
+    /// so Metal GPU work finishes before scanout instead of dropping a full display refresh period.
+    private func alignBeforeVSync(rawDeadline: UInt64, now: UInt64) -> UInt64? {
+        guard lastVSyncNs > 0, refreshPeriodNs >= 4_000_000, now >= lastVSyncNs else { return rawDeadline }
+        let elapsed = now - lastVSyncNs
+        // Ignore stale VSync anchors older than 2 seconds (e.g. static screen idle).
+        guard elapsed < 2_000_000_000 else { return rawDeadline }
+        let leadNs: UInt64 = min(3_000_000, refreshPeriodNs / 3)
+        let steps = (elapsed / refreshPeriodNs) + 1
+        let nextVSync = lastVSyncNs &+ steps &* refreshPeriodNs
+        let safeSubmit = nextVSync > leadNs ? (nextVSync - leadNs) : 0
+        // If rawDeadline would wake up inside [safeSubmit, nextVSync + 1.5ms], snap to safeSubmit.
+        if rawDeadline > safeSubmit && rawDeadline <= nextVSync &+ 1_500_000 {
+            return safeSubmit > now ? safeSubmit : nil
+        }
+        return rawDeadline
     }
 }
 

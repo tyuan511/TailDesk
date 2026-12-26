@@ -425,7 +425,7 @@ struct Phase1Tests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let downloads = root.appendingPathComponent("downloads")
         let src = root.appendingPathComponent("fixture.bin")
-        let bytes = Data(repeating: 49, count: 2 * 1024 * 1024)
+        let bytes = Data(repeating: 49, count: 16 * 1024 * 1024)
         try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try! bytes.write(to: src)
         client.setDownloadDir(path: downloads.path)
@@ -501,7 +501,7 @@ struct Phase1Tests {
         // Archives are ephemeral; retries refer to the original directory.
         let folder = root.appendingPathComponent("folder")
         try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try! bytes.write(to: folder.appendingPathComponent("data"))
+        try! Data(repeating: 49, count: 2 * 1024 * 1024).write(to: folder.appendingPathComponent("data"))
         let archive = host.sendFile(path: folder.path)!
         wait("folder transfer failed") { verified.contains(archive) }
         precondition(FileManager.default.fileExists(atPath: downloads.appendingPathComponent("folder.zip").path))
@@ -1001,11 +1001,114 @@ struct Phase1Tests {
         print("  PASS: DPLPMTUD blackhole step-down, silent-link guard, upward probing & migration reset passed!")
     }
 
+    static func testGigabitLANPolicyAndBulkThroughput() {
+        print("[Gigabit LAN] Testing TLLANPolicy ceilings, Wi-Fi/WAN isolation & real Lane-1 bulk file throughput...")
+        // 1. Ultra-clean LAN detection strictly rejects Wi-Fi/WAN RTT, queue, or loss
+        precondition(TLLANPolicy.isUltraCleanLAN(minRttMs: 0.6, rttQueueMs: 0.4, observedLossPct: 0.0, lastFeedbackLossPct: 0.0, owdTrendMs: 0.2))
+        precondition(!TLLANPolicy.isUltraCleanLAN(minRttMs: 8.0, rttQueueMs: 0.2, observedLossPct: 0.0, lastFeedbackLossPct: 0.0, owdTrendMs: 0.0))
+        precondition(!TLLANPolicy.isUltraCleanLAN(minRttMs: 0.6, rttQueueMs: 2.5, observedLossPct: 0.0, lastFeedbackLossPct: 0.0, owdTrendMs: 0.0))
+        precondition(!TLLANPolicy.isUltraCleanLAN(minRttMs: 0.6, rttQueueMs: 0.2, observedLossPct: 0.1, lastFeedbackLossPct: 0.0, owdTrendMs: 0.0))
+        precondition(!TLLANPolicy.isUltraCleanLAN(minRttMs: 0.6, rttQueueMs: 0.2, observedLossPct: 0.0, lastFeedbackLossPct: 0.5, owdTrendMs: 0.0))
+
+        // 2. Auto preset expands to 120 Mbps (60Hz) and 150 Mbps (90/120Hz or 10-bit) on steady ultra-clean LAN;
+        //    manual presets and non-LAN links never exceed their configured cap.
+        precondition(TLLANPolicy.effectiveMaxBitrateMbps(baseMaxMbps: 60, isAutoPreset: true, targetFps: 60, prefer10Bit: false, ultraCleanLAN: true, cleanStreak: 4) == 120)
+        precondition(TLLANPolicy.effectiveMaxBitrateMbps(baseMaxMbps: 60, isAutoPreset: true, targetFps: 120, prefer10Bit: false, ultraCleanLAN: true, cleanStreak: 4) == 150)
+        precondition(TLLANPolicy.effectiveMaxBitrateMbps(baseMaxMbps: 60, isAutoPreset: true, targetFps: 60, prefer10Bit: true, ultraCleanLAN: true, cleanStreak: 4) == 150)
+        precondition(TLLANPolicy.effectiveMaxBitrateMbps(baseMaxMbps: 60, isAutoPreset: true, targetFps: 60, prefer10Bit: false, ultraCleanLAN: true, cleanStreak: 2) == 60)
+        precondition(TLLANPolicy.effectiveMaxBitrateMbps(baseMaxMbps: 35, isAutoPreset: false, targetFps: 120, prefer10Bit: true, ultraCleanLAN: true, cleanStreak: 10) == 35)
+        precondition(TLLANPolicy.effectiveMaxBitrateMbps(baseMaxMbps: 60, isAutoPreset: true, targetFps: 120, prefer10Bit: true, ultraCleanLAN: false, cleanStreak: 10) == 60)
+
+        // 3. Lane-1 cwnd scales to 256 on clean LAN, stays 64 on Wi-Fi/WAN
+        precondition(TLLANPolicy.lane1MaxCwnd(minRttMs: 0.8, rttQueueMs: 0.5, observedLossPct: 0.0) == 256)
+        precondition(TLLANPolicy.lane1MaxCwnd(minRttMs: 12.0, rttQueueMs: 0.5, observedLossPct: 0.0) == 64)
+        precondition(TLLANPolicy.lane1MaxCwnd(minRttMs: 0.8, rttQueueMs: 3.0, observedLossPct: 0.0) == 64)
+
+        // 4. End-to-end encrypted 12 MB file transfer over loopback with wifiPacing=true (Auto 60 Mbps)
+        //    Previously capped at ~7–8 MB/s; with Gigabit LAN Lane-1 decoupling + 256 KB buffered writer,
+        //    must verify SHA-256 cleanly and significantly exceed the old 8 MB/s ceiling.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("taildesk_lan_bench_\(UUID().uuidString)")
+        let rxDir = tmpDir.appendingPathComponent("rx")
+        try! FileManager.default.createDirectory(at: rxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let payloadBytes = 12 * 1024 * 1024
+        var raw = Data(count: payloadBytes)
+        raw.withUnsafeMutableBytes { ptr in
+            var s: UInt64 = 0x517cc1b727220a95
+            let u64 = ptr.bindMemory(to: UInt64.self)
+            for i in 0..<u64.count {
+                s ^= s << 13; s ^= s >> 7; s ^= s << 17
+                u64[i] = s
+            }
+        }
+        let srcURL = tmpDir.appendingPathComponent("payload_12mb.bin")
+        try! raw.write(to: srcURL)
+
+        let hostId = DeviceIdentityManager(ephemeral: true)
+        let clientId = DeviceIdentityManager(ephemeral: true)
+        let hostStore = TrustedPeerStore(storageKey: nil)
+        let clientStore = TrustedPeerStore(storageKey: nil)
+        _ = hostStore.trust(name: "client", pubKeyB64: clientId.publicKeyBase64, viaTailscale: false)
+        _ = clientStore.trust(name: "host", pubKeyB64: hostId.publicKeyBase64, viaTailscale: false)
+        let host = TailLinkEngine(identity: hostId, trustStore: hostStore)
+        let client = TailLinkEngine(identity: clientId, trustStore: clientStore)
+        host.setDownloadDir(path: rxDir.path)
+        var autoCfg = QualityConfig()
+        autoCfg.preset = .auto
+        autoCfg.maxBitrateMbps = 60
+        autoCfg.wifiPacing = true
+        host.setQuality(autoCfg)
+        client.setQuality(autoCfg)
+
+        let doneSem = DispatchSemaphore(value: 0)
+        let resLock = NSLock()
+        var rxVerified = false
+        var rxSavedPath: String?
+        host.onFileEventJSON = { json in
+            guard let ev = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+                  ev["direction"] as? String == "receive",
+                  ev["type"] as? String == "completed" else { return }
+            resLock.lock()
+            rxVerified = (ev["verified"] as? Bool) == true
+            rxSavedPath = ev["saved_path"] as? String
+            resLock.unlock()
+            doneSem.signal()
+        }
+
+        guard case .success(let port) = host.startHost(port: 0) else { fatalError("startHost failed") }
+        defer { host.stopHost() }
+        guard case .success = client.connectClient(host: "127.0.0.1", port: port) else { fatalError("connectClient failed") }
+        defer { client.disconnect() }
+
+        // Allow 1-2 RTT pings so minRttMs settles below 3ms on loopback
+        usleep(250_000)
+
+        let t0 = tailDeskUptimeNs()
+        guard client.sendFile(path: srcURL.path) != nil else { fatalError("sendFile returned nil") }
+        precondition(doneSem.wait(timeout: .now() + 10.0) == .success, "12 MB LAN file transfer timed out")
+        let elapsedS = Double(tailDeskUptimeNs() &- t0) / 1e9
+        let mbps = (Double(payloadBytes) * 8.0) / (elapsedS * 1_000_000.0)
+        let mbs = Double(payloadBytes) / (elapsedS * 1024.0 * 1024.0)
+
+        resLock.lock()
+        let ok = rxVerified
+        let saved = rxSavedPath
+        resLock.unlock()
+        precondition(ok, "12 MB file transfer failed SHA-256 verification")
+        precondition(saved != nil && FileManager.default.fileExists(atPath: saved!), "Saved file missing")
+        let rxSize = (try? FileManager.default.attributesOfItem(atPath: saved!)[.size] as? NSNumber)?.intValue ?? 0
+        precondition(rxSize == payloadBytes, "Expected \(payloadBytes) bytes, got \(rxSize)")
+        precondition(mbps >= 100.0, "Expected Gigabit LAN bulk throughput >= 100 Mbps, got \(String(format: "%.1f", mbps)) Mbps")
+        print(String(format: "  PASS: Gigabit LAN policy & 12 MB encrypted file transfer verified (%.2fs, %.1f MB/s / %.1f Mbps)!", elapsedS, mbs, mbps))
+    }
+
     static func main() {
         testVideoRepairWindow()
         testRecoveryPressure()
         testKeyBurstPacing()
         testPathMTUDiscovery()
+        testGigabitLANPolicyAndBulkThroughput()
         testFixedHostUDPPort()
         testSecurityAndPairingA()
         testAACELDRoundtrip()

@@ -51,6 +51,17 @@ final class AppState {
         }
     }
     var headlessVirtualDisplay: Bool = true { didSet { savePreferences() } }
+    var allowRemoteUnlock: Bool = false {
+        didSet {
+            savePreferences()
+            if isHostRoleActive && sessionState == "connected" {
+                sendHostLockStateToClient()
+            }
+        }
+    }
+    var systemServiceStatus: SystemServiceStatus = SystemServiceManager.currentStatus()
+    var systemServiceBusy: Bool = false
+    var systemServiceNotice: String?
     var showHostControlBar: Bool = true {
         didSet {
             savePreferences()
@@ -227,6 +238,10 @@ final class AppState {
     private let annotationOverlay = RemoteAnnotationOverlay()
     private let virtualDisplay = VirtualDisplayManager()
     private let hostControlBar = HostControlBarController()
+    private let screenUnlocker: RemoteScreenUnlocker
+    private var hostWasLocked = false
+    let isLoginWindowHost: Bool
+    let isBackgroundLaunch: Bool
     private var hostConnectedAtEpoch: UInt64 = 0
     private var pendingApprovalReply: (@Sendable (String) -> Void)?
     private let inputDecoder = JSONDecoder()
@@ -326,12 +341,23 @@ final class AppState {
 
     init() {
         let args = ProcessInfo.processInfo.arguments
+        let loginWindowMode = args.contains("--loginwindow-host")
+        self.isLoginWindowHost = loginWindowMode
+        self.isBackgroundLaunch = args.contains("--background")
+        self.screenUnlocker = RemoteScreenUnlocker(isLoginWindowHost: loginWindowMode)
         if let idx = args.firstIndex(of: "--dev-host"), idx + 1 < args.count, let p = UInt16(args[idx + 1]) {
             self.devHostPort = p
             self.devHostIgnoreInput = !args.contains("--allow-input")
             let ephemID = DeviceIdentityManager(ephemeral: true)
             self.identity = ephemID
             self.bridge = TailDeskTransport(identity: ephemID, trustStore: TrustedPeerStore(storageKey: nil))
+        } else if loginWindowMode {
+            self.devHostPort = nil
+            self.devHostIgnoreInput = false
+            let lwIdentity = DeviceIdentityManager(keyFileURL: URL(fileURLWithPath: SystemServiceManager.identityFilePath))
+            let lwTrust = TrustedPeerStore(fileURL: URL(fileURLWithPath: SystemServiceManager.trustedPeersFilePath))
+            self.identity = lwIdentity
+            self.bridge = TailDeskTransport(identity: lwIdentity, trustStore: lwTrust)
         } else {
             self.devHostPort = nil
             self.devHostIgnoreInput = false
@@ -373,7 +399,7 @@ final class AppState {
         MetalSharedResources.prewarm()
         HEVCDecoder.prewarmDriver()
 
-        if devHostPort == nil && benchConnectTarget == nil { speakerMute.recoverAfterCrash() }
+        if devHostPort == nil && benchConnectTarget == nil && !isLoginWindowHost { speakerMute.recoverAfterCrash() }
         let prefs = PreferencesStore.load()
         isRestoringPreferences = true
         if let devPort = devHostPort {
@@ -386,25 +412,38 @@ final class AppState {
             if benchScene != nil, ProcessInfo.processInfo.environment["TAILDESK_BENCH_PRINT_PUBLIC_KEY"] == "1" {
                 FileHandle.standardOutput.write(Data((identity.publicKeyBase64 + "\n").utf8))
             }
+        } else if isLoginWindowHost {
+            let svcCfg = SystemServiceManager.loadSyncedConfig()
+            deviceID = identity.deviceID
+            hostPort = svcCfg?.hostPort ?? 7788
+            hostUDPPort = svcCfg?.hostUDPPort ?? 7789
+            hostPin = ""
+            autoStartHost = true
+            allowRemoteUnlock = svcCfg?.allowRemoteUnlock ?? true
+            headlessVirtualDisplay = svcCfg?.headlessVirtualDisplay ?? true
+            hostAccessPolicy = svcCfg?.hostAccessPolicy ?? .autoAllow
         } else {
             deviceID = identity.deviceID
             hostPort = prefs.hostPort
             hostUDPPort = prefs.hostUDPPort
             hostPin = ""
             autoStartHost = prefs.autoStartHost
+            allowRemoteUnlock = prefs.allowRemoteUnlock
         }
-        trustedPeers = TrustedPeerStore.shared.allPeers()
+        trustedPeers = isLoginWindowHost ? [] : TrustedPeerStore.shared.allPeers()
         preventSleepWhileHosting = prefs.preventSleepWhileHosting
         localCursorEnabled = prefs.localCursorEnabled
-        clipboardSyncEnabled = prefs.clipboardSyncEnabled
+        clipboardSyncEnabled = isLoginWindowHost ? false : prefs.clipboardSyncEnabled
         audioEnabled = prefs.audioEnabled
-        muteHostSpeaker = prefs.muteHostSpeaker
-        autoLockOnDisconnect = prefs.autoLockOnDisconnect
+        muteHostSpeaker = isLoginWindowHost ? false : prefs.muteHostSpeaker
+        autoLockOnDisconnect = isLoginWindowHost ? false : prefs.autoLockOnDisconnect
         downloadDir = prefs.downloadDir
-        hostAccessPolicy = prefs.hostAccessPolicy
-        headlessVirtualDisplay = prefs.headlessVirtualDisplay
-        showHostControlBar = prefs.showHostControlBar
-        confirmSessionTakeover = prefs.confirmSessionTakeover
+        if !isLoginWindowHost {
+            hostAccessPolicy = prefs.hostAccessPolicy
+            headlessVirtualDisplay = prefs.headlessVirtualDisplay
+        }
+        showHostControlBar = isLoginWindowHost ? false : prefs.showHostControlBar
+        confirmSessionTakeover = isLoginWindowHost ? false : prefs.confirmSessionTakeover
         sharpnessLevel = prefs.sharpnessLevel
         preferTabbedWindows = prefs.preferTabbedWindows
         showDockIcon = prefs.showDockIcon
@@ -429,9 +468,9 @@ final class AppState {
         bridge.setQuality(qualityConfig)
         bridge.setHostGovernance(accessPolicy: hostAccessPolicy, confirmTakeover: confirmSessionTakeover)
         wireCallbacks()
-        if supportsUpdates { updater.start() }
+        if supportsUpdates && !isLoginWindowHost { updater.start() }
 
-        if devHostPort == nil {
+        if devHostPort == nil && !isLoginWindowHost {
             lanDiscovery.onHostsChanged = { [weak self] hosts in
                 guard let self else { return }
                 self.lanHosts = hosts
@@ -452,7 +491,7 @@ final class AppState {
             }
             if let target = self.benchConnectTarget {
                 self.runAutomatedBenchClient(host: target.host, port: target.port)
-            } else if self.devHostPort == nil {
+            } else if self.devHostPort == nil && !self.isLoginWindowHost {
                 await refreshTailscaleAndProbes()
                 self.startAutoDiscoveryLoop()
             }
@@ -460,7 +499,7 @@ final class AppState {
     }
 
     private func savePreferences() {
-        guard !isRestoringPreferences, devHostPort == nil, benchConnectTarget == nil else { return }
+        guard !isRestoringPreferences, devHostPort == nil, benchConnectTarget == nil, !isLoginWindowHost else { return }
         PreferencesStore.save(AppPreferences(
             deviceID: deviceID,
             trustedDevices: [],
@@ -474,6 +513,7 @@ final class AppState {
             audioEnabled: audioEnabled,
             muteHostSpeaker: muteHostSpeaker,
             autoLockOnDisconnect: autoLockOnDisconnect,
+            allowRemoteUnlock: allowRemoteUnlock,
             language: language,
             qualityConfig: qualityConfig,
             downloadDir: downloadDir,
@@ -519,6 +559,80 @@ final class AppState {
         }
     }
 
+    func refreshSystemServiceStatus() {
+        systemServiceStatus = SystemServiceManager.currentStatus()
+    }
+
+    func installOrSyncSystemService() {
+        guard !systemServiceBusy else { return }
+        systemServiceBusy = true
+        systemServiceNotice = nil
+        let cfg = SystemHostServiceConfig(
+            hostPort: hostPort,
+            hostUDPPort: hostUDPPort,
+            allowRemoteUnlock: allowRemoteUnlock,
+            headlessVirtualDisplay: headlessVirtualDisplay,
+            hostAccessPolicy: hostAccessPolicy
+        )
+        let peers = TrustedPeerStore.shared.allPeers()
+        let idMgr = identity
+        Task { @MainActor [weak self] in
+            let result = await SystemServiceManager.installOrSync(identity: idMgr, trustedPeers: peers, config: cfg)
+            guard let self else { return }
+            self.systemServiceBusy = false
+            self.refreshSystemServiceStatus()
+            switch result {
+            case .success:
+                let msg = L10n.t(
+                    "System Service installed & synced (active on Login Window and after login)",
+                    "系统后台服务已安装并同步配置（登录界面与登录后均自动运行）"
+                )
+                self.systemServiceNotice = msg
+                self.showToast(msg)
+                self.appendLog(msg)
+            case .failure(let err):
+                self.systemServiceNotice = err.localizedDescription
+                self.errorBanner = err.localizedDescription
+            }
+        }
+    }
+
+    func uninstallSystemService() {
+        guard !systemServiceBusy else { return }
+        systemServiceBusy = true
+        systemServiceNotice = nil
+        Task { @MainActor [weak self] in
+            let result = await SystemServiceManager.uninstall()
+            guard let self else { return }
+            self.systemServiceBusy = false
+            self.refreshSystemServiceStatus()
+            switch result {
+            case .success:
+                let msg = L10n.t("System Service uninstalled", "已卸载系统后台服务")
+                self.systemServiceNotice = msg
+                self.showToast(msg)
+                self.appendLog(msg)
+            case .failure(let err):
+                self.systemServiceNotice = err.localizedDescription
+                self.errorBanner = err.localizedDescription
+            }
+        }
+    }
+
+    private func sendHostLockStateToClient(_ overrideStatus: HostLockStatus? = nil) {
+        guard isHostRoleActive, sessionState == "connected" else { return }
+        let status = overrideStatus ?? screenUnlocker.currentStatus()
+        if let json = encodeControlJSON([
+            "type": "lock_state",
+            "locked": status.locked,
+            "login_window": status.loginWindow,
+            "unlock_allowed": allowRemoteUnlock,
+            "system_service": systemServiceStatus.isInstalled || isLoginWindowHost,
+        ]) {
+            bridge.sendControlJSON(json)
+        }
+    }
+
     private func wireCallbacks() {
         bridge.allowFileReceive = { [hostGate] in hostGate.canAcceptInput() }
         cursorMonitor.onShapeChange = { [weak self] shape in
@@ -554,6 +668,20 @@ final class AppState {
 
         hostInputBlocker.onUnlockedLocally = { [weak self] in
             self?.releaseHostProtection()
+        }
+
+        screenUnlocker.onLockStatusChanged = { [weak self] status in
+            guard let self, self.isHostRoleActive, self.sessionState == "connected" else { return }
+            let transitionedFromLocked = self.hostWasLocked && !status.locked
+            self.hostWasLocked = status.locked
+            self.sendHostLockStateToClient(status)
+            if transitionedFromLocked {
+                self.capture.invalidateContentCache()
+                self.startHostCaptureIfNeeded()
+            } else if !status.locked {
+                self.encoder.requestKeyframe()
+                self.capture.resubmitLatestFrameIfIdle()
+            }
         }
 
         bridge.onHostInitialOptions = { [pendingHostInitialOptions] quality, hideCursor in
@@ -619,6 +747,8 @@ final class AppState {
                         self.powerAssertions.wakeDisplay()
                         self.audioPlayer.start()
                         self.startHostCaptureIfNeeded()
+                        self.screenUnlocker.resetSessionFailures()
+                        self.screenUnlocker.startMonitoring()
                     }
                     self.reconnectTask?.cancel()
                     self.isReconnecting = false
@@ -666,6 +796,8 @@ final class AppState {
                         self.annotationOverlay.hide()
                         self.capture.setBackgroundIdle(false)
                         self.hostControlBar.hide()
+                        self.screenUnlocker.stopMonitoring()
+                        self.hostWasLocked = false
                         self.connectedHostPeerName = ""
                         self.hostSessionViewOnly = (self.hostAccessPolicy == .viewOnly)
                         self.injector.releaseAll()
@@ -1099,6 +1231,7 @@ final class AppState {
                 e.machine.preferredDisplayID = saved.preferredDisplayID
                 e.machine.matchClientResolution = saved.matchClientResolution
                 e.machine.preferredVirtualPreset = saved.preferredVirtualPreset
+                e.machine.autoUnlockOnConnect = saved.autoUnlockOnConnect
                 for alt in saved.alternateHosts where !alt.isEmpty && alt != e.host && !e.machine.alternateHosts.contains(alt) {
                     e.machine.alternateHosts.append(alt)
                 }
@@ -1186,7 +1319,7 @@ final class AppState {
         }
     }
 
-    func addMachine(name: String, host: String, port: UInt16, pin: String, notes: String, macAddress: String = "", group: String = "", alternateHosts: [String] = [], isFavorite: Bool = false) {
+    func addMachine(name: String, host: String, port: UInt16, pin: String, notes: String, macAddress: String = "", group: String = "", alternateHosts: [String] = [], isFavorite: Bool = false, autoUnlockOnConnect: Bool = false) {
         let rec = MachineRecord(
             id: UUID().uuidString,
             name: name.isEmpty ? host : name,
@@ -1198,7 +1331,8 @@ final class AppState {
             alternateHosts: alternateHosts,
             macAddress: macAddress.trimmingCharacters(in: .whitespacesAndNewlines),
             group: group.trimmingCharacters(in: .whitespacesAndNewlines),
-            isFavorite: isFavorite
+            isFavorite: isFavorite,
+            autoUnlockOnConnect: autoUnlockOnConnect
         )
         machines.append(rec)
         HostEnvironment.saveMachines(machines)
@@ -1221,11 +1355,16 @@ final class AppState {
             machines.append(copy)
         }
         HostEnvironment.saveMachines(machines)
+        for s in sessions.values where s.machine.id == updated.id || (s.machine.host == updated.host && s.machine.port == updated.port) {
+            s.autoUnlockOnConnect = updated.autoUnlockOnConnect
+            s.hasSavedUnlockPassword = UnlockCredentialStore.hasCredential(forKey: UnlockCredentialStore.accountKey(for: updated))
+        }
         rebuildDiscoveredList()
         Task { await probeAllMachines() }
     }
 
     func removeMachine(_ rec: MachineRecord) {
+        UnlockCredentialStore.deleteCredential(forKey: UnlockCredentialStore.accountKey(for: rec))
         machines.removeAll { $0.id == rec.id }
         probeResults.removeValue(forKey: rec.id)
         HostEnvironment.saveMachines(machines)
@@ -1306,6 +1445,7 @@ final class AppState {
         annotationOverlay.hide()
         capture.setBackgroundIdle(false)
         hostControlBar.hide()
+        screenUnlocker.stopMonitoring()
         connectedHostPeerName = ""
         hostSessionViewOnly = (hostAccessPolicy == .viewOnly)
         if virtualDisplay.isActive {
@@ -2055,6 +2195,7 @@ final class AppState {
             machines[idx].preferredDisplayID = updated.preferredDisplayID
             machines[idx].matchClientResolution = updated.matchClientResolution
             machines[idx].preferredVirtualPreset = updated.preferredVirtualPreset
+            machines[idx].autoUnlockOnConnect = updated.autoUnlockOnConnect
             HostEnvironment.saveMachines(machines)
         }
     }
@@ -2512,6 +2653,63 @@ final class AppState {
                             self.switchHostDisplay(to: primary.id, forceRestart: true)
                             self.sendDisplaysToClient()
                         }
+                    }
+                }
+            }
+        case "unlock_screen":
+            guard isHostRoleActive else { break }
+            if hostSessionViewOnly {
+                if let json = encodeControlJSON([
+                    "type": "unlock_result",
+                    "ok": false,
+                    "reason": L10n.t("Blocked in View-Only mode", "被控端当前为只读模式"),
+                ]) {
+                    bridge.sendControlJSON(json)
+                }
+                break
+            }
+            if !allowRemoteUnlock {
+                if let json = encodeControlJSON([
+                    "type": "unlock_result",
+                    "ok": false,
+                    "reason": L10n.t("Host has not enabled Remote Screen Unlock in Settings", "被控端未开启「允许远程解锁锁屏」，请在被控端设置中开启"),
+                ]) {
+                    bridge.sendControlJSON(json)
+                }
+                break
+            }
+            let password = (obj["password"] as? String) ?? ""
+            let username = (obj["username"] as? String) ?? ""
+            screenUnlocker.performUnlock(username: username, password: password, powerAssertions: powerAssertions) { [weak self] outcome in
+                guard let self, self.isHostRoleActive, self.sessionState == "connected" else { return }
+                switch outcome {
+                case .unlocked(let already):
+                    if let json = self.encodeControlJSON([
+                        "type": "unlock_result",
+                        "ok": true,
+                        "already_unlocked": already,
+                    ]) {
+                        self.bridge.sendControlJSON(json)
+                    }
+                    self.sendHostLockStateToClient(HostLockStatus(locked: false, loginWindow: false))
+                    self.encoder.requestKeyframe()
+                    self.capture.resubmitLatestFrameIfIdle()
+                    self.appendLog(L10n.t("Remote screen unlocked by trusted peer", "已响应受信任设备完成远程锁屏解锁"))
+                case .rateLimited:
+                    if let json = self.encodeControlJSON([
+                        "type": "unlock_result",
+                        "ok": false,
+                        "reason": L10n.t("Please wait a few seconds before retrying unlock", "请稍候几秒再重试解锁"),
+                    ]) {
+                        self.bridge.sendControlJSON(json)
+                    }
+                case .denied(let reason), .failed(let reason):
+                    if let json = self.encodeControlJSON([
+                        "type": "unlock_result",
+                        "ok": false,
+                        "reason": reason,
+                    ]) {
+                        self.bridge.sendControlJSON(json)
                     }
                 }
             }

@@ -53,6 +53,7 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
     var preferredDisplayID: UInt32? = nil
     var matchClientResolution: Bool = false
     var preferredVirtualPreset: VirtualDisplayPreset? = nil
+    var autoUnlockOnConnect: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id, name, host, port, pin, notes
@@ -67,6 +68,7 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
         case preferredDisplayID = "preferred_display_id"
         case matchClientResolution = "match_client_resolution"
         case preferredVirtualPreset = "preferred_virtual_preset"
+        case autoUnlockOnConnect = "auto_unlock_on_connect"
     }
 
     init(
@@ -86,7 +88,8 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
         preferredCaptureShortcuts: Bool? = nil,
         preferredDisplayID: UInt32? = nil,
         matchClientResolution: Bool = false,
-        preferredVirtualPreset: VirtualDisplayPreset? = nil
+        preferredVirtualPreset: VirtualDisplayPreset? = nil,
+        autoUnlockOnConnect: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -105,6 +108,7 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
         self.preferredDisplayID = preferredDisplayID
         self.matchClientResolution = matchClientResolution
         self.preferredVirtualPreset = preferredVirtualPreset
+        self.autoUnlockOnConnect = autoUnlockOnConnect
     }
 
     init(from decoder: Decoder) throws {
@@ -126,6 +130,7 @@ struct MachineRecord: Codable, Identifiable, Hashable, Sendable {
         preferredDisplayID = try c.decodeIfPresent(UInt32.self, forKey: .preferredDisplayID)
         matchClientResolution = try c.decodeIfPresent(Bool.self, forKey: .matchClientResolution) ?? false
         preferredVirtualPreset = try c.decodeIfPresent(VirtualDisplayPreset.self, forKey: .preferredVirtualPreset)
+        autoUnlockOnConnect = try c.decodeIfPresent(Bool.self, forKey: .autoUnlockOnConnect) ?? false
     }
 }
 

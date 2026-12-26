@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let state: AppState
+    private var termSource: DispatchSourceSignal?
 
     override init() {
         UpdateInstaller.waitForPreviousInstance()
@@ -12,7 +13,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if state.isLoginWindowHost {
+            NSApp.setActivationPolicy(.prohibited)
+            for win in NSApp.windows {
+                win.close()
+            }
+            signal(SIGTERM, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+            src.setEventHandler { [weak self] in
+                self?.state.stopHosting()
+                NSApp.terminate(nil)
+            }
+            src.resume()
+            termSource = src
+            return
+        }
         state.applyDockIconPolicy()
+        if state.isBackgroundLaunch {
+            for win in NSApp.windows where win.title == "TailDesk" {
+                win.close()
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

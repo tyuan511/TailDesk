@@ -15,6 +15,7 @@ struct AppPreferences: Codable, Sendable {
     var audioEnabled: Bool = true
     var muteHostSpeaker: Bool = false
     var autoLockOnDisconnect: Bool = false
+    var allowRemoteUnlock: Bool = false
     var language: AppLanguage = .system
     var qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig()
     var downloadDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Downloads/TailDesk"
@@ -32,7 +33,7 @@ struct AppPreferences: Codable, Sendable {
         case deviceID, trustedDevices
         case hostPort, hostUDPPort, schemaVersion, autoStartHost, preventSleepWhileHosting
         case localCursorEnabled, clipboardSyncEnabled, wifiPacing
-        case audioEnabled, muteHostSpeaker, autoLockOnDisconnect, language
+        case audioEnabled, muteHostSpeaker, autoLockOnDisconnect, allowRemoteUnlock, language
         case qualityConfig
         case downloadDir, hostAccessPolicy, headlessVirtualDisplay
         case showHostControlBar, confirmSessionTakeover
@@ -52,6 +53,7 @@ struct AppPreferences: Codable, Sendable {
         audioEnabled: Bool = true,
         muteHostSpeaker: Bool = false,
         autoLockOnDisconnect: Bool = false,
+        allowRemoteUnlock: Bool = false,
         language: AppLanguage = .system,
         qualityConfig: QualityConfig = QualityPreset.auto.defaultConfig(),
         downloadDir: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Downloads/TailDesk",
@@ -77,6 +79,7 @@ struct AppPreferences: Codable, Sendable {
         self.audioEnabled = audioEnabled
         self.muteHostSpeaker = muteHostSpeaker
         self.autoLockOnDisconnect = autoLockOnDisconnect
+        self.allowRemoteUnlock = allowRemoteUnlock
         self.language = language
         self.qualityConfig = qualityConfig
         self.downloadDir = downloadDir
@@ -113,6 +116,7 @@ struct AppPreferences: Codable, Sendable {
         audioEnabled = value(Bool.self, .audioEnabled, true)
         muteHostSpeaker = value(Bool.self, .muteHostSpeaker, false)
         autoLockOnDisconnect = value(Bool.self, .autoLockOnDisconnect, false)
+        allowRemoteUnlock = value(Bool.self, .allowRemoteUnlock, false)
         language = value(AppLanguage.self, .language, .system)
         qualityConfig = value(QualityConfig.self, .qualityConfig, QualityPreset.auto.defaultConfig())
         downloadDir = value(String.self, .downloadDir, "\(FileManager.default.homeDirectoryForCurrentUser.path)/Downloads/TailDesk")

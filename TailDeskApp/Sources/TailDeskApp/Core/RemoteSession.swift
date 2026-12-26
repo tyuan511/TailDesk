@@ -36,6 +36,15 @@ final class RemoteSession: Identifiable {
     var micPassthroughEnabled: Bool = false
     var remotePrivacyActive: Bool = false
     var remoteInputLocked: Bool = false
+    var remoteScreenLocked: Bool = false
+    var remoteIsLoginWindow: Bool = false
+    var remoteUnlockAllowed: Bool = false
+    var remoteSystemServiceInstalled: Bool = false
+    var isUnlockingRemote: Bool = false
+    var remoteUnlockError: String? = nil
+    var remoteLockPromptDismissed: Bool = false
+    var autoUnlockOnConnect: Bool = false
+    var hasSavedUnlockPassword: Bool = false
     var laserAnnotateMode: Bool = false
     var matchClientResolution: Bool = false
     var activeVirtualPreset: VirtualDisplayPreset = .matchLocal
@@ -142,6 +151,7 @@ final class RemoteSession: Identifiable {
     private var candidateHosts: [String] = []
     private var candidateHostIndex: Int = 0
     private var lastMatchedSize: CGSize = .zero
+    private var autoUnlockAttemptedThisConnection: Bool = false
 
     init(
         id: String,
@@ -172,6 +182,8 @@ final class RemoteSession: Identifiable {
         self.captureShortcuts = machine.preferredCaptureShortcuts ?? true
         self.matchClientResolution = machine.matchClientResolution
         self.activeVirtualPreset = machine.preferredVirtualPreset ?? .matchLocal
+        self.autoUnlockOnConnect = machine.autoUnlockOnConnect
+        self.hasSavedUnlockPassword = UnlockCredentialStore.hasCredential(forKey: UnlockCredentialStore.accountKey(for: machine))
         self.sharpnessLevel = sharpnessLevel
         self.modifierRemap = modifierRemap
         self.preferTabbedWindows = preferTabbedWindows
@@ -248,6 +260,10 @@ final class RemoteSession: Identifiable {
                     self.reconnectTask?.cancel()
                     self.isReconnecting = false
                     self.reconnectAttempt = 0
+                    self.autoUnlockAttemptedThisConnection = false
+                    self.remoteUnlockError = nil
+                    self.remoteLockPromptDismissed = false
+                    self.hasSavedUnlockPassword = UnlockCredentialStore.hasCredential(forKey: self.unlockCredentialKey)
                     self.audioPlayer.start()
                     if self.clipboardSyncEnabled {
                         self.clipboardSync.start()
@@ -283,6 +299,12 @@ final class RemoteSession: Identifiable {
                     }
                     self.remotePrivacyActive = false
                     self.remoteInputLocked = false
+                    self.remoteScreenLocked = false
+                    self.remoteIsLoginWindow = false
+                    self.isUnlockingRemote = false
+                    self.remoteUnlockError = nil
+                    self.remoteLockPromptDismissed = false
+                    self.autoUnlockAttemptedThisConnection = false
                     self.laserAnnotateMode = false
                     self.remoteCursorShape = .arrow
                     self.decoder.invalidate()
@@ -663,6 +685,7 @@ final class RemoteSession: Identifiable {
         updated.preferredDisplayID = activeRemoteDisplayID != 0 ? activeRemoteDisplayID : nil
         updated.matchClientResolution = matchClientResolution
         updated.preferredVirtualPreset = matchClientResolution ? activeVirtualPreset : nil
+        updated.autoUnlockOnConnect = autoUnlockOnConnect
         machine = updated
         onPersistDevicePrefs?(updated)
     }
@@ -1117,6 +1140,58 @@ final class RemoteSession: Identifiable {
         }
     }
 
+    var unlockCredentialKey: String {
+        UnlockCredentialStore.accountKey(for: machine)
+    }
+
+    func unlockWithSavedCredential() {
+        guard let cred = UnlockCredentialStore.loadCredential(forKey: unlockCredentialKey) else {
+            hasSavedUnlockPassword = false
+            remoteUnlockError = L10n.t("No saved password found in Keychain for this Mac", "钥匙串中未找到该设备的系统密码")
+            return
+        }
+        sendUnlockScreen(username: cred.username, password: cred.password, isAuto: false)
+    }
+
+    func unlockWithManualPassword(username: String, password: String, saveToKeychain: Bool, enableAutoUnlock: Bool) {
+        guard !password.isEmpty else {
+            remoteUnlockError = L10n.t("Please enter the Mac login password", "请输入 Mac 登录密码")
+            return
+        }
+        if saveToKeychain {
+            let saved = UnlockCredentialStore.saveCredential(username: username, password: password, forKey: unlockCredentialKey)
+            hasSavedUnlockPassword = saved
+            if enableAutoUnlock && saved {
+                autoUnlockOnConnect = true
+                persistPerDevicePreferences()
+            }
+        }
+        sendUnlockScreen(username: username, password: password, isAuto: false)
+    }
+
+    func dismissRemoteLockPrompt() {
+        remoteLockPromptDismissed = true
+    }
+
+    private func sendUnlockScreen(username: String, password: String, isAuto: Bool) {
+        guard isConnected, !hostEnforcedViewOnly, !isClosed else { return }
+        guard !isUnlockingRemote else { return }
+        isUnlockingRemote = true
+        remoteUnlockError = nil
+        if let json = encodeControlJSON([
+            "type": "unlock_screen",
+            "username": username,
+            "password": password,
+        ]) {
+            bridge.sendControlJSON(json)
+            if isAuto {
+                showToast(L10n.t("Auto-unlocking remote Mac…", "正在自动解锁远端 Mac…"))
+            }
+        } else {
+            isUnlockingRemote = false
+        }
+    }
+
     func sendRemotePowerAction(_ action: String, label: String) {
         guard !hostEnforcedViewOnly else {
             showToast(L10n.t("Blocked in View-Only mode", "被控端当前为只读模式"))
@@ -1334,6 +1409,50 @@ final class RemoteSession: Identifiable {
             if let raw = obj["shape"] as? String,
                let shape = RemoteCursorShape(rawValue: raw) {
                 remoteCursorShape = shape
+            }
+        case "lock_state":
+            let locked = (obj["locked"] as? Bool) ?? false
+            let loginWin = (obj["login_window"] as? Bool) ?? false
+            let allowed = (obj["unlock_allowed"] as? Bool) ?? false
+            let sysSvc = (obj["system_service"] as? Bool) ?? false
+            let wasLocked = remoteScreenLocked
+            remoteScreenLocked = locked
+            remoteIsLoginWindow = loginWin
+            remoteUnlockAllowed = allowed
+            remoteSystemServiceInstalled = sysSvc
+            if !locked {
+                isUnlockingRemote = false
+                remoteUnlockError = nil
+                remoteLockPromptDismissed = false
+                if wasLocked {
+                    bridge.requestKeyframe()
+                }
+            } else {
+                if !wasLocked {
+                    remoteLockPromptDismissed = false
+                }
+                hasSavedUnlockPassword = UnlockCredentialStore.hasCredential(forKey: unlockCredentialKey)
+                if allowed && autoUnlockOnConnect && !autoUnlockAttemptedThisConnection && !hostEnforcedViewOnly,
+                   let cred = UnlockCredentialStore.loadCredential(forKey: unlockCredentialKey) {
+                    autoUnlockAttemptedThisConnection = true
+                    sendUnlockScreen(username: cred.username, password: cred.password, isAuto: true)
+                }
+            }
+        case "unlock_result":
+            isUnlockingRemote = false
+            let ok = (obj["ok"] as? Bool) ?? false
+            if ok {
+                remoteScreenLocked = false
+                remoteUnlockError = nil
+                remoteLockPromptDismissed = false
+                bridge.requestKeyframe()
+                if obj["already_unlocked"] as? Bool != true {
+                    showToast(L10n.t("Remote Mac unlocked", "已解锁远端 Mac"))
+                }
+            } else {
+                let msg = (obj["reason"] as? String) ?? L10n.t("Unlock failed", "自动解锁失败")
+                remoteUnlockError = msg
+                showToast(msg)
             }
         case "virtual_display_state":
             if let active = obj["active"] as? Bool {

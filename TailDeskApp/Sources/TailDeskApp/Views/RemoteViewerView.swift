@@ -47,7 +47,11 @@ struct RemoteViewerView: View {
 
                 ViewerZoomPill(session: session)
 
-                if session.isReconnecting || session.codecStatus.width == 0 {
+                if session.isConnected && session.remoteScreenLocked && !session.remoteLockPromptDismissed {
+                    ViewerRemoteUnlockOverlay(session: session)
+                }
+
+                if session.isReconnecting || (session.codecStatus.width == 0 && !session.remoteScreenLocked) {
                     VStack {
                         Spacer()
                         VStack(spacing: 12) {
@@ -301,6 +305,25 @@ struct RemoteViewerView: View {
             ViewerDisplayTabs(session: session)
 
             HStack(spacing: 6) {
+                if session.isConnected && session.remoteScreenLocked && session.remoteLockPromptDismissed {
+                    Button {
+                        session.remoteLockPromptDismissed = false
+                    } label: {
+                        HStack(spacing: 4) {
+                            HugeIconView(.lock, size: 13)
+                            Text(L10n.t("Unlock", "解锁"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.orange.opacity(0.16), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("Show Remote Unlock Card", "显示远程锁屏解锁卡片"))
+                }
+
                 Button {
                     session.toggleAudio()
                 } label: {
@@ -352,6 +375,165 @@ struct RemoteViewerView: View {
         .overlay(alignment: .bottom) {
             Divider().opacity(0.25)
         }
+    }
+}
+
+/// Floating Liquid Glass lock-screen unlock card shown when the connected host Mac is locked
+/// or sitting at the macOS Login Window. Supports one-click Keychain unlock, auto-unlock,
+/// and inline password entry with optional Keychain persistence.
+private struct ViewerRemoteUnlockOverlay: View {
+    @Bindable var session: RemoteSession
+    @State private var manualPassword: String = ""
+    @State private var manualUsername: String = ""
+    @State private var saveToKeychain: Bool = true
+    @State private var enableAutoUnlock: Bool = true
+    @State private var showManualEntry: Bool = false
+
+    var body: some View {
+        let _ = AppLanguageObserver.shared.language
+        VStack {
+            Spacer()
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    HugeIconView(.lock, size: 20)
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(session.remoteIsLoginWindow
+                            ? L10n.t("Remote Mac is at Login Window", "远端 Mac 处于系统登录界面")
+                            : L10n.t("Remote Screen is Locked", "远端屏幕已锁定"))
+                            .font(.headline)
+                        Text(session.remoteSystemServiceInstalled
+                            ? L10n.t("System Service active · encrypted unlock ready", "系统后台服务运行中 · 支持加密远程解锁")
+                            : L10n.t("Desktop stream will resume immediately after unlock", "解锁后将立即恢复桌面画面"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        session.dismissRemoteLockPrompt()
+                    } label: {
+                        HugeIconView(.cancel, size: 14)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("Hide Unlock Card", "收起解锁卡片"))
+                }
+
+                if session.hostEnforcedViewOnly {
+                    Text(L10n.t("This session is View-Only and cannot unlock the host.", "当前为只读模式，无法执行远程解锁。"))
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                } else if !session.remoteUnlockAllowed {
+                    Text(L10n.t("Enable \"Allow Remote Screen Unlock\" in Settings → Host on the remote Mac to unlock remotely.", "请在被控端「设置 → 被控端」中开启「允许受信任设备远程解锁锁屏」。"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else if session.isUnlockingRemote {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(L10n.t("Unlocking remote Mac…", "正在解锁远端 Mac…"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } else if session.hasSavedUnlockPassword && !showManualEntry {
+                    HStack(spacing: 10) {
+                        Button {
+                            session.unlockWithSavedCredential()
+                        } label: {
+                            HStack(spacing: 6) {
+                                HugeIconView(.unlock, size: 14)
+                                Text(L10n.t("Unlock with Keychain Password", "使用钥匙串密码立即解锁"))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.glassProminent)
+
+                        Button(L10n.t("Enter Password…", "手动输入…")) {
+                            showManualEntry = true
+                        }
+                        .buttonStyle(.glass)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if session.remoteIsLoginWindow {
+                            TextField(
+                                L10n.t("Username (optional)", "用户名（可选，单用户可留空）"),
+                                text: $manualUsername
+                            )
+                            .textFieldStyle(.roundedBorder)
+                        }
+                        SecureField(
+                            L10n.t("Mac login password", "输入被控端 Mac 登录密码"),
+                            text: $manualPassword
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            submitManual()
+                        }
+                        HStack(spacing: 14) {
+                            Toggle(L10n.t("Save in Keychain", "记住密码到钥匙串"), isOn: $saveToKeychain)
+                                .toggleStyle(.checkbox)
+                                .font(.caption)
+                            if saveToKeychain {
+                                Toggle(L10n.t("Auto-Unlock", "下次自动解锁"), isOn: $enableAutoUnlock)
+                                    .toggleStyle(.checkbox)
+                                    .font(.caption)
+                            }
+                        }
+                        HStack(spacing: 10) {
+                            Button {
+                                submitManual()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    HugeIconView(.unlock, size: 14)
+                                    Text(L10n.t("Unlock", "解锁"))
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.glassProminent)
+                            .disabled(manualPassword.isEmpty)
+
+                            if session.hasSavedUnlockPassword {
+                                Button(L10n.t("Use Saved Password", "使用已存密码")) {
+                                    showManualEntry = false
+                                    manualPassword = ""
+                                }
+                                .buttonStyle(.glass)
+                            }
+                        }
+                    }
+                }
+
+                if let err = session.remoteUnlockError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(20)
+            .frame(width: 400)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
+            Spacer()
+        }
+    }
+
+    private func submitManual() {
+        let pwd = manualPassword
+        let usr = manualUsername
+        manualPassword = ""
+        session.unlockWithManualPassword(
+            username: usr,
+            password: pwd,
+            saveToKeychain: saveToKeychain,
+            enableAutoUnlock: enableAutoUnlock
+        )
     }
 }
 

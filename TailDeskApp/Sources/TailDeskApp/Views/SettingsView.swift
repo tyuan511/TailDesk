@@ -420,9 +420,79 @@ struct SettingsView: View {
 
                 SettingsToggleRow(
                     title: L10n.t("Lock Screen on Disconnect", "断开后自动锁屏"),
-                    subtitle: L10n.t("Immediately lock this Mac when the remote session ends (Note: macOS blocks ScreenCaptureKit & CGEvent on the Lock Screen — you must unlock physically before reconnecting)", "远端断开后立即锁屏（注意：macOS 禁止普通应用在锁屏界面采集和输入密码，无人值守机器请慎用）"),
+                    subtitle: L10n.t("Immediately lock this Mac when the remote session ends (pair with Remote Screen Unlock & System Service for unattended Macs)", "远端断开后立即锁屏（无人值守设备建议配合下方「允许远程解锁」与「系统级后台服务」一起开启）"),
                     isOn: $state.autoLockOnDisconnect
                 )
+
+                SettingsDivider()
+
+                SettingsToggleRow(
+                    title: L10n.t("Allow Remote Screen Unlock", "允许受信任设备远程解锁锁屏"),
+                    subtitle: L10n.t("Let paired, non-view-only clients send their Keychain-saved Mac password over the encrypted channel to unlock this Mac", "允许已配对且具完全控制权的主控端通过加密通道自动输入系统密码解锁本机（本机不保存密码）"),
+                    isOn: $state.allowRemoteUnlock
+                )
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("System Background Service (Lock & Login Window)", "系统级后台服务（锁屏与登录界面可用）"),
+                    subtitle: L10n.t(
+                        "Installs system LaunchAgents so TailDesk stays reachable at the macOS Login Window and after login. Note: FileVault pre-boot encryption still requires local unlock or `fdesetup authrestart`.",
+                        "安装系统级 LaunchAgent，使本机在重启后的登录界面与登录后均可被连接和解锁。注：开启 FileVault 磁盘加密时，重启后的磁盘解锁页仍需本地输入。"
+                    )
+                ) {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(state.systemServiceStatus.isInstalled
+                                ? L10n.t("Installed", "已安装")
+                                : L10n.t("Not Installed", "未安装"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(state.systemServiceStatus.isInstalled ? .green : .secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    (state.systemServiceStatus.isInstalled ? Color.green : Color.secondary).opacity(0.14),
+                                    in: Capsule()
+                                )
+
+                            if state.systemServiceBusy {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else if state.systemServiceStatus.isInstalled {
+                                Button(L10n.t("Sync Config", "同步配置")) {
+                                    state.installOrSyncSystemService()
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                                Button(L10n.t("Uninstall", "卸载")) {
+                                    state.uninstallSystemService()
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                            } else {
+                                Button(L10n.t("Install Service", "安装系统服务")) {
+                                    state.installOrSyncSystemService()
+                                }
+                                .buttonStyle(.glassProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                        if !state.systemServiceStatus.appInApplications {
+                            Text(L10n.t("Move TailDesk.app to /Applications first", "请先将 TailDesk.app 放入「应用程序」"))
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        } else if let notice = state.systemServiceNotice {
+                            Text(notice)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.trailing)
+                        }
+                    }
+                }
+                .onAppear {
+                    state.refreshSystemServiceStatus()
+                }
             }
 
             // 4. General & Startup

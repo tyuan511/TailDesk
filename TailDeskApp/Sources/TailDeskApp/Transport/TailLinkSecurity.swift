@@ -195,6 +195,16 @@ final class DeviceIdentityManager: @unchecked Sendable {
         self.key = Curve25519.Signing.PrivateKey()
     }
 
+    /// Loads a system-shared Ed25519 identity key from disk (used by `--loginwindow-host`).
+    init(keyFileURL: URL) {
+        if let data = try? Data(contentsOf: keyFileURL),
+           let loaded = try? Curve25519.Signing.PrivateKey(rawRepresentation: data) {
+            self.key = loaded
+        } else {
+            self.key = Curve25519.Signing.PrivateKey()
+        }
+    }
+
     var privateKey: Curve25519.Signing.PrivateKey {
         lock.lock(); defer { lock.unlock() }
         return key
@@ -271,12 +281,24 @@ final class TrustedPeerStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private let storageKey: String?
+    private let storageFileURL: URL?
     private var peers: [String: TrustedPeerRecord] = [:] // deviceID -> record
 
     init(storageKey: String? = "com.taildesk.trusted_peers.v1") {
         self.storageKey = storageKey
+        self.storageFileURL = nil
         if let k = storageKey,
            let data = UserDefaults.standard.data(forKey: k),
+           let list = try? JSONDecoder().decode([TrustedPeerRecord].self, from: data) {
+            for p in list { peers[p.deviceID] = p }
+        }
+    }
+
+    /// Loads pinned trusted peers from a shared root-owned file (used by `--loginwindow-host`).
+    init(fileURL: URL) {
+        self.storageKey = nil
+        self.storageFileURL = fileURL
+        if let data = try? Data(contentsOf: fileURL),
            let list = try? JSONDecoder().decode([TrustedPeerRecord].self, from: data) {
             for p in list { peers[p.deviceID] = p }
         }
@@ -339,6 +361,12 @@ final class TrustedPeerStore: @unchecked Sendable {
     }
 
     private func persistLocked() {
+        if let url = storageFileURL {
+            if let data = try? JSONEncoder().encode(Array(peers.values)) {
+                try? data.write(to: url, options: .atomic)
+            }
+            return
+        }
         guard let k = storageKey else { return }
         if let data = try? JSONEncoder().encode(Array(peers.values)) {
             UserDefaults.standard.set(data, forKey: k)

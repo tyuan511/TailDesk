@@ -83,8 +83,8 @@ struct MainContentView: View {
             state.refreshPermissions()
         }
         .sheet(isPresented: $showAddSheet) {
-            MachineFormSheet(title: L10n.t("Add Device", "手动添加设备")) { name, host, port, notes, mac, group, alts, fav in
-                state.addMachine(name: name, host: host, port: port, pin: "", notes: notes, macAddress: mac, group: group, alternateHosts: alts, isFavorite: fav)
+            MachineFormSheet(title: L10n.t("Add Device", "手动添加设备")) { name, host, port, notes, mac, group, alts, fav, autoUnlock in
+                state.addMachine(name: name, host: host, port: port, pin: "", notes: notes, macAddress: mac, group: group, alternateHosts: alts, isFavorite: fav, autoUnlockOnConnect: autoUnlock)
             }
         }
         .sheet(item: $state.editingMachine) { machine in
@@ -97,8 +97,9 @@ struct MainContentView: View {
                 initialMAC: machine.macAddress,
                 initialGroup: machine.group,
                 initialAlternateHosts: machine.alternateHosts.joined(separator: ", "),
-                initialFavorite: machine.isFavorite
-            ) { name, host, port, notes, mac, group, alts, fav in
+                initialFavorite: machine.isFavorite,
+                initialAutoUnlock: machine.autoUnlockOnConnect
+            ) { name, host, port, notes, mac, group, alts, fav, autoUnlock in
                 var updated = machine
                 updated.name = name.isEmpty ? host : name
                 updated.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,6 +110,7 @@ struct MainContentView: View {
                 updated.group = group.trimmingCharacters(in: .whitespacesAndNewlines)
                 updated.alternateHosts = alts
                 updated.isFavorite = fav
+                updated.autoUnlockOnConnect = autoUnlock
                 state.updateMachine(updated)
             }
         }
@@ -882,8 +884,14 @@ private struct MachineFormSheet: View {
     @State private var group: String
     @State private var alternateHostsText: String
     @State private var isFavorite: Bool
+    @State private var autoUnlockOnConnect: Bool
+    @State private var unlockUsername: String
+    @State private var unlockPassword: String = ""
+    @State private var hasSavedPassword: Bool
+    @State private var clearSavedPassword: Bool = false
 
-    var onSave: (String, String, UInt16, String, String, String, [String], Bool) -> Void
+    private let originalCredentialKey: String
+    var onSave: (String, String, UInt16, String, String, String, [String], Bool, Bool) -> Void
 
     init(
         title: String,
@@ -895,7 +903,8 @@ private struct MachineFormSheet: View {
         initialGroup: String = "",
         initialAlternateHosts: String = "",
         initialFavorite: Bool = false,
-        onSave: @escaping (String, String, UInt16, String, String, String, [String], Bool) -> Void
+        initialAutoUnlock: Bool = false,
+        onSave: @escaping (String, String, UInt16, String, String, String, [String], Bool, Bool) -> Void
     ) {
         self.title = title
         self._name = State(initialValue: initialName)
@@ -906,6 +915,12 @@ private struct MachineFormSheet: View {
         self._group = State(initialValue: initialGroup)
         self._alternateHostsText = State(initialValue: initialAlternateHosts)
         self._isFavorite = State(initialValue: initialFavorite)
+        self._autoUnlockOnConnect = State(initialValue: initialAutoUnlock)
+        let key = UnlockCredentialStore.accountKey(host: initialHost, port: initialPort)
+        self.originalCredentialKey = initialHost.isEmpty ? "" : key
+        let existing = initialHost.isEmpty ? nil : UnlockCredentialStore.loadCredential(forKey: key)
+        self._unlockUsername = State(initialValue: existing?.username ?? "")
+        self._hasSavedPassword = State(initialValue: existing != nil)
         self.onSave = onSave
     }
 
@@ -914,14 +929,39 @@ private struct MachineFormSheet: View {
             Text(title)
                 .font(.title2.weight(.bold))
             Form {
-                TextField(L10n.t("Name", "名称"), text: $name, prompt: Text(L10n.t("e.g. Mac mini", "例如 Mac mini")))
-                TextField(L10n.t("IP / Hostname", "IP / 主机名"), text: $host, prompt: Text(L10n.t("LAN, IPv6, Tailscale IP or MagicDNS", "局域网 IP / IPv6 / Tailscale IP 或 MagicDNS")))
-                TextField(L10n.t("Backup Hosts", "备用地址"), text: $alternateHostsText, prompt: Text(L10n.t("Comma-separated failover IPs", "逗号分隔，断线自动故障切换")))
-                TextField(L10n.t("Port", "端口"), value: $port, format: .number.grouping(.never))
-                TextField(L10n.t("MAC (WoL)", "MAC 地址（唤醒）"), text: $macAddress, prompt: Text("AA:BB:CC:DD:EE:FF"))
-                TextField(L10n.t("Group", "设备分组"), text: $group, prompt: Text(L10n.t("e.g. Office / Home", "例如 办公室 / 家里")))
-                Toggle(L10n.t("Pin as Favorite", "置顶收藏"), isOn: $isFavorite)
-                TextField(L10n.t("Notes", "备注"), text: $notes)
+                Section {
+                    TextField(L10n.t("Name", "名称"), text: $name, prompt: Text(L10n.t("e.g. Mac mini", "例如 Mac mini")))
+                    TextField(L10n.t("IP / Hostname", "IP / 主机名"), text: $host, prompt: Text(L10n.t("LAN, IPv6, Tailscale IP or MagicDNS", "局域网 IP / IPv6 / Tailscale IP 或 MagicDNS")))
+                    TextField(L10n.t("Backup Hosts", "备用地址"), text: $alternateHostsText, prompt: Text(L10n.t("Comma-separated failover IPs", "逗号分隔，断线自动故障切换")))
+                    TextField(L10n.t("Port", "端口"), value: $port, format: .number.grouping(.never))
+                    TextField(L10n.t("MAC (WoL)", "MAC 地址（唤醒）"), text: $macAddress, prompt: Text("AA:BB:CC:DD:EE:FF"))
+                    TextField(L10n.t("Group", "设备分组"), text: $group, prompt: Text(L10n.t("e.g. Office / Home", "例如 办公室 / 家里")))
+                    Toggle(L10n.t("Pin as Favorite", "置顶收藏"), isOn: $isFavorite)
+                    TextField(L10n.t("Notes", "备注"), text: $notes)
+                }
+
+                Section(L10n.t("Auto-Unlock (Stored in macOS Keychain)", "锁屏自动解锁（仅存本机钥匙串）")) {
+                    SecureField(
+                        L10n.t("Mac Login Password", "系统登录密码"),
+                        text: $unlockPassword,
+                        prompt: Text(hasSavedPassword && !clearSavedPassword
+                            ? L10n.t("Saved in Keychain (leave blank to keep)", "已保存在钥匙串（留空保持不变）")
+                            : L10n.t("Optional — encrypted in local Keychain", "可选 — 仅加密存储在本机钥匙串"))
+                    )
+                    TextField(
+                        L10n.t("Login Username (Optional)", "系统用户名（可选）"),
+                        text: $unlockUsername,
+                        prompt: Text(L10n.t("Only needed if Login Window asks for username", "仅在登录界面需要输入用户名时填写"))
+                    )
+                    Toggle(L10n.t("Auto-Unlock When Connecting", "连接时自动解锁锁屏"), isOn: $autoUnlockOnConnect)
+                    if hasSavedPassword && !clearSavedPassword {
+                        Button(L10n.t("Remove Saved Password from Keychain", "从钥匙串清除已存密码"), role: .destructive) {
+                            clearSavedPassword = true
+                            unlockPassword = ""
+                            autoUnlockOnConnect = false
+                        }
+                    }
+                }
             }
             .formStyle(.grouped)
 
@@ -930,11 +970,33 @@ private struct MachineFormSheet: View {
                 Button(L10n.t("Cancel", "取消")) { dismiss() }
                     .buttonStyle(.glass)
                 Button(L10n.t("Save", "保存")) {
+                    let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let newKey = UnlockCredentialStore.accountKey(host: trimmedHost, port: port)
+                    if clearSavedPassword {
+                        if !originalCredentialKey.isEmpty {
+                            UnlockCredentialStore.deleteCredential(forKey: originalCredentialKey)
+                        }
+                        UnlockCredentialStore.deleteCredential(forKey: newKey)
+                    } else if !unlockPassword.isEmpty {
+                        if !originalCredentialKey.isEmpty && originalCredentialKey != newKey {
+                            UnlockCredentialStore.deleteCredential(forKey: originalCredentialKey)
+                        }
+                        _ = UnlockCredentialStore.saveCredential(username: unlockUsername, password: unlockPassword, forKey: newKey)
+                    } else if hasSavedPassword, !originalCredentialKey.isEmpty,
+                              let existing = UnlockCredentialStore.loadCredential(forKey: originalCredentialKey) {
+                        // Migrate or update optional username if host/port or username changed.
+                        if originalCredentialKey != newKey || existing.username != unlockUsername.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            if originalCredentialKey != newKey {
+                                UnlockCredentialStore.deleteCredential(forKey: originalCredentialKey)
+                            }
+                            _ = UnlockCredentialStore.saveCredential(username: unlockUsername, password: existing.password, forKey: newKey)
+                        }
+                    }
                     let alts = alternateHostsText
                         .split(separator: ",")
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
-                    onSave(name, host, port, notes, macAddress, group, alts, isFavorite)
+                    onSave(name, trimmedHost, port, notes, macAddress, group, alts, isFavorite, autoUnlockOnConnect)
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)
@@ -942,7 +1004,7 @@ private struct MachineFormSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 440)
+        .frame(width: 460)
     }
 }
 

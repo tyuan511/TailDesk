@@ -379,8 +379,13 @@ final class RemoteSession: Identifiable {
 
         decoder.onResolution = { [weak self] w, h in
             Task { @MainActor in
-                self?.codecStatus.width = UInt32(w)
-                self?.codecStatus.height = UInt32(h)
+                guard let self else { return }
+                let uw = UInt32(w)
+                let uh = UInt32(h)
+                if self.codecStatus.width != uw || self.codecStatus.height != uh {
+                    self.codecStatus.width = uw
+                    self.codecStatus.height = uh
+                }
             }
         }
     }

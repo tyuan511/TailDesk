@@ -26,49 +26,10 @@ struct RemoteViewerView: View {
             ZStack(alignment: .top) {
                 Color(red: 0.04, green: 0.04, blue: 0.06)
 
-                MetalVideoView(
-                    frameRelay: session.frameRelay,
-                    inputEnabled: session.inputControlEnabled && !session.hostEnforcedViewOnly,
-                    localCursorEnabled: session.localCursorEnabled,
-                    remoteCursorShape: session.remoteCursorShape,
-                    captureShortcuts: session.captureShortcuts,
-                    relativeMouseMode: session.relativeMouseMode,
-                    laserAnnotateMode: session.laserAnnotateMode,
-                    modifierRemap: session.modifierRemap,
-                    mouseSensitivity: session.mouseSensitivity,
-                    sharpnessLevel: session.sharpnessLevel,
-                    scaleMode: session.videoScaleMode,
-                    zoomScale: session.zoomScale,
-                    onInputEvent: { session.sendInput($0) },
-                    onFileDrop: { session.sendFiles($0) },
-                    onTopEdgeHover: { hovering in
-                        guard isFullScreen else { return }
-                        handleFullScreenTopHover(hovering)
-                    },
-                    onSelectDisplayIndex: { idx in
-                        session.selectRemoteDisplay(atIndex: idx)
-                    },
-                    onZoomChanged: { z in
-                        session.zoomScale = z
-                    },
-                    onEscapeShortcuts: {
-                        if session.captureShortcuts {
-                            session.captureShortcuts = false
-                            session.showToast(L10n.t("Shortcut capture exited (⌃⌥Esc)", "已退出系统快捷键透传（⌃⌥Esc）"))
-                        }
-                    },
-                    onShortcutTapPermissionNeeded: {
-                        session.showToast(L10n.t("Grant Accessibility to capture ⌘Tab / ⌘Space", "授予辅助功能权限可拦截 ⌘Tab / ⌘Space"))
-                    },
-                    onExitRelativeMouse: {
-                        if session.relativeMouseMode {
-                            session.relativeMouseMode = false
-                            session.showToast(L10n.t("Relative mouse released (⌃⌥Esc)", "已释放相对鼠标锁定（⌃⌥Esc）"))
-                        }
-                    },
-                    onLaserAnnotate: { action, x, y in
-                        session.sendLaserAnnotate(action: action, x: x, y: y)
-                    }
+                ViewerCanvasHost(
+                    session: session,
+                    isFullScreen: isFullScreen,
+                    onTopEdgeHover: handleFullScreenTopHover
                 )
 
                 if isFullScreen && (fullScreenBarVisible || fullScreenBarPinned) {
@@ -84,24 +45,7 @@ struct RemoteViewerView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
-                if session.zoomScale > 1.02 {
-                    VStack {
-                        Spacer()
-                        HStack(spacing: 8) {
-                            Text(String(format: "%.0f%%", session.zoomScale * 100))
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                            Button(L10n.t("Reset Zoom", "重置缩放")) {
-                                session.zoomScale = 1.0
-                            }
-                            .buttonStyle(.glass)
-                            .controlSize(.mini)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .glassEffect(.regular, in: Capsule())
-                        .padding(.bottom, 14)
-                    }
-                }
+                ViewerZoomPill(session: session)
 
                 if session.isReconnecting || session.codecStatus.width == 0 {
                     VStack {
@@ -354,152 +298,23 @@ struct RemoteViewerView: View {
                 }
                 .padding(.leading, isFullScreen ? 16 : trafficLightClearance)
 
-                if session.showHUD && session.codecStatus.width > 0 {
-                    Divider()
-                        .frame(height: 12)
-                        .opacity(0.35)
-
-                    HStack(spacing: 14) {
-                        metricItem(L10n.t("Decoded FPS", "解码帧率"), "\(Int(session.renderFps.rounded())) FPS")
-                        metricItem(L10n.t("RES", "分辨率"), "\(session.codecStatus.width)×\(session.codecStatus.height)")
-                        metricItem(L10n.t("RATE", "码率"), String(format: "%.1fM", session.stats.rxMbps > 0 ? session.stats.rxMbps : session.stats.targetBitrateMbps))
-                        metricItem(L10n.t("RTT", "延迟"), session.stats.rttMs > 0 && session.stats.rttMs < 1.0 ? "<1ms" : String(format: "%.0fms", session.stats.rttMs))
-                        if session.stats.lossPct > 0.05 {
-                            metricItem(L10n.t("LOSS", "丢包"), String(format: "%.1f%%", session.stats.lossPct))
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                }
+                ViewerTitleMetricsStrip(session: session)
             }
             .allowsHitTesting(false)
 
             Spacer(minLength: 12)
 
+            ViewerDisplayTabs(session: session)
+
             HStack(spacing: 6) {
-                Menu {
-                    if session.remoteDisplays.count > 1 {
-                        Picker(L10n.t("Display (⌃⌥1–9)", "显示器 (⌃⌥1~9)"), selection: Binding(
-                            get: { session.activeRemoteDisplayID },
-                            set: { session.selectRemoteDisplay($0) }
-                        )) {
-                            ForEach(Array(session.remoteDisplays.enumerated()), id: \.element.id) { idx, d in
-                                let hk = idx < 9 ? "  ⌃⌥\(idx + 1)" : ""
-                                Text("\(d.name)\(hk)").tag(d.id)
-                            }
-                        }
-                        Divider()
-                    }
-                    Menu(L10n.t("Virtual Display Studio", "虚拟显示器预设")) {
-                        ForEach(VirtualDisplayPreset.allCases) { preset in
-                            Button(preset.title) {
-                                session.applyVirtualDisplayPreset(preset, window: hostedWindow)
-                            }
-                        }
-                        if session.matchClientResolution {
-                            Divider()
-                            Button(L10n.t("Restore Host Physical Display", "还原被控端物理显示器")) {
-                                session.toggleMatchClientResolution(for: hostedWindow)
-                            }
-                        }
-                    }
-                    Divider()
-                    Menu(L10n.t("Quality Preset", "画质场景预设")) {
-                        ForEach(QualityPreset.allCases) { preset in
-                            Button("\(preset.title) — \(preset.subtitle)") {
-                                session.applyQualityPreset(preset)
-                            }
-                        }
-                    }
-                    Picker(L10n.t("Text Sharpness (CAS)", "画面锐化 (CAS)"), selection: $session.sharpnessLevel) {
-                        ForEach(SharpnessLevel.allCases) { s in
-                            Text(s.title).tag(s)
-                        }
-                    }
-                    Divider()
-                    Section(L10n.t("Bitrate", "码率")) {
-                        Picker(L10n.t("Bitrate", "码率"), selection: Binding(
-                            get: { session.currentBitrateChoice },
-                            set: { session.setBitrateChoice($0) }
-                        )) {
-                            Text(L10n.t("Auto Adaptive", "自动自适应")).tag(0)
-                            Text("10 Mbps").tag(10)
-                            Text("20 Mbps").tag(20)
-                            Text("35 Mbps").tag(35)
-                            Text("50 Mbps").tag(50)
-                            Text("80 Mbps").tag(80)
-                        }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    }
-                    Divider()
-                    Section(L10n.t("Resolution", "分辨率")) {
-                        Picker(L10n.t("Resolution", "分辨率"), selection: Binding(
-                            get: { session.currentResolutionChoice },
-                            set: { session.setResolutionChoice($0) }
-                        )) {
-                            Text(session.resolutionTitle(for: "hidpi_100")).tag("hidpi_100")
-                            Text(session.resolutionTitle(for: "hidpi_75")).tag("hidpi_75")
-                            Text(session.resolutionTitle(for: "1x_100")).tag("1x_100")
-                            Text(session.resolutionTitle(for: "1x_75")).tag("1x_75")
-                        }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    }
-                    Divider()
-                    Section(L10n.t("Frame Rate", "目标帧率")) {
-                        if let notice = session.frameRateLimitNotice {
-                            Text(notice)
-                        }
-                        Picker(L10n.t("Frame Rate", "目标帧率"), selection: Binding(
-                            get: { session.qualityConfig.targetFps },
-                            set: { session.setTargetFps($0) }
-                        )) {
-                            Text("30 FPS").tag(UInt32(30))
-                            Text("60 FPS").tag(UInt32(60))
-                            Text("90 FPS").tag(UInt32(90))
-                            Text("120 FPS").tag(UInt32(120))
-                        }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    }
-                    Divider()
-                    Toggle(L10n.t("10-bit Color", "10-bit 色彩"), isOn: Binding(
-                        get: { session.qualityConfig.prefer10bit },
-                        set: { _ in session.toggle10BitColor() }
-                    ))
-                    Toggle(L10n.t("YUV 4:4:4 Chroma", "YUV 4:4:4 全色度"), isOn: Binding(
-                        get: { session.qualityConfig.prefer444 },
-                        set: { _ in session.toggle444Color() }
-                    ))
-                    Picker(L10n.t("Scaling", "缩放"), selection: $session.videoScaleMode) {
-                        ForEach(VideoScaleMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                    Toggle(L10n.t("Wi-Fi Pacing", "Wi-Fi 平滑 (Pacing)"), isOn: Binding(
-                        get: { session.qualityConfig.wifiPacing },
-                        set: { v in
-                            var cfg = session.qualityConfig
-                            cfg.wifiPacing = v
-                            session.applyQualityConfig(cfg)
-                            session.showToast(v ? L10n.t("Wi-Fi pacing enabled", "已开启 Wi-Fi 突发平滑") : L10n.t("Wi-Fi pacing disabled", "已关闭 Wi-Fi 突发平滑"))
-                        }
-                    ))
-                } label: {
-                    titleBarIcon(.sliders)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .help(L10n.t("Video & Display", "画质与显示器"))
+                ViewerVideoDisplayMenu(session: session, hostedWindow: hostedWindow)
 
                 Button {
                     session.toggleInputControl()
                 } label: {
                     let effectiveInput = session.inputControlEnabled && !session.hostEnforcedViewOnly
-                    titleBarIcon(
-                        effectiveInput ? .cursor : .unavailable,
+                    ViewerTitleBarIcon(
+                        icon: effectiveInput ? .cursor : .unavailable,
                         active: effectiveInput
                     )
                 }
@@ -512,8 +327,8 @@ struct RemoteViewerView: View {
                 Button {
                     session.toggleAudio()
                 } label: {
-                    titleBarIcon(
-                        session.audioEnabled ? .volumeHigh : .volumeOff,
+                    ViewerTitleBarIcon(
+                        icon: session.audioEnabled ? .volumeHigh : .volumeOff,
                         active: session.audioEnabled
                     )
                 }
@@ -555,7 +370,7 @@ struct RemoteViewerView: View {
                 Button {
                     showFileBrowser = true
                 } label: {
-                    titleBarIcon(.fileUpload)
+                    ViewerTitleBarIcon(icon: .fileUpload)
                 }
                 .buttonStyle(.plain)
                 .disabled(!session.isConnected || session.hostEnforcedViewOnly)
@@ -573,142 +388,14 @@ struct RemoteViewerView: View {
                 .disabled(!session.isConnected || session.hostEnforcedViewOnly)
                 .help(session.micPassthroughEnabled ? L10n.t("Microphone passthrough ON", "麦克风透传已开启") : L10n.t("Microphone passthrough OFF", "开启双向麦克风透传"))
 
-                Menu {
-                    Menu(L10n.t("Send Shortcut", "发送快捷键")) {
-                        Button(L10n.t("⌘ Tab  Switch App", "⌘ Tab  切换应用")) { session.sendShortcut(keyCode: 48, flags: [.command], label: "⌘ Tab") }
-                        Button("⌘ Space  Spotlight") { session.sendShortcut(keyCode: 49, flags: [.command], label: "⌘ Space") }
-                        Button(L10n.t("⌃ ↑  Mission Control", "⌃ ↑  调度中心")) { session.sendShortcut(keyCode: 126, flags: [.control], label: "⌃ ↑") }
-                        Divider()
-                        Button(L10n.t("⌘ W  Close Window", "⌘ W  关闭窗口")) { session.sendShortcut(keyCode: 13, flags: [.command], label: "⌘ W") }
-                        Button(L10n.t("⌘ Q  Quit App", "⌘ Q  退出应用")) { session.sendShortcut(keyCode: 12, flags: [.command], label: "⌘ Q") }
-                        Button(L10n.t("⌘ ⌥ Esc  Force Quit", "⌘ ⌥ Esc  强制退出")) { session.sendShortcut(keyCode: 53, flags: [.command, .option], label: "⌘ ⌥ Esc") }
-                        Button(L10n.t("⌃ ⌘ Q  Lock Screen", "⌃ ⌘ Q  锁屏")) { session.sendShortcut(keyCode: 12, flags: [.control, .command], label: "⌃ ⌘ Q") }
-                        if !session.customMacros.isEmpty {
-                            Divider()
-                            ForEach(session.customMacros) { macro in
-                                Button("\(macro.displayCombo)  \(macro.title)") {
-                                    session.sendCustomMacro(macro)
-                                }
-                            }
-                        }
-                    }
-                    .disabled(session.hostEnforcedViewOnly)
-                    Menu(L10n.t("Input & Gamepad", "操控映射与游戏手柄")) {
-                        Picker(L10n.t("Modifier Remap", "修饰键映射"), selection: $session.modifierRemap) {
-                            ForEach(ModifierRemapMode.allCases) { m in
-                                Text(m.title).tag(m)
-                            }
-                        }
-                        Menu(L10n.t("Relative Mouse Sensitivity", "相对鼠标灵敏度")) {
-                            ForEach([0.5, 0.75, 1.0, 1.5, 2.0], id: \.self) { sens in
-                                Button(String(format: "%.2gx%@", sens, abs(session.mouseSensitivity - sens) < 0.05 ? "  ✓" : "")) {
-                                    session.mouseSensitivity = sens
-                                }
-                            }
-                        }
-                        Divider()
-                        Toggle(L10n.t("Gamepad Passthrough", "游戏手柄透传"), isOn: Binding(
-                            get: { session.gamepadEnabled },
-                            set: { _ in session.toggleGamepadPassthrough() }
-                        ))
-                        Picker(L10n.t("Gamepad Profile", "手柄映射方案"), selection: Binding(
-                            get: { session.gamepadProfile },
-                            set: { session.setGamepadProfile($0) }
-                        )) {
-                            ForEach(GamepadMappingProfile.allCases) { p in
-                                Text(p.title).tag(p)
-                            }
-                        }
-                        if !session.connectedGamepads.isEmpty {
-                            Divider()
-                            Text(L10n.t("Connected: \(session.connectedGamepads.joined(separator: ", "))", "已连接手柄：\(session.connectedGamepads.joined(separator: ", "))"))
-                        }
-                    }
-                    Toggle(L10n.t("Capture Shortcuts (⌃⌥Esc exit)", "快捷键透传（⌃⌥Esc 退出）"), isOn: Binding(
-                        get: { session.captureShortcuts },
-                        set: { _ in session.toggleCaptureShortcuts() }
-                    ))
-                    Toggle(L10n.t("Relative Mouse Lock (⌃⌥Esc exit)", "相对鼠标锁定（⌃⌥Esc 退出）"), isOn: Binding(
-                        get: { session.relativeMouseMode },
-                        set: { _ in session.toggleRelativeMouseMode() }
-                    ))
-                    Divider()
-                    if isFullScreen {
-                        Toggle(L10n.t("Pin Fullscreen Toolbar", "固定全屏顶部工具栏"), isOn: $fullScreenBarPinned)
-                    }
-                    Toggle(L10n.t("Local Zero-Latency Cursor", "本地零延迟光标"), isOn: Binding(
-                        get: { session.localCursorEnabled },
-                        set: { _ in session.toggleLocalCursor() }
-                    ))
-                    Toggle(L10n.t("Bidirectional Clipboard", "双向剪贴板"), isOn: Binding(
-                        get: { session.clipboardSyncEnabled },
-                        set: { _ in session.toggleClipboardSync() }
-                    ))
-                    Toggle(L10n.t("Remote Privacy Screen", "远端防窥黑屏"), isOn: Binding(
-                        get: { session.remotePrivacyActive },
-                        set: { _ in session.toggleRemotePrivacyScreen() }
-                    ))
-                    Toggle(L10n.t("Lock Host Physical Input", "锁定被控端物理键鼠"), isOn: Binding(
-                        get: { session.remoteInputLocked },
-                        set: { _ in session.toggleRemoteInputLock() }
-                    ))
-                    Divider()
-                    Button {
-                        showFileBrowser = true
-                    } label: {
-                        HugeLabel(L10n.t("Remote File Browser", "远端文件浏览器"), icon: .transfers, size: 14)
-                    }
-                    Button {
-                        session.pickAndSendFiles()
-                    } label: {
-                        HugeLabel(L10n.t("Send Files / Folders", "发送文件 / 文件夹"), icon: .fileUpload, size: 14)
-                    }
-                    Divider()
-                    Button {
-                        session.takeLocalScreenshot()
-                    } label: {
-                        HugeLabel(L10n.t("Save Screenshot to Desktop", "截屏并保存到桌面"), icon: .camera, size: 14)
-                    }
-                    Button {
-                        session.toggleRecording()
-                    } label: {
-                        HugeLabel(
-                            session.isRecording ? L10n.t("Stop Session Recording", "停止录制会话") : L10n.t("Record Session (HEVC MP4)", "录制会话视频 (MP4)"),
-                            icon: session.isRecording ? .stopCircle : .record,
-                            size: 14
-                        )
-                    }
-                    Divider()
-                    Menu(L10n.t("Remote Volume & Power", "远端音量与电源")) {
-                        Button(L10n.t("Volume Up (+10%)", "调高远端音量 (+10%)")) { session.adjustRemoteVolume(delta: 0.1) }
-                        Button(L10n.t("Volume Down (-10%)", "调低远端音量 (-10%)")) { session.adjustRemoteVolume(delta: -0.1) }
-                        Divider()
-                        Button(L10n.t("Wake Remote Display", "唤醒远端显示器")) { session.sendRemotePowerAction("wake_display", label: L10n.t("Wake Display", "唤醒屏幕")) }
-                        Button(L10n.t("Lock Remote Screen", "锁定远端屏幕")) { session.sendRemotePowerAction("lock", label: L10n.t("Lock Screen", "锁屏")) }
-                        Button(L10n.t("Sleep Remote Mac", "让远端 Mac 休眠")) { session.sendRemotePowerAction("sleep", label: L10n.t("Sleep", "休眠")) }
-                        Button(L10n.t("Restart Remote Mac…", "重启远端 Mac…")) { confirmRestart = true }
-                            .disabled(!session.isConnected || session.hostEnforcedViewOnly)
-                    }
-                    Divider()
-                    Button {
-                        session.requestKeyframe()
-                    } label: {
-                        HugeLabel(L10n.t("Refresh Stream", "刷新画面"), icon: .reload, size: 14)
-                    }
-                    Toggle(L10n.t("Titlebar Metrics", "顶部状态指标"), isOn: $session.showHUD)
-                    Toggle(L10n.t("Live Latency HUD", "延迟拆解监控浮层"), isOn: $session.showStatsOverlay)
-                    Divider()
-                    Button {
-                        hostedWindow?.toggleFullScreen(nil)
-                    } label: {
-                        HugeLabel(L10n.t("Full Screen (⌃⌘F)", "全屏 (⌃⌘F)"), icon: .expand, size: 14)
-                    }
-                } label: {
-                    titleBarIcon(.moreCircle)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .help(L10n.t("More Options", "更多选项"))
+                ViewerMoreOptionsMenu(
+                    session: session,
+                    hostedWindow: hostedWindow,
+                    isFullScreen: isFullScreen,
+                    fullScreenBarPinned: $fullScreenBarPinned,
+                    showFileBrowser: $showFileBrowser,
+                    confirmRestart: $confirmRestart
+                )
 
                 Divider()
                     .frame(height: 14)
@@ -739,12 +426,95 @@ struct RemoteViewerView: View {
             Divider().opacity(0.25)
         }
     }
+}
 
-    private func titleBarIcon(_ icon: HugeIcon, active: Bool = true) -> some View {
+private struct ViewerTitleBarIcon: View {
+    let icon: HugeIcon
+    var active: Bool = true
+
+    var body: some View {
         HugeIconView(icon, size: 16)
             .foregroundStyle(active ? Color.primary : Color.secondary)
             .frame(width: 28, height: 24)
             .contentShape(Rectangle())
+    }
+}
+
+/// Quick multi-display switcher tabs shown in the viewer titlebar whenever the host has 2+ displays.
+private struct ViewerDisplayTabs: View {
+    let session: RemoteSession
+
+    var body: some View {
+        let displays = session.remoteDisplays
+        if displays.count > 1 {
+            HStack(spacing: 2) {
+                ForEach(Array(displays.enumerated()), id: \.element.id) { idx, d in
+                    let isSelected = (d.id == session.activeRemoteDisplayID)
+                    let hotkey = idx < 9 ? "  ⌃⌥\(idx + 1)" : ""
+                    Button {
+                        guard !isSelected else { return }
+                        session.selectRemoteDisplay(atIndex: idx)
+                    } label: {
+                        HStack(spacing: 4) {
+                            HugeIconView(.computer, size: 12)
+                            Text("\(idx + 1)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                            if displays.count <= 3 || isSelected {
+                                Text(d.name)
+                                    .font(.caption2.weight(isSelected ? .semibold : .regular))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: 96, alignment: .leading)
+                            }
+                        }
+                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 24)
+                        .background(
+                            isSelected ? Color.primary.opacity(0.14) : Color.clear,
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t(
+                        "Display \(idx + 1): \(d.name) (\(d.width)×\(d.height) @ \(Int(d.refreshRate.rounded()))Hz)\(hotkey)",
+                        "显示器 \(idx + 1)：\(d.name) (\(d.width)×\(d.height) @ \(Int(d.refreshRate.rounded()))Hz)\(hotkey)"
+                    ))
+                }
+            }
+            .padding(2)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+}
+
+/// Isolated from `RemoteViewerView` so 500ms stats / FPS ticks never invalidate toolbar `Menu` submenus.
+private struct ViewerTitleMetricsStrip: View {
+    let session: RemoteSession
+
+    var body: some View {
+        if session.showHUD && session.codecStatus.width > 0 {
+            Divider()
+                .frame(height: 12)
+                .opacity(0.35)
+
+            HStack(spacing: 14) {
+                metricItem(L10n.t("Decoded FPS", "解码帧率"), "\(Int(session.renderFps.rounded())) FPS")
+                metricItem(L10n.t("RES", "分辨率"), "\(session.codecStatus.width)×\(session.codecStatus.height)")
+                metricItem(L10n.t("RATE", "码率"), String(format: "%.1fM", session.stats.rxMbps > 0 ? session.stats.rxMbps : session.stats.targetBitrateMbps))
+                metricItem(L10n.t("RTT", "延迟"), session.stats.rttMs > 0 && session.stats.rttMs < 1.0 ? "<1ms" : String(format: "%.0fms", session.stats.rttMs))
+                if session.stats.lossPct > 0.05 {
+                    metricItem(L10n.t("LOSS", "丢包"), String(format: "%.1f%%", session.stats.lossPct))
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
     }
 
     private func metricItem(_ label: String, _ value: String) -> some View {
@@ -757,6 +527,360 @@ struct RemoteViewerView: View {
                 .foregroundStyle(.secondary)
         }
         .fixedSize()
+    }
+}
+
+/// Isolated so remote cursor shape / zoom updates never re-evaluate the viewer titlebar and menus.
+private struct ViewerCanvasHost: View {
+    let session: RemoteSession
+    let isFullScreen: Bool
+    let onTopEdgeHover: (Bool) -> Void
+
+    var body: some View {
+        MetalVideoView(
+            frameRelay: session.frameRelay,
+            inputEnabled: session.inputControlEnabled && !session.hostEnforcedViewOnly,
+            localCursorEnabled: session.localCursorEnabled,
+            remoteCursorShape: session.remoteCursorShape,
+            captureShortcuts: session.captureShortcuts,
+            relativeMouseMode: session.relativeMouseMode,
+            laserAnnotateMode: session.laserAnnotateMode,
+            modifierRemap: session.modifierRemap,
+            mouseSensitivity: session.mouseSensitivity,
+            sharpnessLevel: session.sharpnessLevel,
+            scaleMode: session.videoScaleMode,
+            zoomScale: session.zoomScale,
+            onInputEvent: { session.sendInput($0) },
+            onFileDrop: { session.sendFiles($0) },
+            onTopEdgeHover: { hovering in
+                guard isFullScreen else { return }
+                onTopEdgeHover(hovering)
+            },
+            onSelectDisplayIndex: { idx in
+                session.selectRemoteDisplay(atIndex: idx)
+            },
+            onZoomChanged: { z in
+                session.zoomScale = z
+            },
+            onEscapeShortcuts: {
+                if session.captureShortcuts {
+                    session.captureShortcuts = false
+                    session.showToast(L10n.t("Shortcut capture exited (⌃⌥Esc)", "已退出系统快捷键透传（⌃⌥Esc）"))
+                }
+            },
+            onShortcutTapPermissionNeeded: {
+                session.showToast(L10n.t("Grant Accessibility to capture ⌘Tab / ⌘Space", "授予辅助功能权限可拦截 ⌘Tab / ⌘Space"))
+            },
+            onExitRelativeMouse: {
+                if session.relativeMouseMode {
+                    session.relativeMouseMode = false
+                    session.showToast(L10n.t("Relative mouse released (⌃⌥Esc)", "已释放相对鼠标锁定（⌃⌥Esc）"))
+                }
+            },
+            onLaserAnnotate: { action, x, y in
+                session.sendLaserAnnotate(action: action, x: x, y: y)
+            }
+        )
+    }
+}
+
+private struct ViewerZoomPill: View {
+    let session: RemoteSession
+
+    var body: some View {
+        if session.zoomScale > 1.02 {
+            VStack {
+                Spacer()
+                HStack(spacing: 8) {
+                    Text(String(format: "%.0f%%", session.zoomScale * 100))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                    Button(L10n.t("Reset Zoom", "重置缩放")) {
+                        session.zoomScale = 1.0
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .glassEffect(.regular, in: Capsule())
+                .padding(.bottom, 14)
+            }
+        }
+    }
+}
+
+/// Isolated Video & Display toolbar menu so submenus stay open without flickering during live streaming.
+private struct ViewerVideoDisplayMenu: View {
+    @Bindable var session: RemoteSession
+    let hostedWindow: NSWindow?
+
+    var body: some View {
+        let _ = AppLanguageObserver.shared.language
+        Menu {
+            if session.remoteDisplays.count > 1 {
+                Picker(L10n.t("Display (⌃⌥1–9)", "显示器 (⌃⌥1~9)"), selection: Binding(
+                    get: { session.activeRemoteDisplayID },
+                    set: { session.selectRemoteDisplay($0) }
+                )) {
+                    ForEach(Array(session.remoteDisplays.enumerated()), id: \.element.id) { idx, d in
+                        let hk = idx < 9 ? "  ⌃⌥\(idx + 1)" : ""
+                        Text("\(d.name)\(hk)").tag(d.id)
+                    }
+                }
+                Divider()
+            }
+            Menu(L10n.t("Virtual Display Studio", "虚拟显示器预设")) {
+                ForEach(VirtualDisplayPreset.allCases) { preset in
+                    Button(preset.title) {
+                        session.applyVirtualDisplayPreset(preset, window: hostedWindow)
+                    }
+                }
+                if session.matchClientResolution {
+                    Divider()
+                    Button(L10n.t("Restore Host Physical Display", "还原被控端物理显示器")) {
+                        session.toggleMatchClientResolution(for: hostedWindow)
+                    }
+                }
+            }
+            Divider()
+            Menu(L10n.t("Quality Preset", "画质场景预设")) {
+                ForEach(QualityPreset.allCases) { preset in
+                    Button("\(preset.title) — \(preset.subtitle)") {
+                        session.applyQualityPreset(preset)
+                    }
+                }
+            }
+            Picker(L10n.t("Text Sharpness (CAS)", "画面锐化 (CAS)"), selection: $session.sharpnessLevel) {
+                ForEach(SharpnessLevel.allCases) { s in
+                    Text(s.title).tag(s)
+                }
+            }
+            Divider()
+            Section(L10n.t("Bitrate", "码率")) {
+                Picker(L10n.t("Bitrate", "码率"), selection: Binding(
+                    get: { session.currentBitrateChoice },
+                    set: { session.setBitrateChoice($0) }
+                )) {
+                    Text(L10n.t("Auto Adaptive", "自动自适应")).tag(0)
+                    Text("10 Mbps").tag(10)
+                    Text("20 Mbps").tag(20)
+                    Text("35 Mbps").tag(35)
+                    Text("50 Mbps").tag(50)
+                    Text("80 Mbps").tag(80)
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+            Divider()
+            Section(L10n.t("Resolution", "分辨率")) {
+                Picker(L10n.t("Resolution", "分辨率"), selection: Binding(
+                    get: { session.currentResolutionChoice },
+                    set: { session.setResolutionChoice($0) }
+                )) {
+                    Text(session.resolutionTitle(for: "hidpi_100")).tag("hidpi_100")
+                    Text(session.resolutionTitle(for: "hidpi_75")).tag("hidpi_75")
+                    Text(session.resolutionTitle(for: "1x_100")).tag("1x_100")
+                    Text(session.resolutionTitle(for: "1x_75")).tag("1x_75")
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+            Divider()
+            Section(L10n.t("Frame Rate", "目标帧率")) {
+                if let notice = session.frameRateLimitNotice {
+                    Text(notice)
+                }
+                Picker(L10n.t("Frame Rate", "目标帧率"), selection: Binding(
+                    get: { session.qualityConfig.targetFps },
+                    set: { session.setTargetFps($0) }
+                )) {
+                    Text("30 FPS").tag(UInt32(30))
+                    Text("60 FPS").tag(UInt32(60))
+                    Text("90 FPS").tag(UInt32(90))
+                    Text("120 FPS").tag(UInt32(120))
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+            Divider()
+            Toggle(L10n.t("10-bit Color", "10-bit 色彩"), isOn: Binding(
+                get: { session.qualityConfig.prefer10bit },
+                set: { _ in session.toggle10BitColor() }
+            ))
+            Toggle(L10n.t("YUV 4:4:4 Chroma", "YUV 4:4:4 全色度"), isOn: Binding(
+                get: { session.qualityConfig.prefer444 },
+                set: { _ in session.toggle444Color() }
+            ))
+            Picker(L10n.t("Scaling", "缩放"), selection: $session.videoScaleMode) {
+                ForEach(VideoScaleMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            Toggle(L10n.t("Wi-Fi Pacing", "Wi-Fi 平滑 (Pacing)"), isOn: Binding(
+                get: { session.qualityConfig.wifiPacing },
+                set: { v in
+                    var cfg = session.qualityConfig
+                    cfg.wifiPacing = v
+                    session.applyQualityConfig(cfg)
+                    session.showToast(v ? L10n.t("Wi-Fi pacing enabled", "已开启 Wi-Fi 突发平滑") : L10n.t("Wi-Fi pacing disabled", "已关闭 Wi-Fi 突发平滑"))
+                }
+            ))
+        } label: {
+            ViewerTitleBarIcon(icon: .sliders)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help(L10n.t("Video & Display", "画质与显示器"))
+    }
+}
+
+/// Isolated More Options toolbar menu so submenus stay open without flickering during live streaming.
+private struct ViewerMoreOptionsMenu: View {
+    @Bindable var session: RemoteSession
+    let hostedWindow: NSWindow?
+    let isFullScreen: Bool
+    @Binding var fullScreenBarPinned: Bool
+    @Binding var showFileBrowser: Bool
+    @Binding var confirmRestart: Bool
+
+    var body: some View {
+        let _ = AppLanguageObserver.shared.language
+        Menu {
+            Menu(L10n.t("Send Shortcut", "发送快捷键")) {
+                Button(L10n.t("⌘ Tab  Switch App", "⌘ Tab  切换应用")) { session.sendShortcut(keyCode: 48, flags: [.command], label: "⌘ Tab") }
+                Button("⌘ Space  Spotlight") { session.sendShortcut(keyCode: 49, flags: [.command], label: "⌘ Space") }
+                Button(L10n.t("⌃ ↑  Mission Control", "⌃ ↑  调度中心")) { session.sendShortcut(keyCode: 126, flags: [.control], label: "⌃ ↑") }
+                Divider()
+                Button(L10n.t("⌘ W  Close Window", "⌘ W  关闭窗口")) { session.sendShortcut(keyCode: 13, flags: [.command], label: "⌘ W") }
+                Button(L10n.t("⌘ Q  Quit App", "⌘ Q  退出应用")) { session.sendShortcut(keyCode: 12, flags: [.command], label: "⌘ Q") }
+                Button(L10n.t("⌘ ⌥ Esc  Force Quit", "⌘ ⌥ Esc  强制退出")) { session.sendShortcut(keyCode: 53, flags: [.command, .option], label: "⌘ ⌥ Esc") }
+                Button(L10n.t("⌃ ⌘ Q  Lock Screen", "⌃ ⌘ Q  锁屏")) { session.sendShortcut(keyCode: 12, flags: [.control, .command], label: "⌃ ⌘ Q") }
+                if !session.customMacros.isEmpty {
+                    Divider()
+                    ForEach(session.customMacros) { macro in
+                        Button("\(macro.displayCombo)  \(macro.title)") {
+                            session.sendCustomMacro(macro)
+                        }
+                    }
+                }
+            }
+            .disabled(session.hostEnforcedViewOnly)
+            Menu(L10n.t("Input & Gamepad", "操控映射与游戏手柄")) {
+                Picker(L10n.t("Modifier Remap", "修饰键映射"), selection: $session.modifierRemap) {
+                    ForEach(ModifierRemapMode.allCases) { m in
+                        Text(m.title).tag(m)
+                    }
+                }
+                Picker(L10n.t("Relative Mouse Sensitivity", "相对鼠标灵敏度"), selection: $session.mouseSensitivity) {
+                    ForEach([0.5, 0.75, 1.0, 1.5, 2.0], id: \.self) { sens in
+                        Text(String(format: "%.2gx", sens)).tag(sens)
+                    }
+                }
+                Divider()
+                Toggle(L10n.t("Gamepad Passthrough", "游戏手柄透传"), isOn: Binding(
+                    get: { session.gamepadEnabled },
+                    set: { _ in session.toggleGamepadPassthrough() }
+                ))
+                Picker(L10n.t("Gamepad Profile", "手柄映射方案"), selection: Binding(
+                    get: { session.gamepadProfile },
+                    set: { session.setGamepadProfile($0) }
+                )) {
+                    ForEach(GamepadMappingProfile.allCases) { p in
+                        Text(p.title).tag(p)
+                    }
+                }
+                if !session.connectedGamepads.isEmpty {
+                    Divider()
+                    Text(L10n.t("Connected: \(session.connectedGamepads.joined(separator: ", "))", "已连接手柄：\(session.connectedGamepads.joined(separator: ", "))"))
+                }
+            }
+            Toggle(L10n.t("Capture Shortcuts (⌃⌥Esc exit)", "快捷键透传（⌃⌥Esc 退出）"), isOn: Binding(
+                get: { session.captureShortcuts },
+                set: { _ in session.toggleCaptureShortcuts() }
+            ))
+            Toggle(L10n.t("Relative Mouse Lock (⌃⌥Esc exit)", "相对鼠标锁定（⌃⌥Esc 退出）"), isOn: Binding(
+                get: { session.relativeMouseMode },
+                set: { _ in session.toggleRelativeMouseMode() }
+            ))
+            Divider()
+            if isFullScreen {
+                Toggle(L10n.t("Pin Fullscreen Toolbar", "固定全屏顶部工具栏"), isOn: $fullScreenBarPinned)
+            }
+            Toggle(L10n.t("Local Zero-Latency Cursor", "本地零延迟光标"), isOn: Binding(
+                get: { session.localCursorEnabled },
+                set: { _ in session.toggleLocalCursor() }
+            ))
+            Toggle(L10n.t("Bidirectional Clipboard", "双向剪贴板"), isOn: Binding(
+                get: { session.clipboardSyncEnabled },
+                set: { _ in session.toggleClipboardSync() }
+            ))
+            Toggle(L10n.t("Remote Privacy Screen", "远端防窥黑屏"), isOn: Binding(
+                get: { session.remotePrivacyActive },
+                set: { _ in session.toggleRemotePrivacyScreen() }
+            ))
+            Toggle(L10n.t("Lock Host Physical Input", "锁定被控端物理键鼠"), isOn: Binding(
+                get: { session.remoteInputLocked },
+                set: { _ in session.toggleRemoteInputLock() }
+            ))
+            Divider()
+            Button {
+                showFileBrowser = true
+            } label: {
+                HugeLabel(L10n.t("Remote File Browser", "远端文件浏览器"), icon: .transfers, size: 14)
+            }
+            Button {
+                session.pickAndSendFiles()
+            } label: {
+                HugeLabel(L10n.t("Send Files / Folders", "发送文件 / 文件夹"), icon: .fileUpload, size: 14)
+            }
+            Divider()
+            Button {
+                session.takeLocalScreenshot()
+            } label: {
+                HugeLabel(L10n.t("Save Screenshot to Desktop", "截屏并保存到桌面"), icon: .camera, size: 14)
+            }
+            Button {
+                session.toggleRecording()
+            } label: {
+                HugeLabel(
+                    session.isRecording ? L10n.t("Stop Session Recording", "停止录制会话") : L10n.t("Record Session (HEVC MP4)", "录制会话视频 (MP4)"),
+                    icon: session.isRecording ? .stopCircle : .record,
+                    size: 14
+                )
+            }
+            Divider()
+            Menu(L10n.t("Remote Volume & Power", "远端音量与电源")) {
+                Button(L10n.t("Volume Up (+10%)", "调高远端音量 (+10%)")) { session.adjustRemoteVolume(delta: 0.1) }
+                Button(L10n.t("Volume Down (-10%)", "调低远端音量 (-10%)")) { session.adjustRemoteVolume(delta: -0.1) }
+                Divider()
+                Button(L10n.t("Wake Remote Display", "唤醒远端显示器")) { session.sendRemotePowerAction("wake_display", label: L10n.t("Wake Display", "唤醒屏幕")) }
+                Button(L10n.t("Lock Remote Screen", "锁定远端屏幕")) { session.sendRemotePowerAction("lock", label: L10n.t("Lock Screen", "锁屏")) }
+                Button(L10n.t("Sleep Remote Mac", "让远端 Mac 休眠")) { session.sendRemotePowerAction("sleep", label: L10n.t("Sleep", "休眠")) }
+                Button(L10n.t("Restart Remote Mac…", "重启远端 Mac…")) { confirmRestart = true }
+                    .disabled(!session.isConnected || session.hostEnforcedViewOnly)
+            }
+            Divider()
+            Button {
+                session.requestKeyframe()
+            } label: {
+                HugeLabel(L10n.t("Refresh Stream", "刷新画面"), icon: .reload, size: 14)
+            }
+            Toggle(L10n.t("Titlebar Metrics", "顶部状态指标"), isOn: $session.showHUD)
+            Toggle(L10n.t("Live Latency HUD", "延迟拆解监控浮层"), isOn: $session.showStatsOverlay)
+            Divider()
+            Button {
+                hostedWindow?.toggleFullScreen(nil)
+            } label: {
+                HugeLabel(L10n.t("Full Screen (⌃⌘F)", "全屏 (⌃⌘F)"), icon: .expand, size: 14)
+            }
+        } label: {
+            ViewerTitleBarIcon(icon: .moreCircle)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help(L10n.t("More Options", "更多选项"))
     }
 }
 

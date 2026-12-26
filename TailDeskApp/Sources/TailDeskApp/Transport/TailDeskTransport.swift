@@ -1,5 +1,10 @@
 import Foundation
 
+struct TailLinkConnectOutcome: Sendable {
+    let viewOnly: Bool
+    let displays: [DisplayInfo]
+}
+
 /// Pure-Swift `TailLink` transport facade (X25519 + AES-256-GCM, GF(2^8) Cauchy RS FEC,
 /// Fast NACK, separate motion/input/clipboard/bulk lanes, and adaptive bitrate pacing).
 final class TailDeskTransport: @unchecked Sendable {
@@ -21,6 +26,7 @@ final class TailDeskTransport: @unchecked Sendable {
     var onPairingResolved: ((String) -> Void)?
     var onTrustedPeersChanged: (() -> Void)?
     var onHostPeerConnected: ((String, String, Bool) -> Void)?
+    var onHostInitialOptions: ((QualityConfig?, Bool?) -> Void)?
     var onSessionApprovalRequest: ((String, String, String, Bool, @escaping @Sendable (String) -> Void) -> Void)?
     var onSessionApprovalTimeout: ((String) -> Void)?
 
@@ -92,6 +98,9 @@ final class TailDeskTransport: @unchecked Sendable {
         eng.onHostPeerConnected = { [weak self] name, devID, viewOnly in
             self?.onHostPeerConnected?(name, devID, viewOnly)
         }
+        eng.onHostInitialOptions = { [weak self] quality, hideCursor in
+            self?.onHostInitialOptions?(quality, hideCursor)
+        }
         eng.onSessionApprovalRequest = { [weak self] reqID, name, devID, viaTS, reply in
             self?.onSessionApprovalRequest?(reqID, name, devID, viaTS, reply)
         }
@@ -128,8 +137,23 @@ final class TailDeskTransport: @unchecked Sendable {
         tailLink.setHostGovernance(accessPolicyRaw: accessPolicy.rawValue, confirmTakeover: confirmTakeover)
     }
 
-    func connectClient(host: String, port: UInt16, pin: String, forceTakeover: Bool = false) -> Result<Bool, TailDeskError> {
-        tailLink.connectClient(host: host, port: port, pin: pin, encrypt: true, forceTakeover: forceTakeover).map { $0.viewOnly }
+    func connectClient(
+        host: String,
+        port: UInt16,
+        pin: String,
+        forceTakeover: Bool = false,
+        initialQuality: QualityConfig? = nil,
+        hideRemoteCursor: Bool? = nil
+    ) -> Result<TailLinkConnectOutcome, TailDeskError> {
+        tailLink.connectClient(
+            host: host,
+            port: port,
+            pin: pin,
+            encrypt: true,
+            forceTakeover: forceTakeover,
+            initialQuality: initialQuality,
+            hideRemoteCursor: hideRemoteCursor
+        ).map { TailLinkConnectOutcome(viewOnly: $0.viewOnly, displays: $0.displays) }
     }
 
     func disconnect() {

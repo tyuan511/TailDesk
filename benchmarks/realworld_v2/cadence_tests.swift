@@ -106,11 +106,13 @@ enum CadenceTests {
         // Enter WAN mode at 25ms RTT
         adaptive.updateNetwork(rttMs: 25.0, jitterMs: 4.0)
         precondition(adaptive.wanMode && adaptive.maxQueueDepth == 2)
-        // Back-to-back burst frame at +1ms gets paced to 10ms (single) or 8ms (queued)
+        // Back-to-back burst frame at +1ms gets paced to <=5ms (single) or <=7.5ms (queued),
+        // while a jittered single frame arriving at +6ms submits immediately without missing VSync.
         let dSingle = adaptive.deadline(ptsUs: 1_016_666, now: t0 + 1_000_000, queuedCount: 0, wifiPacing: true)
-        precondition(dSingle == t0 + 9_999_600)
+        precondition(dSingle == t0 + 4_999_800)
+        precondition(adaptive.deadline(ptsUs: 1_016_666, now: t0 + 6_000_000, queuedCount: 0, wifiPacing: true) == nil)
         let dQueued = adaptive.deadline(ptsUs: 1_016_666, now: t0 + 1_000_000, queuedCount: 1, wifiPacing: true)
-        precondition(dQueued == t0 + 8_000_000)
+        precondition(dQueued == t0 + 7_499_700)
         // Hysteresis keeps WAN mode active at 8ms RTT, exits cleanly at 5ms / 0.8ms jitter
         adaptive.updateNetwork(rttMs: 8.0, jitterMs: 1.0)
         precondition(adaptive.wanMode)

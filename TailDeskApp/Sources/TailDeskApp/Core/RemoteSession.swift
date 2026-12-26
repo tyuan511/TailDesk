@@ -350,21 +350,25 @@ final class RemoteSession: Identifiable {
         let throttle = statsOverlayThrottle
         frameRelay.setOnPresentedTiming { [weak self] st in
             guard throttle.shouldPublish(nowNs: tailDeskUptimeNs()) else { return }
-            let enc = st.encodeDoneNs > st.displayNs ? Double(st.encodeDoneNs - st.displayNs) / 1e6 : 0
-            let dec = st.decodeDoneNs > st.rxLastNs ? Double(st.decodeDoneNs - st.rxLastNs) / 1e6 : 0
-            let ren = st.presentedNs > st.decodeDoneNs ? Double(st.presentedNs - st.decodeDoneNs) / 1e6 : 0
-            let e2e = st.presentedNs > st.displayNs ? Double(st.presentedNs - st.displayNs) / 1e6 : 0
-            let sample = LatencyBreakdownSample(
-                captureToEncodeMs: min(80, enc),
-                encodeToTxMs: 0.3,
-                networkMs: 0,
-                decodeMs: min(80, dec),
-                renderMs: min(80, ren),
-                totalE2EMs: min(250, e2e),
-                timestamp: Date().timeIntervalSince1970
-            )
+            let hasHostClock = st.displayNs > 0 && st.encodeDoneNs >= st.displayNs
+            let enc = hasHostClock ? Double(st.encodeDoneNs - st.displayNs) / 1e6 : 0
+            let txDrain = (st.rxFirstNs > 0 && st.rxLastNs >= st.rxFirstNs) ? Double(st.rxLastNs - st.rxFirstNs) / 1e6 : 0
+            let dec = (st.rxLastNs > 0 && st.decodeDoneNs >= st.rxLastNs) ? Double(st.decodeDoneNs - st.rxLastNs) / 1e6 : 0
+            let ren = (st.decodeDoneNs > 0 && st.presentedNs >= st.decodeDoneNs) ? Double(st.presentedNs - st.decodeDoneNs) / 1e6 : 0
+            let directE2E = (hasHostClock && st.presentedNs >= st.displayNs) ? Double(st.presentedNs - st.displayNs) / 1e6 : 0
             Task { @MainActor [weak self] in
-                self?.latestLatency = sample
+                guard let self else { return }
+                let oneWayNet = hasHostClock ? 0.0 : max(0.0, self.stats.rttMs * 0.5)
+                let estTotal = directE2E > 0 ? directE2E : (oneWayNet + txDrain + dec + ren)
+                self.latestLatency = LatencyBreakdownSample(
+                    captureToEncodeMs: min(80, enc),
+                    encodeToTxMs: min(40, txDrain > 0 ? txDrain : 0.3),
+                    networkMs: min(200, oneWayNet),
+                    decodeMs: min(80, dec),
+                    renderMs: min(80, ren),
+                    totalE2EMs: min(300, estTotal),
+                    timestamp: Date().timeIntervalSince1970
+                )
             }
         }
 
@@ -451,8 +455,17 @@ final class RemoteSession: Identifiable {
             }
 
             let tHttp0 = tailDeskUptimeNs()
+            let initQ = qualityConfig
+            let initHideCursor = localCursorEnabled
             let res = await Task.detached { [bridge] in
-                bridge.connectClient(host: host, port: port, pin: pin, forceTakeover: forceTakeover)
+                bridge.connectClient(
+                    host: host,
+                    port: port,
+                    pin: pin,
+                    forceTakeover: forceTakeover,
+                    initialQuality: initQ,
+                    hideRemoteCursor: initHideCursor
+                )
             }.value
             if ProcessInfo.processInfo.environment["TAILDESK_STAGE_TIMING"] == "1" {
                 let ms = Double(tailDeskUptimeNs() - tHttp0) / 1e6
@@ -467,8 +480,14 @@ final class RemoteSession: Identifiable {
             }
 
             switch res {
-            case .success(let viewOnly):
-                hostEnforcedViewOnly = viewOnly
+            case .success(let outcome):
+                hostEnforcedViewOnly = outcome.viewOnly
+                if !outcome.displays.isEmpty && remoteDisplays.isEmpty {
+                    remoteDisplays = outcome.displays
+                    if activeRemoteDisplayID == 0 || !outcome.displays.contains(where: { $0.id == activeRemoteDisplayID }) {
+                        activeRemoteDisplayID = outcome.displays.first(where: { $0.isPrimary })?.id ?? outcome.displays.first?.id ?? 0
+                    }
+                }
                 bridge.setQuality(qualityConfig)
                 onLog?(isReconnect
                     ? L10n.t("Reconnecting TailLink session to \(machine.name) via \(host)…", "正在通过 \(host) 重建与 \(machine.name) 的 TailLink 会话…")

@@ -278,6 +278,7 @@ final class MetalRemoteCanvasView: NSView {
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
     nonisolated(unsafe) private var textureCache: CVMetalTextureCache?
+    nonisolated(unsafe) private var textureCacheFlushCounter: UInt64 = 0
     nonisolated(unsafe) private var yuvPipeline: MTLRenderPipelineState?
     nonisolated(unsafe) private var bgraPipeline: MTLRenderPipelineState?
     nonisolated(unsafe) private var samplerState: MTLSamplerState?
@@ -517,9 +518,8 @@ final class MetalRemoteCanvasView: NSView {
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         metalLayer.framebufferOnly = true
         metalLayer.presentsWithTransaction = false
-        // Disable swapchain displaySync back-pressure (macOS WindowServer composites desktop windows tear-free);
-        // measured across 4 modes to deliver the lowest consistent presentation latency (~10-13ms @ 60Hz, ~5-7ms @ 120Hz)
-        // vs 52-61ms with CAMetalDisplayLink / displaySyncEnabled=true!
+        // Double-buffered swapchain with displaySyncEnabled=false delivers the lowest
+        // consistent presentation latency (~10-16ms @ 60Hz) without WindowServer 3-frame FIFO queuing.
         metalLayer.displaySyncEnabled = false
         metalLayer.maximumDrawableCount = 2
         metalLayer.allowsNextDrawableTimeout = true
@@ -717,7 +717,10 @@ final class MetalRemoteCanvasView: NSView {
             cmdBuf.addCompletedHandler { _ in
                 withExtendedLifetime(hold) {}
             }
-            CVMetalTextureCacheFlush(cache, 0)
+            textureCacheFlushCounter &+= 1
+            if textureCacheFlushCounter.isMultiple(of: 60) {
+                CVMetalTextureCacheFlush(cache, 0)
+            }
         } else if pixFmt == kCVPixelFormatType_32BGRA, let pipeline = bgraPipeline {
             var cvTex: CVMetalTexture?
             guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &cvTex) == kCVReturnSuccess,
@@ -736,7 +739,10 @@ final class MetalRemoteCanvasView: NSView {
             cmdBuf.addCompletedHandler { _ in
                 withExtendedLifetime(hold) {}
             }
-            CVMetalTextureCacheFlush(cache, 0)
+            textureCacheFlushCounter &+= 1
+            if textureCacheFlushCounter.isMultiple(of: 60) {
+                CVMetalTextureCacheFlush(cache, 0)
+            }
         } else {
             enc.endEncoding()
             return false

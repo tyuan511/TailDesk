@@ -730,6 +730,9 @@ final class TailLinkEngine: @unchecked Sendable {
     var onPairingResolved: ((String) -> Void)?
     var onTrustedPeersChanged: (() -> Void)?
     var onHostPeerConnected: ((String, String, Bool) -> Void)?
+    /// Optional initial client preferences carried inside `/taillink/connect` so the host
+    /// can start capture & HEVC encoding with the exact target format on Frame #1 (0 extra RTT).
+    var onHostInitialOptions: ((QualityConfig?, Bool?) -> Void)?
     /// Called on host when `hostAccessPolicyRaw == "ask_every_time"`. Reply with `"allow"`, `"view_only"`, or `"deny"`.
     var onSessionApprovalRequest: ((String, String, String, Bool, @escaping @Sendable (String) -> Void) -> Void)?
     /// Called on host if a pending approval request expires after 25s so UI can dismiss stale sheets.
@@ -1609,8 +1612,12 @@ final class TailLinkEngine: @unchecked Sendable {
         lock.lock()
         activePeerEdPub = req.clientEdPub
         activePeerName = resolvedPeerName
+        if let initQ = req.initialQuality {
+            quality = initQ
+        }
         lock.unlock()
 
+        onHostInitialOptions?(req.initialQuality, req.hideRemoteCursor)
         onHostPeerConnected?(resolvedPeerName, clientFP, sessionViewOnly)
         startSession(
             fd: fd,
@@ -1653,7 +1660,15 @@ final class TailLinkEngine: @unchecked Sendable {
 
     // MARK: - Client Lifecycle & Pairing A
 
-    func connectClient(host: String, port: UInt16, pin: String = "", encrypt: Bool? = nil, forceTakeover: Bool = false) -> Result<TailLinkConnectResponse, TailDeskError> {
+    func connectClient(
+        host: String,
+        port: UInt16,
+        pin: String = "",
+        encrypt: Bool? = nil,
+        forceTakeover: Bool = false,
+        initialQuality: QualityConfig? = nil,
+        hideRemoteCursor: Bool? = nil
+    ) -> Result<TailLinkConnectResponse, TailDeskError> {
         stopSession()
         lock.lock()
         role = "client"
@@ -1689,7 +1704,9 @@ final class TailLinkEngine: @unchecked Sendable {
             clientUDPPort: localUDPPort,
             encrypt: true,
             forceTakeover: forceTakeover,
-            maxPayload: clientHintMTU
+            maxPayload: clientHintMTU,
+            initialQuality: initialQuality,
+            hideRemoteCursor: hideRemoteCursor
         )
 
         switch TailLinkSignalingClient.connectWithEndpoint(host: host, port: port, request: req) {
@@ -1720,11 +1737,11 @@ final class TailLinkEngine: @unchecked Sendable {
                 return .failure(TailDeskError(message: L10n.t("Host identity signature verification failed (possible MITM)", "被控端身份签名校验失败（疑似中间人劫持）")))
             }
             // Verify host trust locally: NEVER trust the unauthenticated `resp.viaTailscale` wire flag!
+            // Check pinned trust store first to avoid spawning `tailscale status --json` (~170ms) on repeat connects.
             let isLoopback = (ep.peerIP == "127.0.0.1" || ep.peerIP == "::1")
-            let locallyVerifiedTailscale = !isLoopback && TailscalePeerVerifier.shared.verifyOwnTailscalePeer(peerIP: ep.peerIP, localIP: ep.localIP).verified
             if trustStore.isTrusted(pubKeyB64: resp.hostEdPub) {
                 trustStore.touch(pubKeyB64: resp.hostEdPub)
-            } else if locallyVerifiedTailscale {
+            } else if !isLoopback && TailscalePeerVerifier.shared.verifyOwnTailscalePeer(peerIP: ep.peerIP, localIP: ep.localIP).verified {
                 _ = trustStore.trust(name: resp.hostName.isEmpty ? host : resp.hostName, pubKeyB64: resp.hostEdPub, viaTailscale: true)
             } else if !(allowLoopback && isLoopback) {
                 Darwin.close(fd)
@@ -2489,8 +2506,13 @@ final class TailLinkEngine: @unchecked Sendable {
                     _ = kevent(kq, &addEv, 1, nil, 0, nil)
                     registeredFD = fd
                 }
-                // Sub-millisecond 0.4ms pacing precision via kqueue nanosecond timeout when pacer has queued work!
-                var ts = timespec(tv_sec: 0, tv_nsec: hasPacedWork ? 400_000 : 2_000_000)
+                // Adaptive kqueue timeout:
+                // - 0.4ms when pacer has queued shards (sub-ms pacing precision)
+                // - 2ms when reassembling incomplete video frames (fast NACK responsiveness)
+                // - 10ms when idle (5x fewer kernel wakeups; TX wakePipe & RX udpFD still wake instantly)
+                let hasIncompleteVideo = framePool.contains(where: { $0.inUse && !$0.completed })
+                let waitNs = hasPacedWork ? 400_000 : (hasIncompleteVideo ? 2_000_000 : 10_000_000)
+                var ts = timespec(tv_sec: 0, tv_nsec: waitNs)
                 let nev = kevent(kq, nil, 0, &kevs, 2, &ts)
                 if nev > 0 {
                     for i in 0..<Int(nev) {
@@ -2578,8 +2600,12 @@ final class TailLinkEngine: @unchecked Sendable {
                 drainPacer(fd: fd, cipher: ciph, mtu: mtu, aadHdr: aadHdr, txScratch: txScratch, now: now)
             }
 
-            // 5. Receiver-side delivery-rate + pre-FEC loss + OWD + inflight feedback (replay-safe AES-256-GCM, 50ms window)
-            if now &- lastFeedbackNs >= 50_000_000 {
+            // 5. Receiver-side delivery-rate + pre-FEC loss + OWD + inflight feedback (replay-safe AES-256-GCM).
+            // Keep 50ms window on LAN/Wi-Fi (avoids bursty delivery-rate overestimation); tighten to 25ms on WAN (>= 20ms RTT)
+            // while video is actively flowing to halve WAN inflight/ABR feedback tail latency (~0.9 KB/s extra).
+            let activeVideoRx = (rxFeedbackBytes > 0 || rxVideoUniquePkts > 0 || rxVideoMissingPkts > 0)
+            let feedbackIntervalNs: UInt64 = (activeVideoRx && smoothedRttMs >= 20.0) ? 25_000_000 : 50_000_000
+            if now &- lastFeedbackNs >= feedbackIntervalNs {
                 sendReceiverFeedback(fd: fd, cipher: ciph, aadHdr: aadHdr, txScratch: txScratch, now: now)
             }
 
@@ -3006,7 +3032,7 @@ final class TailLinkEngine: @unchecked Sendable {
         while pacerTokensBytes >= 0 {
             let hasRetx = pacerRetxHead < pacerRetxQ.count
             let inflight = txTotalBytesSession > txAckedBytesSession ? Int(txTotalBytesSession - txAckedBytesSession) : 0
-            let probeBlocked = keyProbe.map { now &- $0.startNs < 135_000_000 && txTotalBytesSession >= $0.byteLimit } ?? false
+            let probeBlocked = keyProbe.map { now &- $0.startNs < 85_000_000 && txTotalBytesSession >= $0.byteLimit } ?? false
             let cwndBlocked = probeBlocked || (inflightActive && inflight > maxInflightBytes)
             let hasVideo = !cwndBlocked && (pacerVideoHead < pacerVideoQ.count)
             let hasBulk = !cwndBlocked && (pacerBulkHead < pacerBulkQ.count)
@@ -4199,6 +4225,10 @@ final class TailLinkEngine: @unchecked Sendable {
                 st.rxLastNs = rxLastNs
                 stageTiming = st
                 payloadOff = 13 + FrameStageTimestamps.wireSize
+            } else {
+                // Zero-wire-cost receiver-local stage timing (tx_drain, decode, present_wait, presented_fps)
+                // so real cross-Mac sessions populate live HUD & benchmark metrics without TAILDESK_STAGE_TIMING.
+                stageTiming = FrameStageTimestamps(rxFirstNs: slot.firstPktUptimeNs, rxLastNs: rxLastNs)
             }
             let annexB = Data(bytes: plainBase.advanced(by: payloadOff), count: plainLen - payloadOff)
             let delta = UInt32(frameFlags >> 1)
@@ -4656,7 +4686,7 @@ final class TailLinkEngine: @unchecked Sendable {
         txScratch: UnsafeMutablePointer<UInt8>,
         now: UInt64
     ) {
-        let elapsedS = max(0.025, Double(now &- lastFeedbackNs) / 1e9)
+        let elapsedS = max(0.015, Double(now &- lastFeedbackNs) / 1e9)
         lastFeedbackNs = now
         let totalPkts = rxVideoUniquePkts + rxVideoMissingPkts
         guard rxFeedbackBytes > 0 || totalPkts > 0 else { return }

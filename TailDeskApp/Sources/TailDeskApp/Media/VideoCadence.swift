@@ -74,10 +74,12 @@ struct AdaptiveRenderPacing {
         guard let ptsUs, let lastPTS, ptsUs > lastPTS, now >= lastStart else { return nil }
         let delta = ptsUs - lastPTS
         guard delta <= 50_000 else { return nil }
-        // Pace across consecutive VSync ticks (max 10ms when single, tighten to 8ms when a second frame is queued).
+        // When only a single frame is pending, only pace true back-to-back post-stall bursts
+        // (< 5ms) so normal jittered arrivals (6-12ms) never get pushed past the next VSync.
+        // When a 2nd frame is queued behind it, pace cleanly across consecutive VSync ticks (<= 7.5ms).
         let spacing: UInt64 = queuedCount > 0
-            ? min(delta * 500, 8_000_000)
-            : min(delta * 600, 10_000_000)
+            ? min(delta * 450, 7_500_000)
+            : min(delta * 300, 5_000_000)
         guard now - lastStart < spacing else { return nil }
         return lastStart + spacing
     }

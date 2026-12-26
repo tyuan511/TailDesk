@@ -14,6 +14,8 @@ struct TailLinkConnectRequest: Codable, Sendable {
     var features: UInt32 = 0
     var forceTakeover: Bool = false
     var maxPayload: Int? = nil
+    var initialQuality: QualityConfig? = nil
+    var hideRemoteCursor: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case protoVersion = "proto_version"
@@ -28,6 +30,8 @@ struct TailLinkConnectRequest: Codable, Sendable {
         case features
         case forceTakeover = "force_takeover"
         case maxPayload = "max_payload"
+        case initialQuality = "initial_quality"
+        case hideRemoteCursor = "hide_remote_cursor"
     }
 
     init(
@@ -42,7 +46,9 @@ struct TailLinkConnectRequest: Codable, Sendable {
         encrypt: Bool = true,
         features: UInt32 = 0,
         forceTakeover: Bool = false,
-        maxPayload: Int? = nil
+        maxPayload: Int? = nil,
+        initialQuality: QualityConfig? = nil,
+        hideRemoteCursor: Bool? = nil
     ) {
         self.protoVersion = protoVersion
         self.clientID = clientID
@@ -56,6 +62,8 @@ struct TailLinkConnectRequest: Codable, Sendable {
         self.features = features
         self.forceTakeover = forceTakeover
         self.maxPayload = maxPayload
+        self.initialQuality = initialQuality
+        self.hideRemoteCursor = hideRemoteCursor
     }
 
     init(from decoder: Decoder) throws {
@@ -72,6 +80,8 @@ struct TailLinkConnectRequest: Codable, Sendable {
         features = try c.decodeIfPresent(UInt32.self, forKey: .features) ?? 0
         forceTakeover = try c.decodeIfPresent(Bool.self, forKey: .forceTakeover) ?? false
         maxPayload = try c.decodeIfPresent(Int.self, forKey: .maxPayload)
+        initialQuality = try c.decodeIfPresent(QualityConfig.self, forKey: .initialQuality)
+        hideRemoteCursor = try c.decodeIfPresent(Bool.self, forKey: .hideRemoteCursor)
     }
 }
 

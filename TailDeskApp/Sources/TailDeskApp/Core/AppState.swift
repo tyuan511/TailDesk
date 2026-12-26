@@ -265,7 +265,34 @@ final class AppState {
         }
     }
 
+    private final class PendingHostInitialOptions: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hasPending = false
+        private var quality: QualityConfig?
+        private var hideCursor: Bool?
+
+        func set(quality: QualityConfig?, hideCursor: Bool?) {
+            lock.lock()
+            self.hasPending = true
+            self.quality = quality
+            self.hideCursor = hideCursor
+            lock.unlock()
+        }
+
+        func take() -> (quality: QualityConfig?, hideCursor: Bool?)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard hasPending else { return nil }
+            let out = (quality, hideCursor)
+            hasPending = false
+            quality = nil
+            hideCursor = nil
+            return out
+        }
+    }
+
     private let hostGate = HostGateState()
+    private let pendingHostInitialOptions = PendingHostInitialOptions()
     private var isHostRoleActive = false {
         didSet { hostGate.set(hostActive: isHostRoleActive) }
     }
@@ -527,12 +554,14 @@ final class AppState {
             self?.releaseHostProtection()
         }
 
+        bridge.onHostInitialOptions = { [pendingHostInitialOptions] quality, hideCursor in
+            pendingHostInitialOptions.set(quality: quality, hideCursor: hideCursor)
+        }
+
         bridge.onHostPeerConnected = { [weak self] peerName, _, viewOnly in
             self?.hostGate.set(hostActive: true, viewOnly: viewOnly)
             Task { @MainActor in
                 guard let self else { return }
-                self.activeHostQuality = nil
-                self.bridge.setQuality(self.qualityConfig)
                 self.connectedHostPeerName = peerName
                 self.hostSessionViewOnly = viewOnly
                 self.hostConnectedAtEpoch = UInt64(Date().timeIntervalSince1970)
@@ -1544,6 +1573,13 @@ final class AppState {
         let previousCapture = captureTask
         previousCapture?.cancel()
         resetDynamicScale(endingSession: false)
+        if let initOpts = pendingHostInitialOptions.take() {
+            activeHostQuality = initOpts.quality
+            bridge.setQuality(initOpts.quality ?? qualityConfig)
+            if let hide = initOpts.hideCursor {
+                hostHideCursor = hide
+            }
+        }
         let cfg = effectiveHostQuality
         let hideCursor = hostHideCursor
         let gen = hostSessionGen

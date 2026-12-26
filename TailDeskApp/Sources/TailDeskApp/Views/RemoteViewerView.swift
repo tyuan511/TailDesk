@@ -9,12 +9,27 @@ struct RemoteViewerView: View {
     @State private var fullScreenBarVisible = false
     @State private var fullScreenBarPinned = false
     @State private var hideBarTask: Task<Void, Never>?
-    @State private var barHeight: CGFloat = 34
-    @State private var trafficLightClearance: CGFloat = 88
+    @State private var trafficLightMidY: CGFloat = 16
+    @State private var trafficLightClearance: CGFloat = 82
     @State private var hostedWindow: NSWindow?
     @State private var appliedInitialSize = false
     @State private var showFileBrowser = false
     @State private var confirmRestart = false
+    @Namespace private var toolbarGlassNS
+
+    private let titlePillHeight: CGFloat = 28
+
+    private var titleBarTopPadding: CGFloat {
+        max(4, trafficLightMidY - titlePillHeight / 2)
+    }
+
+    private var titleBarBottomPadding: CGFloat {
+        max(5, titleBarTopPadding)
+    }
+
+    private var titleBarTotalHeight: CGFloat {
+        titleBarTopPadding + titlePillHeight + titleBarBottomPadding
+    }
 
     var body: some View {
         let _ = AppLanguageObserver.shared.language
@@ -33,12 +48,9 @@ struct RemoteViewerView: View {
                 )
 
                 if isFullScreen && (fullScreenBarVisible || fullScreenBarPinned) {
-                    viewerTitleBar
-                        .clipShape(Capsule())
-                        .glassEffect(.regular, in: Capsule())
+                    viewerFullScreenBar
                         .padding(.horizontal, 18)
                         .padding(.top, 10)
-                        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
                         .onHover { inside in
                             handleFullScreenTopHover(inside)
                         }
@@ -52,35 +64,7 @@ struct RemoteViewerView: View {
                 }
 
                 if session.isReconnecting || (session.codecStatus.width == 0 && !session.remoteScreenLocked) {
-                    VStack {
-                        Spacer()
-                        VStack(spacing: 12) {
-                            ProgressView()
-                                .controlSize(.large)
-                            Text(session.isReconnecting
-                                ? L10n.t("Reconnecting to \(session.machine.name)…", "正在重新连接 \(session.machine.name)…")
-                                : L10n.t("Connecting to \(session.machine.name)…", "正在连接 \(session.machine.name)…"))
-                                .font(.headline)
-                            Text(session.sessionMessage)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 10) {
-                                if session.isReconnecting {
-                                    Button(L10n.t("Reconnect Now", "立即重试")) {
-                                        session.reconnectNow()
-                                    }
-                                    .buttonStyle(.glassProminent)
-                                }
-                                Button(session.isReconnecting ? L10n.t("Cancel Reconnect", "取消重连") : L10n.t("Cancel", "取消连接")) {
-                                    closeViewer()
-                                }
-                                .buttonStyle(.glass)
-                            }
-                        }
-                        .padding(24)
-                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        Spacer()
-                    }
+                    ViewerConnectingOverlay(session: session, onClose: closeViewer)
                 }
 
                 if session.showStatsOverlay {
@@ -116,10 +100,11 @@ struct RemoteViewerView: View {
                     VStack {
                         Text(toast)
                             .font(.caption.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
                             .glassEffect(.regular, in: Capsule())
-                            .padding(.top, isFullScreen && (fullScreenBarVisible || fullScreenBarPinned) ? 56 : 12)
+                            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                            .padding(.top, isFullScreen && (fullScreenBarVisible || fullScreenBarPinned) ? 58 : 14)
                         Spacer()
                     }
                     .allowsHitTesting(false)
@@ -136,6 +121,7 @@ struct RemoteViewerView: View {
                 hostedWindow = win
                 win.tabbingIdentifier = "TailDeskViewer"
                 win.tabbingMode = session.preferTabbedWindows ? .preferred : .disallowed
+                win.titlebarAppearsTransparent = true
                 syncTrafficLightMetrics(for: win)
                 applyInitialWindowSizeIfReady(for: win)
             }
@@ -239,7 +225,7 @@ struct RemoteViewerView: View {
                 contentH = contentW / aspect
             }
             let totalW = max(800.0, contentW.rounded())
-            let totalH = max(520.0, (contentH + Double(barHeight)).rounded())
+            let totalH = max(520.0, (contentH + Double(titleBarTotalHeight)).rounded())
             targetSize = CGSize(width: totalW, height: totalH)
             appliedInitialSize = true
         }
@@ -262,68 +248,120 @@ struct RemoteViewerView: View {
               let contentView = win.contentView else { return }
         let zoomFrame = zoomBtn.convert(zoomBtn.bounds, to: contentView)
         let closeFrame = closeBtn.convert(closeBtn.bounds, to: contentView)
-        let distFromTop = contentView.bounds.height - closeFrame.midY
-        if distFromTop > 8 && distFromTop < 40 {
-            barHeight = max(32, distFromTop * 2)
+        let distFromTop = contentView.isFlipped ? closeFrame.midY : (contentView.bounds.height - closeFrame.midY)
+        if distFromTop > 8 && distFromTop < 44 {
+            trafficLightMidY = distFromTop
         }
-        trafficLightClearance = max(84, zoomFrame.maxX + 18)
+        trafficLightClearance = max(78, zoomFrame.maxX + 12)
     }
 
     private var viewerTitleBar: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 14) {
+        ZStack(alignment: .top) {
+            TitleBarInteractionView()
+                .background(.bar)
+
+            GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
-                    StatusDot(active: session.sessionState == "connected", color: session.hostEnforcedViewOnly ? .orange : .green)
-                    Text(session.machine.name)
-                        .font(.callout.weight(.semibold))
-                        .lineLimit(1)
-                    if session.hostEnforcedViewOnly {
-                        Text(L10n.t("View-Only", "仅限观看"))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(.orange.opacity(0.16), in: Capsule())
-                    }
-                    if session.isRecording {
-                        HStack(spacing: 4) {
-                            Circle().fill(.red).frame(width: 6, height: 6)
-                            Text("REC")
-                                .font(.caption2.monospaced().weight(.bold))
-                                .foregroundStyle(.red)
-                        }
-                    }
-                }
-                .padding(.leading, isFullScreen ? 16 : trafficLightClearance)
+                    viewerIdentityCapsules
+                        .padding(.leading, trafficLightClearance)
+                        .allowsHitTesting(false)
 
-                ViewerTitleMetricsStrip(session: session)
+                    Spacer(minLength: 10)
+
+                    ViewerDisplayTabs(session: session)
+
+                    viewerActionCapsules
+                        .padding(.trailing, 10)
+                }
+                .padding(.top, titleBarTopPadding)
+                .padding(.bottom, titleBarBottomPadding)
             }
-            .allowsHitTesting(false)
+        }
+        .frame(height: titleBarTotalHeight)
+        .overlay(alignment: .bottom) {
+            Divider().opacity(0.18)
+        }
+    }
 
-            Spacer(minLength: 12)
+    private var viewerFullScreenBar: some View {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                viewerIdentityCapsules
+                Spacer(minLength: 10)
+                ViewerDisplayTabs(session: session)
+                viewerActionCapsules
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .shadow(color: .black.opacity(0.28), radius: 16, y: 6)
+        }
+    }
 
-            ViewerDisplayTabs(session: session)
-
-            HStack(spacing: 6) {
-                if session.isConnected && session.remoteScreenLocked && session.remoteLockPromptDismissed {
-                    Button {
-                        session.remoteLockPromptDismissed = false
-                    } label: {
-                        HStack(spacing: 4) {
-                            HugeIconView(.lock, size: 13)
-                            Text(L10n.t("Unlock", "解锁"))
-                                .font(.caption.weight(.semibold))
-                        }
+    @ViewBuilder
+    private var viewerIdentityCapsules: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                StatusDot(
+                    active: session.sessionState == "connected",
+                    color: session.hostEnforcedViewOnly ? .orange : .green
+                )
+                Text(session.machine.name)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                if session.hostEnforcedViewOnly {
+                    Text(L10n.t("View-Only", "仅限观看"))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.orange)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.orange.opacity(0.16), in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help(L10n.t("Show Remote Unlock Card", "显示远程锁屏解锁卡片"))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.orange.opacity(0.18), in: Capsule())
                 }
+                if session.isRecording {
+                    HStack(spacing: 4) {
+                        Circle().fill(.red).frame(width: 6, height: 6)
+                        Text("REC")
+                            .font(.caption2.monospaced().weight(.bold))
+                            .foregroundStyle(.red)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.red.opacity(0.16), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 28)
+            .glassEffect(.regular, in: Capsule())
+            .glassEffectID("identity", in: toolbarGlassNS)
 
+            ViewerTitleMetricsStrip(session: session, namespace: toolbarGlassNS)
+        }
+    }
+
+    @ViewBuilder
+    private var viewerActionCapsules: some View {
+        HStack(spacing: 8) {
+            if session.isConnected && session.remoteScreenLocked && session.remoteLockPromptDismissed {
+                Button {
+                    session.remoteLockPromptDismissed = false
+                } label: {
+                    HStack(spacing: 4) {
+                        HugeIconView(.lock, size: 13)
+                        Text(L10n.t("Unlock", "解锁"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.tint(.orange.opacity(0.28)).interactive(), in: Capsule())
+                .glassEffectID("unlock", in: toolbarGlassNS)
+                .help(L10n.t("Show Remote Unlock Card", "显示远程锁屏解锁卡片"))
+            }
+
+            HStack(spacing: 2) {
                 Button {
                     session.toggleAudio()
                 } label: {
@@ -345,35 +383,114 @@ struct RemoteViewerView: View {
                     showFileBrowser: $showFileBrowser,
                     confirmRestart: $confirmRestart
                 )
-
-                Divider()
-                    .frame(height: 14)
-                    .opacity(0.35)
-                    .padding(.horizontal, 2)
-
-                Button {
-                    closeViewer()
-                } label: {
-                    Text(L10n.t("Disconnect", "断开"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(.red.opacity(0.88), in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(L10n.t("Disconnect", "断开连接"))
             }
-            .padding(.trailing, 12)
+            .padding(.horizontal, 3)
+            .frame(height: 28)
+            .glassEffect(.regular.interactive(), in: Capsule())
+            .glassEffectID("controls", in: toolbarGlassNS)
+
+            Button {
+                closeViewer()
+            } label: {
+                Text(L10n.t("Disconnect", "断开"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.tint(.red.opacity(0.82)).interactive(), in: Capsule())
+            .glassEffectID("disconnect", in: toolbarGlassNS)
+            .help(L10n.t("Disconnect", "断开连接"))
         }
-        .frame(height: barHeight)
-        .background {
-            TitleBarInteractionView()
-                .background(.bar)
-        }
-        .overlay(alignment: .bottom) {
-            Divider().opacity(0.25)
+    }
+}
+
+/// Floating Liquid Glass connection / reconnection card matching the remote unlock card language.
+private struct ViewerConnectingOverlay: View {
+    @Bindable var session: RemoteSession
+    var onClose: () -> Void
+
+    var body: some View {
+        let _ = AppLanguageObserver.shared.language
+        VStack {
+            Spacer()
+            VStack(spacing: 16) {
+                VStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.primary.opacity(0.11),
+                                        Color.primary.opacity(0.05),
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    .frame(width: 44, height: 44)
+
+                    VStack(spacing: 4) {
+                        Text(session.isReconnecting
+                            ? L10n.t("Reconnecting to \(session.machine.name)…", "正在重新连接 \(session.machine.name)…")
+                            : L10n.t("Connecting to \(session.machine.name)…", "正在连接 \(session.machine.name)…"))
+                            .font(.system(size: 15, weight: .semibold))
+                            .lineLimit(1)
+
+                        Text(session.sessionMessage)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    if session.isReconnecting {
+                        Button {
+                            session.reconnectNow()
+                        } label: {
+                            Text(L10n.t("Reconnect Now", "立即重试"))
+                                .font(.system(size: 13, weight: .medium))
+                                .frame(maxWidth: .infinity, minHeight: 20)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                    }
+                    Button {
+                        onClose()
+                    } label: {
+                        Text(session.isReconnecting ? L10n.t("Cancel Reconnect", "取消重连") : L10n.t("Cancel", "取消连接"))
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(maxWidth: .infinity, minHeight: 20)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 20)
+            .frame(width: 332)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.24), radius: 22, y: 10)
+            Spacer()
         }
     }
 }
@@ -664,18 +781,25 @@ private struct ViewerRemoteUnlockOverlay: View {
 private struct ViewerTitleBarIcon: View {
     let icon: HugeIcon
     var active: Bool = true
+    @State private var hovered = false
 
     var body: some View {
-        HugeIconView(icon, size: 16)
+        HugeIconView(icon, size: 15)
             .foregroundStyle(active ? Color.primary : Color.secondary)
             .frame(width: 28, height: 24)
-            .contentShape(Rectangle())
+            .background(
+                Capsule()
+                    .fill(Color.primary.opacity(hovered ? 0.11 : 0.0))
+            )
+            .contentShape(Capsule())
+            .onHover { hovered = $0 }
     }
 }
 
 /// Quick multi-display switcher tabs shown in the viewer titlebar whenever the host has 2+ displays.
 private struct ViewerDisplayTabs: View {
     let session: RemoteSession
+    @Namespace private var activeTabNS
 
     var body: some View {
         let displays = session.remoteDisplays
@@ -700,13 +824,20 @@ private struct ViewerDisplayTabs: View {
                                     .frame(maxWidth: 96, alignment: .leading)
                             }
                         }
-                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 24)
-                        .background(
-                            isSelected ? Color.primary.opacity(0.14) : Color.clear,
-                            in: Capsule()
-                        )
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.68))
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.14))
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                                    )
+                                    .matchedGeometryEffect(id: "activeDisplayTab", in: activeTabNS)
+                            }
+                        }
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -717,11 +848,9 @@ private struct ViewerDisplayTabs: View {
                 }
             }
             .padding(2)
-            .background(Color.primary.opacity(0.06), in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-            )
+            .frame(height: 28)
+            .glassEffect(.regular.interactive(), in: Capsule())
+            .animation(.snappy(duration: 0.22), value: session.activeRemoteDisplayID)
             .fixedSize(horizontal: true, vertical: false)
         }
     }
@@ -730,15 +859,12 @@ private struct ViewerDisplayTabs: View {
 /// Isolated from `RemoteViewerView` so 500ms stats / FPS ticks never invalidate toolbar `Menu` submenus.
 private struct ViewerTitleMetricsStrip: View {
     let session: RemoteSession
+    let namespace: Namespace.ID
 
     var body: some View {
         if session.showHUD && session.codecStatus.width > 0 {
-            Divider()
-                .frame(height: 12)
-                .opacity(0.35)
-
-            HStack(spacing: 14) {
-                metricItem(L10n.t("Decoded FPS", "解码帧率"), "\(Int(session.renderFps.rounded())) FPS")
+            HStack(spacing: 11) {
+                metricItem(L10n.t("FPS", "帧率"), "\(Int(session.renderFps.rounded()))")
                 metricItem(L10n.t("RES", "分辨率"), "\(session.codecStatus.width)×\(session.codecStatus.height)")
                 metricItem(L10n.t("RATE", "码率"), String(format: "%.1fM", session.stats.rxMbps > 0 ? session.stats.rxMbps : session.stats.targetBitrateMbps))
                 metricItem(L10n.t("RTT", "延迟"), session.stats.rttMs > 0 && session.stats.rttMs < 1.0 ? "<1ms" : String(format: "%.0fms", session.stats.rttMs))
@@ -747,17 +873,21 @@ private struct ViewerTitleMetricsStrip: View {
                         .foregroundStyle(.orange)
                 }
             }
+            .padding(.horizontal, 11)
+            .frame(height: 28)
+            .glassEffect(.regular, in: Capsule())
+            .glassEffectID("metrics", in: namespace)
         }
     }
 
     private func metricItem(_ label: String, _ value: String) -> some View {
         HStack(spacing: 4) {
             Text(label)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-            Text(value)
-                .font(.caption.monospacedDigit().weight(.medium))
+                .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.primary)
         }
         .fixedSize()
     }
@@ -831,13 +961,16 @@ private struct ViewerZoomPill: View {
                         session.zoomScale = 1.0
                     }
                     .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
                     .controlSize(.mini)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .glassEffect(.regular, in: Capsule())
+                .shadow(color: .black.opacity(0.22), radius: 12, y: 5)
                 .padding(.bottom, 14)
             }
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
     }
 }

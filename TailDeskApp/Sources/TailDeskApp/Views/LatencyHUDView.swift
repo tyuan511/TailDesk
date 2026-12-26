@@ -76,10 +76,15 @@ struct LatencyHUDView: View {
                 SparklineBar(values: session.rttHistory, color: .cyan, label: L10n.t("RTT Trend", "延迟曲线"))
             }
         }
-        .padding(12)
-        .frame(width: 340)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .shadow(color: .black.opacity(0.28), radius: 12, y: 6)
+        .padding(14)
+        .frame(width: 344)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.24), radius: 16, y: 6)
     }
 
     private func hudStat(_ label: String, _ value: String) -> some View {

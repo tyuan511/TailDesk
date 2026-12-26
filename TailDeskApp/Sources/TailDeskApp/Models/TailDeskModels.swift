@@ -498,10 +498,47 @@ struct FileTransferItem: Identifiable, Sendable {
     var sourcePath: String? = nil
     var filePeer: String? = nil
     var confirmedResumeOffset: UInt64 = 0
+    var createdAt: Date = Date()
 
     var progress: Double {
         guard totalBytes > 0 else { return completed ? 1.0 : 0.0 }
         return min(1.0, Double(transferredBytes) / Double(totalBytes))
+    }
+
+    var isSucceeded: Bool {
+        completed && error == nil
+    }
+
+    var isFailed: Bool {
+        completed && error != nil
+    }
+
+    var isActive: Bool {
+        !completed
+    }
+
+    /// Local filesystem path for either a received file (`savedPath`) or a sent file (`sourcePath`).
+    var localFilePath: String? {
+        if direction == "receive", let saved = savedPath, !saved.isEmpty {
+            return saved
+        }
+        if let src = sourcePath, !src.isEmpty {
+            return src
+        }
+        return savedPath
+    }
+
+    var localFileExists: Bool {
+        guard let path = localFilePath else { return false }
+        return FileManager.default.fileExists(atPath: path)
+    }
+
+    var estimatedRemainingSeconds: Double? {
+        guard !completed, totalBytes > transferredBytes, speedMbps > 0.05 else { return nil }
+        let remainingBytes = Double(totalBytes - transferredBytes)
+        let bytesPerSec = (speedMbps * 1_000_000.0) / 8.0
+        guard bytesPerSec > 1 else { return nil }
+        return remainingBytes / bytesPerSec
     }
 }
 

@@ -9,7 +9,7 @@ struct UpdateTests {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         let ordered = ["0.0.1-alpha.1", "0.0.1-alpha.2", "0.0.1-alpha.10", "0.0.1-beta.1",
                        "0.0.1-rc.1", "0.0.1", "0.0.2-alpha.1", "0.0.10", "1.0.0"]
         let versions = ordered.compactMap(ReleaseVersion.init)
@@ -52,9 +52,11 @@ struct UpdateTests {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let updater = SoftwareUpdater(defaults: defaults)
-        precondition(updater.source == .github && updater.includePreviews && updater.automaticChecks && !updater.installOnQuit)
+        precondition(updater.activeSource == nil && updater.includePreviews && updater.automaticChecks && !updater.installOnQuit)
+        precondition(UpdateSource.allCases == [.github, .ghProxy, .ghproxyNet])
+        precondition(UpdateSource(rawValue: "ghfast.top") == nil)
+        precondition(UpdateSource.ordered(preferring: .ghProxy) == [.ghProxy, .github, .ghproxyNet])
         for source in UpdateSource.allCases {
-            updater.source = source
             let zip = source.archiveURL(versions[0])
             for url in [source.feedURL, zip] {
                 precondition(source.allows(url))
@@ -63,14 +65,78 @@ struct UpdateTests {
             }
             precondition(!source.allows(URL(string: "http://\(source.rawValue)/")!))
             precondition(!source.allows(URL(string: "https://\(source.rawValue).example.com/")!))
-            precondition(SoftwareUpdater(defaults: defaults).source == source)
         }
         updater.installOnQuit = true
         updater.automaticChecks = false
         updater.includePreviews = false
         let reloaded = SoftwareUpdater(defaults: defaults)
         precondition(!reloaded.installOnQuit && !reloaded.automaticChecks && !reloaded.includePreviews)
-        print("PASS: three isolated update routes, redirect policy, preference persistence")
+        print("PASS: three update routes, redirect policy, preference persistence")
+
+        let validFeed = try JSONSerialization.data(withJSONObject: [stable, alpha])
+        // Auto-race skips 503 and tampered feeds and picks the healthy source.
+        let raced = try await UpdateChecker.check(current: "0.0.1-alpha.2", includePreviews: true, publicKey: key) { source in
+            switch source {
+            case .github: throw UpdateFailure.http(503)
+            case .ghProxy: return Data("not-a-signed-feed".utf8)
+            case .ghproxyNet: return validFeed
+            }
+        }
+        precondition(raced.source == .ghproxyNet && raced.update?.version.text == "0.0.1")
+
+        // Auto-race picks the fastest healthy source without waiting for a stalled source.
+        let t0 = Date()
+        let fastest = try await UpdateChecker.check(current: "0.0.1-alpha.2", includePreviews: true, publicKey: key) { source in
+            switch source {
+            case .github:
+                try await Task.sleep(for: .seconds(5))
+                return validFeed
+            case .ghProxy:
+                return validFeed
+            case .ghproxyNet:
+                try await Task.sleep(for: .seconds(5))
+                return validFeed
+            }
+        }
+        precondition(fastest.source == .ghProxy && Date().timeIntervalSince(t0) < 1.5)
+
+        // All sources failing surfaces the failure.
+        do {
+            _ = try await UpdateChecker.check(current: "0.0.1-alpha.2", includePreviews: true, publicKey: key) { _ in
+                throw UpdateFailure.http(503)
+            }
+            fatalError("Expected failure when every source fails")
+        } catch UpdateFailure.http(503) {}
+
+        // Download tries preferredSource first, falls back across 503 and corrupted data, and resets progress.
+        final class DownloadTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var tried: [UpdateSource] = []
+            var progressEvents: [Double] = []
+            func recordSource(_ s: UpdateSource) { lock.withLock { tried.append(s) } }
+            func recordProgress(_ p: Double) { lock.withLock { progressEvents.append(p) } }
+        }
+        let tracker = DownloadTracker()
+        let downloaded = try await UpdateChecker.download(raced.update!, preferredSource: .ghProxy, progress: {
+            tracker.recordProgress($0)
+        }) { source, report in
+            tracker.recordSource(source)
+            switch source {
+            case .ghProxy:
+                report(0.4)
+                throw UpdateFailure.http(503)
+            case .github:
+                report(0.7)
+                return Data("corrupt".utf8)
+            case .ghproxyNet:
+                report(0.5)
+                return sample
+            }
+        }
+        precondition(downloaded.source == .ghproxyNet && downloaded.data == sample)
+        precondition(tracker.tried == [.ghProxy, .github, .ghproxyNet])
+        precondition(tracker.progressEvents == [0.4, 0.0, 0.7, 0.0, 0.5])
+        print("PASS: automatic source race, failover on 503/corruption, download fallback")
 
         let fm = FileManager.default
         let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)

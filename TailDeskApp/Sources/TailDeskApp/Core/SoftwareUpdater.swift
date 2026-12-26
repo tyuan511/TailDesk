@@ -6,6 +6,7 @@ final class SoftwareUpdater {
     enum Phase { case idle, checking, current, available, downloading, verifying, ready, installing, failed }
     private(set) var phase: Phase = .idle
     private(set) var release: AppUpdateInfo?
+    private(set) var activeSource: UpdateSource?
     private(set) var progress = 0.0
     private(set) var error: String?
     private(set) var lastCheck: Date?
@@ -16,13 +17,6 @@ final class SoftwareUpdater {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var running = false
 
-    var source: UpdateSource {
-        didSet {
-            guard source != oldValue else { return }
-            defaults.set(source.rawValue, forKey: "updates.source")
-            resetSelection()
-        }
-    }
     var includePreviews: Bool {
         didSet {
             guard includePreviews != oldValue else { return }
@@ -48,7 +42,6 @@ final class SoftwareUpdater {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        source = UpdateSource(rawValue: defaults.string(forKey: "updates.source") ?? "") ?? .github
         includePreviews = defaults.object(forKey: "updates.preview") as? Bool ?? HostEnvironment.appVersion.contains("-")
         let enabled = defaults.object(forKey: "updates.check") as? Bool ?? true
         automaticChecks = enabled
@@ -91,6 +84,7 @@ final class SoftwareUpdater {
         prepared?.discard()
         prepared = nil
         release = nil
+        activeSource = nil
         lastCheck = nil
         defaults.removeObject(forKey: "updates.lastCheck")
         phase = .idle
@@ -111,16 +105,17 @@ final class SoftwareUpdater {
         cancel()
         phase = .checking
         release = nil
-        let token = generation, route = source, previews = includePreviews
+        let token = generation, previews = includePreviews
         operation = Task { [weak self] in
             do {
-                let result = try await UpdateChecker.check(source: route, current: HostEnvironment.appVersion, includePreviews: previews)
+                let result = try await UpdateChecker.check(current: HostEnvironment.appVersion, includePreviews: previews)
                 guard let self, self.generation == token else { return }
-                self.release = result
+                self.activeSource = result.source
+                self.release = result.update
                 self.lastCheck = Date()
                 self.defaults.set(self.lastCheck, forKey: "updates.lastCheck")
-                self.phase = result == nil ? .current : .available
-                if result != nil && self.installOnQuit { self.download() }
+                self.phase = result.update == nil ? .current : .available
+                if result.update != nil && self.installOnQuit { self.download() }
             } catch {
                 self?.fail(error, token: token)
             }
@@ -137,21 +132,22 @@ final class SoftwareUpdater {
         guard !busy, prepared == nil, let item = release else { return }
         cancel()
         phase = .downloading
-        let token = generation, route = source
+        let token = generation, preferred = activeSource
         operation = Task { [weak self] in
             do {
-                let archive = try await UpdateChecker.download(item, source: route) { [weak self] fraction in
+                let result = try await UpdateChecker.download(item, preferredSource: preferred) { [weak self] fraction in
                     Task { @MainActor in
                         guard let self, self.generation == token, self.phase == .downloading else { return }
-                        self.progress = max(self.progress, fraction)
+                        self.progress = fraction
                     }
                 }
                 guard let self, self.generation == token else { return }
+                self.activeSource = result.source
                 self.progress = 1
                 self.phase = .verifying
                 let target = Bundle.main.bundleURL
                 let update = try await Task.detached(priority: .utility) {
-                    try UpdateInstaller.stage(archive, item: item, destination: target)
+                    try UpdateInstaller.stage(result.data, item: item, destination: target)
                 }.value
                 guard self.generation == token else { update.discard(); return }
                 self.prepared = update

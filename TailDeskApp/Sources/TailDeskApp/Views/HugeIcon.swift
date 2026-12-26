@@ -126,13 +126,75 @@ enum HugeIcon: String, CaseIterable, Sendable {
         case .camera: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><g fill=\"none\" stroke=\"#000000\" stroke-linecap=\"round\" stroke-width=\"1.5\"><path stroke-linejoin=\"round\" d=\"M12.697 3.5h-1.394c-.715 0-1.072 0-1.392.112a2 2 0 0 0-.545.292c-.271.204-.47.501-.866 1.096c-.203.305-.502.753-.621.879a2 2 0 0 1-1.106.591c-.17.03-.353.03-.72.03c-.98 0-1.47 0-1.87.113a3 3 0 0 0-2.07 2.07C2 9.083 2 9.573 2 10.553V14.5c0 2.828 0 4.243.879 5.121S5.172 20.5 8 20.5h8c2.829 0 4.243 0 5.122-.879C22 18.743 22 17.328 22 14.5v-3.946c0-.98 0-1.47-.113-1.871a3 3 0 0 0-2.07-2.07c-.4-.113-.89-.113-1.87-.113c-.366 0-.55 0-.72-.03a2 2 0 0 1-1.105-.591c-.12-.126-.419-.574-.622-.879c-.396-.595-.594-.892-.865-1.096a2 2 0 0 0-.545-.292c-.32-.112-.678-.112-1.393-.112\"/><path stroke-linejoin=\"round\" d=\"M16 13a4 4 0 1 1-8 0a4 4 0 0 1 8 0\"/><path d=\"M19.125 9.5H19m.25 0a.25.25 0 1 1-.5 0a.25.25 0 0 1 .5 0Z\"/></g></svg>"
         case .record: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><circle cx=\"12\" cy=\"12\" r=\"8\" fill=\"none\" stroke=\"#000000\" stroke-linejoin=\"round\" stroke-width=\"1.5\"/></svg>"
         case .stopCircle: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><g fill=\"none\" stroke=\"#000000\" stroke-width=\"1.5\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><path stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M9.389 15.163c.504.337 1.207.337 2.611.337s2.107 0 2.611-.337c.218-.146.406-.334.552-.552c.337-.504.337-1.207.337-2.611s0-2.107-.337-2.611a2 2 0 0 0-.552-.552C14.107 8.5 13.404 8.5 12 8.5s-2.107 0-2.611.337a2 2 0 0 0-.552.552C8.5 9.893 8.5 10.596 8.5 12s0 2.107.337 2.611a2 2 0 0 0 .552.552\"/></g></svg>"
-        case .remoteWindows: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"128 128 768 768\" fill=\"none\"><path fill=\"#000000\" d=\"M198 213 H655 A70 70 0 0 1 725 283 V327 H665 V283 A10 10 0 0 0 655 273 H198 A10 10 0 0 0 188 283 V591 A10 10 0 0 0 198 601 H263 V661 H198 A70 70 0 0 1 128 591 V283 A70 70 0 0 1 198 213 Z\"/><path fill=\"#000000\" d=\"M363 363 H832 A64 64 0 0 1 896 427 V747 A64 64 0 0 1 832 811 H363 A64 64 0 0 1 299 747 V427 A64 64 0 0 1 363 363 Z\"/></svg>"
+        case .remoteWindows: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><path fill=\"#000000\" d=\"M6.2 3.6H20.1Q21.3 3.6 21.1 5.0L19.6 8.9Q19.1 10.2 17.6 10.2H14.5C11.4 10.2 9.5 12.1 9.2 14.9V10.2H3.9Q2.7 10.2 2.9 8.8L4.4 4.9Q4.9 3.6 6.2 3.6ZM14.8 11.7V17.8Q14.8 19.1 13.5 19.6L10.6 20.6Q9.2 21.0 9.2 19.5V17.3C9.5 14.1 11.9 11.9 14.8 11.7Z\"/></svg>"
         }
     }
 
     /// Returns a cached template NSImage rendered at the given point size.
     func nsImage(size: CGFloat = 16) -> NSImage {
         HugeIconCache.shared.image(for: self, svg: svgString, size: size)
+    }
+
+    /// Monochrome template menu bar glyph matching the sculpted ribbon-T app icon (M1):
+    /// sweeping slanted upper ribbon + sculpted stem separated by a crisp curved fold crease.
+    static func menuBarBrandImage(size: CGFloat = 17) -> NSImage {
+        let img = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+
+            let sx = rect.width / 24.0
+            let sy = rect.height / 24.0
+            ctx.saveGState()
+            ctx.translateBy(x: rect.minX, y: rect.minY)
+            ctx.scaleBy(x: sx, y: sy)
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+
+            // Upper sweeping slanted ribbon + downward fold arch
+            let upper = CGMutablePath()
+            upper.move(to: CGPoint(x: 6.2, y: 3.6))
+            upper.addLine(to: CGPoint(x: 20.1, y: 3.6))
+            upper.addQuadCurve(to: CGPoint(x: 21.1, y: 5.0), control: CGPoint(x: 21.3, y: 3.6))
+            upper.addLine(to: CGPoint(x: 19.6, y: 8.9))
+            upper.addQuadCurve(to: CGPoint(x: 17.6, y: 10.2), control: CGPoint(x: 19.1, y: 10.2))
+            upper.addLine(to: CGPoint(x: 14.5, y: 10.2))
+            upper.addCurve(
+                to: CGPoint(x: 9.2, y: 14.9),
+                control1: CGPoint(x: 11.4, y: 10.2),
+                control2: CGPoint(x: 9.5, y: 12.1)
+            )
+            upper.addLine(to: CGPoint(x: 9.2, y: 10.2))
+            upper.addLine(to: CGPoint(x: 3.9, y: 10.2))
+            upper.addQuadCurve(to: CGPoint(x: 2.9, y: 8.8), control: CGPoint(x: 2.7, y: 10.2))
+            upper.addLine(to: CGPoint(x: 4.4, y: 4.9))
+            upper.addQuadCurve(to: CGPoint(x: 6.2, y: 3.6), control: CGPoint(x: 4.9, y: 3.6))
+            upper.closeSubpath()
+
+            // Lower sculpted stem separated by a crisp sweeping ribbon crease
+            let lower = CGMutablePath()
+            lower.move(to: CGPoint(x: 14.8, y: 11.7))
+            lower.addLine(to: CGPoint(x: 14.8, y: 17.8))
+            lower.addQuadCurve(to: CGPoint(x: 13.5, y: 19.6), control: CGPoint(x: 14.8, y: 19.1))
+            lower.addLine(to: CGPoint(x: 10.6, y: 20.6))
+            lower.addQuadCurve(to: CGPoint(x: 9.2, y: 19.5), control: CGPoint(x: 9.2, y: 21.0))
+            lower.addLine(to: CGPoint(x: 9.2, y: 17.3))
+            lower.addCurve(
+                to: CGPoint(x: 14.8, y: 11.7),
+                control1: CGPoint(x: 9.5, y: 14.1),
+                control2: CGPoint(x: 11.9, y: 11.9)
+            )
+            lower.closeSubpath()
+
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.addPath(upper)
+            ctx.fillPath()
+            ctx.addPath(lower)
+            ctx.fillPath()
+
+            ctx.restoreGState()
+            return true
+        }
+        img.isTemplate = true
+        return img
     }
 }
 

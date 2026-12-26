@@ -7,6 +7,7 @@ struct CollaborationDrawerView: View {
     @Bindable var session: RemoteSession
     @State private var selectedTab: Int = 0 // 0 = Chat, 1 = Clipboard History
     @State private var draftMessage: String = ""
+    @State private var hoverClose = false
     var onClose: () -> Void
 
     var body: some View {
@@ -21,14 +22,22 @@ struct CollaborationDrawerView: View {
                 .labelsHidden()
 
                 Button(action: onClose) {
-                    HugeIconView(.cancel, size: 13)
+                    HugeIconView(.cancel, size: 11)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(Color.primary.opacity(hoverClose ? 0.10 : 0.0))
+                        )
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .onHover { hoverClose = $0 }
+                .help(L10n.t("Close", "关闭"))
             }
             .padding(12)
 
-            Divider().opacity(0.25)
+            Divider().opacity(0.18)
 
             if selectedTab == 0 {
                 chatBody
@@ -36,9 +45,14 @@ struct CollaborationDrawerView: View {
                 clipboardBody
             }
         }
-        .frame(width: 310, height: 390)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.3), radius: 14, y: 6)
+        .frame(width: 316, height: 396)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.26), radius: 18, y: 8)
     }
 
     private var chatBody: some View {
@@ -91,14 +105,27 @@ struct CollaborationDrawerView: View {
                 }
             }
 
-            Divider().opacity(0.25)
+            Divider().opacity(0.18)
 
             HStack(spacing: 8) {
                 TextField(L10n.t("Type message…", "输入消息…"), text: $draftMessage)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(Color.primary.opacity(0.07))
+                    )
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
                     .onSubmit(sendDraft)
                 Button(L10n.t("Send", "发送"), action: sendDraft)
                     .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
                     .controlSize(.small)
                     .disabled(draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

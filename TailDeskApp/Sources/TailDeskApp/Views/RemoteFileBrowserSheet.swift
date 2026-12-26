@@ -83,7 +83,16 @@ struct RemoteFileBrowserSheet: View {
                 Spacer()
 
                 TextField(L10n.t("Filter…", "筛选…"), text: $searchText)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .font(.caption)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
                     .frame(width: 150)
 
                 Button {
@@ -187,9 +196,11 @@ struct RemoteFileBrowserSheet: View {
                     }
                 }
                 .listStyle(.inset)
+                .scrollContentBackground(.hidden)
             }
         }
         .frame(width: 680, height: 480)
+        .containerBackground(.thinMaterial, for: .window)
         .overlay(alignment: .bottom) {
             if let toast = session.transientToast {
                 Text(toast)

@@ -127,7 +127,7 @@ final class MetalSharedResources: @unchecked Sendable {
             texture2d<float> tex [[texture(0)]],
             sampler samp [[sampler(0)]]
         ) {
-            return tex.sample(samp, in.uv);
+            return float4(tex.sample(samp, in.uv).rgb, 1.0);
         }
         """
         var yuv: MTLRenderPipelineState?

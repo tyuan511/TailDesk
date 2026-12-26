@@ -97,12 +97,13 @@ struct TailDeskApp: App {
     }
 }
 
-/// Menu bar glyph: template image so macOS tints it (white on dark menu bars, black on light).
+/// Menu bar glyph: monochrome 1:1 template circle with hollow cutout cursor matching the app icon.
 private struct TailDeskMenuBarLabel: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        HugeIconView(.remoteWindows, size: 17)
+        Image(nsImage: HugeIcon.menuBarBrandImage(size: 17))
+            .renderingMode(.template)
             .onReceive(NotificationCenter.default.publisher(for: .tailDeskOpenMainWindow)) { _ in
                 NSApp.activate(ignoringOtherApps: true)
                 openWindow(id: "main")

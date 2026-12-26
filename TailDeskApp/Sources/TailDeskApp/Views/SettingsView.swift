@@ -782,8 +782,8 @@ private struct UpdateSettings: View {
     private var status: String {
         switch updater.phase {
         case .idle: return L10n.t("Check for a newer version of TailDesk.", "检查是否有可用的新版本。")
-        case .checking: return L10n.t("Checking \(updater.source.title)…", "正在通过 \(updater.source.title) 检查…")
-        case .current: return L10n.t("No newer version on this source.", "当前更新源没有更新的版本。")
+        case .checking: return L10n.t("Checking for updates…", "正在检查更新…")
+        case .current: return L10n.t("TailDesk is up to date.", "当前已是最新版本。")
         case .available: return L10n.t("A newer version is available.", "发现新版本。")
         case .downloading: return L10n.t("Downloading…", "正在下载…")
         case .verifying: return L10n.t("Verifying signature and notarization…", "正在验证签名与公证…")
@@ -843,15 +843,6 @@ private struct UpdateSettings: View {
                     }
                 }
                 .padding(.horizontal, 16).padding(.bottom, 12)
-            }
-            SettingsDivider()
-            SettingsRow(title: L10n.t("Update Source", "更新源"),
-                        subtitle: L10n.t("Checks and downloads use only this source. No automatic fallback.", "检查、更新说明与下载仅使用所选来源，不自动切换。")) {
-                Picker(L10n.t("Update Source", "更新源"), selection: $updater.source) {
-                    ForEach(UpdateSource.allCases, id: \.self) { source in
-                        Text(source.title).tag(source)
-                    }
-                }.labelsHidden().frame(width: 164)
             }
             SettingsDivider()
             SettingsToggleRow(title: L10n.t("Include Pre-releases", "接收测试版更新"),

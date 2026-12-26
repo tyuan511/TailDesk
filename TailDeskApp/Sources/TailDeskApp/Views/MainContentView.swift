@@ -24,7 +24,7 @@ struct MainContentView: View {
                         case .devices:
                             devicesSection
                         case .files:
-                            filesSection
+                            TransfersView(state: state)
                         case .settings:
                             SettingsView(state: state)
                         }
@@ -69,6 +69,24 @@ struct MainContentView: View {
                             HugeLabel(L10n.t("Add", "添加"), icon: .plus, size: 15)
                         }
                         .help(L10n.t("Manually add a device", "手动添加设备"))
+                    }
+                } else if state.selectedSection == .files {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            state.pickAndSendFilesToSelectedTarget()
+                        } label: {
+                            HugeLabel(L10n.t("Send Files", "发送文件"), icon: .fileUpload, size: 15)
+                        }
+                        .disabled(!state.canTransferFiles)
+                        .help(L10n.t("Choose files or folders to send", "选择文件或文件夹发送"))
+
+                        Button {
+                            state.clearCompletedTransfers()
+                        } label: {
+                            HugeLabel(L10n.t("Clear Completed", "清理已完成"), icon: .delete, size: 15)
+                        }
+                        .disabled(!state.transfers.contains(where: { $0.isSucceeded }))
+                        .help(L10n.t("Clear all completed transfer records", "一键清理所有已完成的传输记录"))
                     }
                 }
             }
@@ -199,9 +217,14 @@ struct MainContentView: View {
     // MARK: - Sidebar (Clean 3-item NavigationSplitView)
 
     private var sidebar: some View {
-        List(SidebarSection.allCases, selection: $state.selectedSection) { section in
+        let activeTransferCount = state.transfers.filter { $0.isActive }.count
+        return List(SidebarSection.allCases, selection: $state.selectedSection) { section in
             HugeLabel(section.title, icon: section.icon, size: 16)
-                .badge(section == .settings && state.updater.release != nil ? 1 : 0)
+                .badge(
+                    section == .settings && state.updater.release != nil
+                        ? 1
+                        : (section == .files ? activeTransferCount : 0)
+                )
                 .tag(section)
         }
         .listStyle(.sidebar)
@@ -503,154 +526,6 @@ struct MainContentView: View {
                             onEdit: { state.editingMachine = entry.machine },
                             onDelete: entry.isSaved ? { state.removeMachine(entry.machine) } : nil
                         )
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 2. 传输
-
-    private var filesSection: some View {
-        let targets = state.activeTransferTargets
-        return VStack(alignment: .leading, spacing: 16) {
-            GlassCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 16) {
-                        HugeIconView(.uploadTray, size: 28)
-                            .foregroundStyle(.cyan)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(L10n.t("Drop files or folders here to send", "拖拽文件或文件夹到这里发送"))
-                                .font(.headline)
-                            Text(L10n.t("Downloads: \(state.downloadDir)", "接收目录：\(state.downloadDir)"))
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button(L10n.t("Change Folder", "更改目录")) {
-                            state.pickDownloadDirectory()
-                        }
-                        .buttonStyle(.glass)
-                        Button(L10n.t("Open Folder", "打开目录")) {
-                            try? FileManager.default.createDirectory(atPath: state.downloadDir, withIntermediateDirectories: true)
-                            NSWorkspace.shared.open(URL(fileURLWithPath: state.downloadDir))
-                        }
-                        .buttonStyle(.glass)
-                        Button(L10n.t("Choose Files / Folders", "选择文件 / 文件夹")) {
-                            state.pickAndSendFilesToSelectedTarget()
-                        }
-                        .buttonStyle(.glassProminent)
-                        .disabled(!state.canTransferFiles)
-                    }
-
-                    if targets.count > 1 {
-                        HStack(spacing: 8) {
-                            Text(L10n.t("Target Session:", "目标连接："))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Picker(L10n.t("Target Session", "目标连接"), selection: Binding(
-                                get: { state.resolvedTransferTargetID() ?? "" },
-                                set: { state.selectedTransferTargetID = $0 }
-                            )) {
-                                ForEach(targets, id: \.id) { t in
-                                    Text(t.label).tag(t.id)
-                                }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.menu)
-                            .frame(maxWidth: 260, alignment: .leading)
-                        }
-                    }
-                }
-            }
-            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                for p in providers {
-                    _ = p.loadObject(ofClass: URL.self) { url, _ in
-                        guard let url else { return }
-                        Task { @MainActor in
-                            state.sendFilesToSelectedTarget([url])
-                        }
-                    }
-                }
-                return true
-            }
-
-            if state.transfers.isEmpty {
-                Text(state.canTransferFiles ? L10n.t("No transfers yet. Paste files with ⌘C / ⌘V inside the viewer to send directly.", "暂无传输记录，支持远程画面内直接 ⌘C / ⌘V 粘贴文件发送。") : L10n.t("Connect to a device to transfer files at high speed.", "连接设备后即可双向高速传输。"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 24)
-            } else {
-                ForEach(state.transfers) { item in
-                    GlassCard(padding: 14) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                HugeIconView(item.direction == "send" ? .arrowUpCircle : .arrowDownCircle, size: 18)
-                                    .foregroundStyle(item.direction == "send" ? .cyan : .green)
-                                Text(item.fileName)
-                                    .font(.callout.weight(.semibold))
-                                if let peer = item.peerName, !peer.isEmpty {
-                                    Text(peer)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.primary.opacity(0.06), in: Capsule())
-                                }
-                                Spacer()
-                                if item.completed {
-                                    if let err = item.error {
-                                        HStack(spacing: 8) {
-                                            Text(err).font(.caption).foregroundStyle(.red)
-                                            if item.direction == "send", item.sourcePath != nil {
-                                                let canResume = item.confirmedResumeOffset > 0 && item.confirmedResumeOffset < item.totalBytes
-                                                Button(canResume ? L10n.t("Resume", "断点续传") : L10n.t("Retry", "重试")) {
-                                                    state.retryFileTransfer(item)
-                                                }
-                                                .buttonStyle(.glass)
-                                                .controlSize(.small)
-                                            }
-                                        }
-                                    } else {
-                                        HugeLabel(L10n.t("Done", "已完成"), icon: .checkCircle, size: 13)
-                                            .font(.caption)
-                                            .foregroundStyle(.green)
-                                    }
-                                } else {
-                                    HStack(spacing: 8) {
-                                        Text(item.totalBytes == 0 ? L10n.t("Preparing…", "准备中…") : String(format: "%.1f Mbps", item.speedMbps))
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                        Button {
-                                            state.cancelFileTransfer(item)
-                                        } label: {
-                                            HugeIconView(.cancelCircle, size: 15)
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 24, height: 24)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel(L10n.t("Cancel transfer", "取消传输"))
-                                    }
-                                }
-                            }
-                            ProgressView(value: item.progress)
-                            HStack {
-                                Text("\(formatBytes(item.transferredBytes)) / \(formatBytes(item.totalBytes))")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if let saved = item.savedPath {
-                                    Button(L10n.t("Show in Finder", "在 Finder 中显示")) {
-                                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: saved)])
-                                    }
-                                    .buttonStyle(.plain)
-                                    .font(.caption2)
-                                    .foregroundStyle(.cyan)
-                                }
-                            }
-                        }
                     }
                 }
             }

@@ -2493,15 +2493,182 @@ final class AppState {
 
     func cancelFileTransfer(_ item: FileTransferItem) {
         if let sid = item.sessionID {
-            guard let session = sessions[sid] else {
-                errorBanner = L10n.t("Target session is disconnected.", "目标会话已断开，无法取消传输。")
-                return
+            if let session = sessions[sid] {
+                session.cancelFileTransfer(item.transferID, receiving: item.direction == "receive")
+            } else if let idx = transfers.firstIndex(where: { $0.id == item.id }) {
+                // Target session already closed — mark locally cancelled so the task never gets stuck.
+                transfers[idx].completed = true
+                transfers[idx].speedMbps = 0
+                transfers[idx].error = L10n.t("Cancelled", "已取消")
             }
-            session.cancelFileTransfer(item.transferID, receiving: item.direction == "receive")
         } else {
-            bridge.cancelFile(transferID: item.transferID, receiving: item.direction == "receive")
+            if isHostRoleActive && sessionState == "connected" {
+                bridge.cancelFile(transferID: item.transferID, receiving: item.direction == "receive")
+            } else if let idx = transfers.firstIndex(where: { $0.id == item.id }) {
+                transfers[idx].completed = true
+                transfers[idx].speedMbps = 0
+                transfers[idx].error = L10n.t("Cancelled", "已取消")
+            }
         }
         appendLog(L10n.t("Requested cancel for transfer #\(item.transferID)", "已请求取消文件传输 #\(item.transferID)"))
+    }
+
+    func cancelAllActiveTransfers() {
+        let active = transfers.filter { $0.isActive }
+        guard !active.isEmpty else { return }
+        for item in active {
+            cancelFileTransfer(item)
+        }
+        showToast(L10n.t("Cancelled \(active.count) active transfer(s)", "已取消 \(active.count) 个进行中的任务"))
+    }
+
+    func removeTransferRecord(_ item: FileTransferItem) {
+        if item.isActive {
+            cancelFileTransfer(item)
+        }
+        transfers.removeAll { $0.id == item.id }
+    }
+
+    func trashFileAndRemoveTransfer(_ item: FileTransferItem) {
+        guard item.direction == "receive", let saved = item.savedPath else {
+            removeTransferRecord(item)
+            return
+        }
+        let url = URL(fileURLWithPath: saved)
+        if FileManager.default.fileExists(atPath: saved) {
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                transfers.removeAll { $0.id == item.id }
+                showToast(L10n.t("Moved \"\(item.fileName)\" to Trash", "已将「\(item.fileName)」移到废纸篓"))
+            } catch {
+                errorBanner = L10n.t("Failed to move file to Trash: \(error.localizedDescription)", "移到废纸篓失败：\(error.localizedDescription)")
+            }
+        } else {
+            transfers.removeAll { $0.id == item.id }
+            showToast(L10n.t("Removed transfer record", "已移除传输记录"))
+        }
+    }
+
+    func clearCompletedTransfers() {
+        let count = transfers.filter { $0.isSucceeded }.count
+        guard count > 0 else { return }
+        transfers.removeAll { $0.isSucceeded }
+        showToast(L10n.t("Cleared \(count) completed transfer(s)", "已清理 \(count) 条已完成任务"))
+    }
+
+    func clearFailedTransfers() {
+        let count = transfers.filter { $0.isFailed }.count
+        guard count > 0 else { return }
+        transfers.removeAll { $0.isFailed }
+        showToast(L10n.t("Cleared \(count) failed transfer(s)", "已清理 \(count) 条失败/已取消任务"))
+    }
+
+    func clearAllFinishedTransfers() {
+        let count = transfers.filter { $0.completed }.count
+        guard count > 0 else { return }
+        transfers.removeAll { $0.completed }
+        showToast(L10n.t("Cleared \(count) finished transfer(s)", "已清空 \(count) 条历史传输记录"))
+    }
+
+    func retryAllFailedTransfers() {
+        let failed = transfers.filter { $0.isFailed && $0.direction == "send" && $0.sourcePath != nil }
+        guard !failed.isEmpty else { return }
+        for item in failed {
+            retryFileTransfer(item)
+        }
+    }
+
+    /// Renames a completed received file on disk (or updates the display label if not locally editable).
+    @discardableResult
+    func renameTransferFile(_ item: FileTransferItem, to rawName: String) -> Bool {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains(":"), trimmed != ".", trimmed != ".." else {
+            errorBanner = L10n.t("Invalid file name.", "文件名不合法（不能包含 / 或 :）。")
+            return false
+        }
+        guard let idx = transfers.firstIndex(where: { $0.id == item.id }) else { return false }
+
+        if item.direction == "receive", let saved = item.savedPath, FileManager.default.fileExists(atPath: saved) {
+            let srcURL = URL(fileURLWithPath: saved)
+            let dstURL = srcURL.deletingLastPathComponent().appendingPathComponent(trimmed)
+            if srcURL.path == dstURL.path { return true }
+            if FileManager.default.fileExists(atPath: dstURL.path) {
+                errorBanner = L10n.t("A file named \"\(trimmed)\" already exists in this folder.", "该目录下已存在名为「\(trimmed)」的文件。")
+                return false
+            }
+            do {
+                try FileManager.default.moveItem(at: srcURL, to: dstURL)
+                transfers[idx].fileName = trimmed
+                transfers[idx].savedPath = dstURL.path
+                showToast(L10n.t("Renamed to \"\(trimmed)\"", "已重命名为「\(trimmed)」"))
+                return true
+            } catch {
+                errorBanner = L10n.t("Rename failed: \(error.localizedDescription)", "重命名失败：\(error.localizedDescription)")
+                return false
+            }
+        } else {
+            transfers[idx].fileName = trimmed
+            showToast(L10n.t("Updated task name", "已更新任务名称"))
+            return true
+        }
+    }
+
+    /// Moves a completed received file to a user-chosen folder and updates the task's `savedPath`.
+    func moveReceivedTransferFile(_ item: FileTransferItem) {
+        guard item.direction == "receive", let saved = item.savedPath,
+              FileManager.default.fileExists(atPath: saved),
+              let idx = transfers.firstIndex(where: { $0.id == item.id }) else {
+            errorBanner = L10n.t("Local file no longer exists.", "本地文件已不存在。")
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = L10n.t("Move Here", "移动到此处")
+        guard panel.runModal() == .OK, let destDir = panel.url else { return }
+
+        let srcURL = URL(fileURLWithPath: saved)
+        var dstURL = destDir.appendingPathComponent(srcURL.lastPathComponent)
+        if srcURL.path == dstURL.path { return }
+        if FileManager.default.fileExists(atPath: dstURL.path) {
+            let base = srcURL.deletingPathExtension().lastPathComponent
+            let ext = srcURL.pathExtension
+            var suffix = 2
+            while FileManager.default.fileExists(atPath: dstURL.path) {
+                let candidate = ext.isEmpty ? "\(base) (\(suffix))" : "\(base) (\(suffix)).\(ext)"
+                dstURL = destDir.appendingPathComponent(candidate)
+                suffix += 1
+            }
+        }
+        do {
+            try FileManager.default.moveItem(at: srcURL, to: dstURL)
+            transfers[idx].savedPath = dstURL.path
+            transfers[idx].fileName = dstURL.lastPathComponent
+            showToast(L10n.t("Moved to \(destDir.lastPathComponent)", "已移动到「\(destDir.lastPathComponent)」"))
+        } catch {
+            errorBanner = L10n.t("Move failed: \(error.localizedDescription)", "移动文件失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// Re-sends a transfer's local file to the currently selected (or specified) connected target.
+    func resendTransfer(_ item: FileTransferItem, toTargetID targetID: String? = nil) {
+        guard let path = item.localFilePath, FileManager.default.fileExists(atPath: path) else {
+            errorBanner = L10n.t("Original file not found on disk.", "找不到本地文件，无法重新发送。")
+            return
+        }
+        let url = URL(fileURLWithPath: path)
+        let resolved = targetID ?? resolvedTransferTargetID()
+        guard let resolved else {
+            errorBanner = L10n.t("Connect to a device before sending.", "请先连接设备后再发送。")
+            return
+        }
+        if resolved == "__host__" {
+            sendFiles([url])
+        } else if let session = sessions[resolved] {
+            session.sendFiles([url])
+        }
     }
 
     func retryFileTransfer(_ item: FileTransferItem) {
@@ -2884,6 +3051,8 @@ final class AppState {
         let existingSource = (obj["source_path"] as? String) ?? existingItem?.sourcePath
         let peer = (obj["file_peer"] as? String) ?? existingItem?.filePeer
 
+        let existingCreatedAt = existingItem?.createdAt ?? Date()
+
         if type == "progress" {
             let sent = (obj["transferred_bytes"] as? NSNumber)?.uint64Value
                 ?? (obj["transferred"] as? NSNumber)?.uint64Value ?? 0
@@ -2895,7 +3064,8 @@ final class AppState {
                 direction: dir, fileName: name,
                 transferredBytes: sent, totalBytes: total, speedMbps: speed,
                 completed: false, verified: false, savedPath: nil, error: nil,
-                sourcePath: existingSource, filePeer: peer, confirmedResumeOffset: existingItem?.confirmedResumeOffset ?? 0
+                sourcePath: existingSource, filePeer: peer, confirmedResumeOffset: existingItem?.confirmedResumeOffset ?? 0,
+                createdAt: existingCreatedAt
             )
             if let idx = transfers.firstIndex(where: { $0.id == itemID }) {
                 transfers[idx] = item
@@ -2916,7 +3086,8 @@ final class AppState {
                 direction: dir, fileName: name,
                 transferredBytes: transferred, totalBytes: total, speedMbps: 0,
                 completed: true, verified: err == nil && verified, savedPath: saved, error: err,
-                sourcePath: existingSource, filePeer: peer, confirmedResumeOffset: resumeOffset
+                sourcePath: existingSource, filePeer: peer, confirmedResumeOffset: resumeOffset,
+                createdAt: existingCreatedAt
             )
             if let idx = transfers.firstIndex(where: { $0.id == itemID }) {
                 transfers[idx] = item

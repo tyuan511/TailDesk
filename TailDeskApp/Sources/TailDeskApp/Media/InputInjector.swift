@@ -192,8 +192,14 @@ final class InputInjector: @unchecked Sendable {
                 scrollRemX = totalX - Double(w2)
                 lock.unlock()
             } else {
-                w1 = Int32(dy.rounded())
-                w2 = Int32(dx.rounded())
+                // Never drop sub-1.0 discrete wheel deltas (e.g. ±0.1 from NSEvent.scrollingDeltaY).
+                let discreteLine: (Double) -> Int32 = { v in
+                    guard abs(v) >= 0.01 else { return 0 }
+                    let r = Int32(v.rounded())
+                    return r != 0 ? r : (v > 0 ? 1 : -1)
+                }
+                w1 = discreteLine(dy)
+                w2 = discreteLine(dx)
             }
             guard w1 != 0 || w2 != 0 || phase != 0 || momentumPhase != 0 || (continuous && (abs(dy) >= 0.05 || abs(dx) >= 0.05)) else { return }
             if let ev = CGEvent(

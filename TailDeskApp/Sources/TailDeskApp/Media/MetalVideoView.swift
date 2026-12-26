@@ -1116,7 +1116,14 @@ final class MetalRemoteCanvasView: NSView {
         guard dx != 0 || dy != 0 || phase != 0 || momentum != 0 else { return }
         if !continuous {
             flushPendingScroll()
-            onInputEvent?(.scroll(dx: dx, dy: dy, continuous: false, phase: phase, momentumPhase: momentum))
+            // For discrete mouse wheels, `scrollingDeltaY` can be fractional (±0.1 per notch),
+            // whereas the underlying CGEvent carries the exact integer line delta (±1, ±2, ...).
+            let rawY = event.cgEvent?.getIntegerValueField(.scrollWheelEventDeltaAxis1) ?? 0
+            let rawX = event.cgEvent?.getIntegerValueField(.scrollWheelEventDeltaAxis2) ?? 0
+            let lineX = rawX != 0 ? Double(rawX) : dx
+            let lineY = rawY != 0 ? Double(rawY) : dy
+            guard lineX != 0 || lineY != 0 || phase != 0 || momentum != 0 else { return }
+            onInputEvent?(.scroll(dx: lineX, dy: lineY, continuous: false, phase: phase, momentumPhase: momentum))
             return
         }
         // Coalesce high-frequency trackpad scroll deltas over 4ms (250 Hz) with zero lost pixels.

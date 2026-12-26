@@ -18,6 +18,7 @@ final class AppState {
     // Host mode
     var isHosting: Bool = false
     var hostPort: UInt16 = 7788 { didSet { savePreferences() } }
+    var hostUDPPort: UInt16 = 7789 { didSet { savePreferences() } }
     var hostPin: String = "" { didSet { savePreferences() } }
     var autoStartHost: Bool = true { didSet { savePreferences() } }
     var preventSleepWhileHosting: Bool = true {
@@ -347,6 +348,7 @@ final class AppState {
         if let devPort = devHostPort {
             deviceID = identity.deviceID
             hostPort = devPort
+            hostUDPPort = 0
             hostPin = ""
             autoStartHost = true
             bridge.setAllowLoopbackAutoPair(true)
@@ -356,6 +358,7 @@ final class AppState {
         } else {
             deviceID = identity.deviceID
             hostPort = prefs.hostPort
+            hostUDPPort = prefs.hostUDPPort
             hostPin = ""
             autoStartHost = prefs.autoStartHost
         }
@@ -431,6 +434,7 @@ final class AppState {
             deviceID: deviceID,
             trustedDevices: [],
             hostPort: hostPort,
+            hostUDPPort: hostUDPPort,
             autoStartHost: autoStartHost,
             preventSleepWhileHosting: preventSleepWhileHosting,
             localCursorEnabled: localCursorEnabled,
@@ -1197,7 +1201,7 @@ final class AppState {
         refreshPermissions()
         isHostRoleActive = true
         bridge.setDisplays(hostDisplays)
-        switch bridge.startHost(port: hostPort, pin: hostPin) {
+        switch bridge.startHost(port: hostPort, udpPort: hostUDPPort, pin: hostPin) {
         case .success(let actualPort):
             hostPort = actualPort
             isHosting = true
@@ -1209,7 +1213,11 @@ final class AppState {
                 deviceID: deviceID,
                 pinRequired: !hostPin.isEmpty
             )
-            appendLog(L10n.t("Host service listening on :\(actualPort)", "被控服务已启动，监听 :\(actualPort)"))
+            if hostUDPPort > 0 {
+                appendLog(L10n.t("Host service listening on TCP :\(actualPort), UDP :\(hostUDPPort)", "被控服务已启动，监听 TCP :\(actualPort) / UDP :\(hostUDPPort)"))
+            } else {
+                appendLog(L10n.t("Host service listening on TCP :\(actualPort) (UDP auto)", "被控服务已启动，监听 TCP :\(actualPort)（UDP 随机）"))
+            }
             prewarmHostPipeline()
         case .failure(let err):
             isHosting = false

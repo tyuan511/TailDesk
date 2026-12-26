@@ -670,6 +670,7 @@ final class TailLinkEngine: @unchecked Sendable {
     }
 
     private var signalingServer: TailLinkSignalingServer?
+    private var configuredHostUDPPort: UInt16 = 0
     private var udpFD: Int32 = -1
     private var cipher: TailLinkSessionCipher?
     private var sessionTag: UInt32 = 0
@@ -940,14 +941,18 @@ final class TailLinkEngine: @unchecked Sendable {
 
     // MARK: - Host Lifecycle
 
-    func startHost(port: UInt16 = 7788, pin: String = "") -> Result<UInt16, TailDeskError> {
+    func startHost(port: UInt16 = 7788, udpPort: UInt16 = 0, pin: String = "") -> Result<UInt16, TailDeskError> {
         stopHost()
         lock.lock()
         role = "host"
         state = "listening"
+        configuredHostUDPPort = udpPort
         lock.unlock()
 
         do {
+            if udpPort > 0 {
+                try Self.probeUDPPort(udpPort)
+            }
             let srv = try TailLinkSignalingServer(
                 port: port,
                 onHealth: { [weak self] in
@@ -974,11 +979,25 @@ final class TailLinkEngine: @unchecked Sendable {
                 }
             )
             lock.lock(); signalingServer = srv; lock.unlock()
-            onState?("listening", L10n.t("Listening on port \(srv.port) (TailLink)", "等待连接 (端口 \(srv.port) · TailLink)"))
+            if udpPort > 0 {
+                onState?("listening", L10n.t("Listening on TCP \(srv.port) / UDP \(udpPort) (TailLink)", "等待连接 (TCP \(srv.port) / UDP \(udpPort) · TailLink)"))
+            } else {
+                onState?("listening", L10n.t("Listening on port \(srv.port) (TailLink)", "等待连接 (端口 \(srv.port) · TailLink)"))
+            }
             return .success(srv.port)
         } catch let e as TailDeskError {
+            lock.lock()
+            configuredHostUDPPort = 0
+            role = "idle"
+            state = "idle"
+            lock.unlock()
             return .failure(e)
         } catch {
+            lock.lock()
+            configuredHostUDPPort = 0
+            role = "idle"
+            state = "idle"
+            lock.unlock()
             return .failure(TailDeskError(message: error.localizedDescription))
         }
     }
@@ -987,6 +1006,7 @@ final class TailLinkEngine: @unchecked Sendable {
         lock.lock()
         let srv = signalingServer
         signalingServer = nil
+        configuredHostUDPPort = 0
         lock.unlock()
         srv?.stop()
         disconnect()
@@ -1000,6 +1020,7 @@ final class TailLinkEngine: @unchecked Sendable {
     private func buildHealthDict() -> [String: Any] {
         lock.lock()
         let dList = displays
+        let udpPort = configuredHostUDPPort
         lock.unlock()
         let encDisplays = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(dList))) ?? []
         let info = HostEnvironment.localInfo()
@@ -1014,6 +1035,7 @@ final class TailLinkEngine: @unchecked Sendable {
             "device_id": identity.deviceID,
             "ed_pub": identity.publicKeyBase64,
             "proto": TailLinkSecurity.protocolName,
+            "udp_port": Int(udpPort),
         ]
     }
 
@@ -1372,6 +1394,7 @@ final class TailLinkEngine: @unchecked Sendable {
 
         lock.lock()
         let hostStillRunning = (signalingServer != nil)
+        let targetUDPPort = configuredHostUDPPort
         let activeNow = sessionActive
         let peerPubNow = activePeerEdPub
         let peerNameNow = activePeerName
@@ -1439,11 +1462,13 @@ final class TailLinkEngine: @unchecked Sendable {
         let tag = derivedCipher.sessionTag
         let cKey = (derivedCipher.ctrlKey0, derivedCipher.ctrlKey1)
         let mtuPayload = (viaTailscale || isTailscaleIP(peerIP)) ? 1172 : 1420
-        guard let (fd, localUDPPort) = Self.openUDPSocket(connectHost: peerIP, connectPort: req.clientUDPPort) else {
+        guard let (fd, localUDPPort) = Self.openUDPSocket(localPort: targetUDPPort, connectHost: peerIP, connectPort: req.clientUDPPort) else {
             return TailLinkConnectResponse(
                 ok: false, sessionID: "", hostPubKey: "", hostUDPPort: 0, maxPayload: mtuPayload,
                 displays: [], encrypt: true,
-                error: L10n.t("Failed to open UDP socket", "无法创建 UDP 通道")
+                error: targetUDPPort > 0
+                    ? L10n.t("Failed to bind UDP port \(targetUDPPort)", "无法绑定 UDP 端口 \(targetUDPPort)")
+                    : L10n.t("Failed to open UDP socket", "无法创建 UDP 通道")
             )
         }
 
@@ -1879,13 +1904,15 @@ final class TailLinkEngine: @unchecked Sendable {
             }
         }
 
-        if wasRunning && fd >= 0 {
-            // Wake and join ioLoop first so it stops touching socket/counters before we emit BYE and close fd.
+        if let thread, thread !== Thread.current, thread.isExecuting {
             wakePipe.wake()
             let deadline = tlNowNs() + 300_000_000
-            while thread?.isExecuting == true && tlNowNs() < deadline {
+            while thread.isExecuting && tlNowNs() < deadline {
                 usleep(2000)
             }
+        }
+
+        if wasRunning && fd >= 0 {
             // Replay-safe AES-256-GCM encrypted BYE with monotonic sequence numbers (send twice for UDP reliability; distinct nonces).
             let aad = UnsafeMutablePointer<UInt8>.allocate(capacity: kTLHeader)
             let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: 128)
@@ -4452,7 +4479,53 @@ final class TailLinkEngine: @unchecked Sendable {
 
     // MARK: - Socket Helpers (IPv4 + MagicDNS / Bonjour Hostname Resolution)
 
-    private static func openUDPSocket(connectHost: String?, connectPort: UInt16, preferIPv6: Bool = false) -> (Int32, UInt16)? {
+    private static func probeUDPPort(_ port: UInt16) throws {
+        // UDP has no TIME_WAIT; bind without SO_REUSEADDR so existing IPv4/IPv6 holders trigger EADDRINUSE.
+        let fd4 = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd4 >= 0 else {
+            throw TailDeskError(message: L10n.t("Failed to create UDP socket", "无法创建 UDP Socket"))
+        }
+        var addr4 = sockaddr_in()
+        addr4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr4.sin_family = sa_family_t(AF_INET)
+        addr4.sin_port = port.bigEndian
+        addr4.sin_addr.s_addr = INADDR_ANY
+        let br4 = withUnsafePointer(to: &addr4) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd4, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        let err4 = errno
+        Darwin.close(fd4)
+        guard br4 == 0 else {
+            let errStr = String(cString: strerror(err4))
+            throw TailDeskError(message: L10n.t("Failed to bind UDP port \(port): \(errStr)", "监听 UDP 端口 \(port) 失败: \(errStr)"))
+        }
+
+        let fd6 = Darwin.socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+        if fd6 >= 0 {
+            var v6Only: Int32 = 1
+            setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size))
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = port.bigEndian
+            addr6.sin6_addr = in6addr_any
+            let br6 = withUnsafePointer(to: &addr6) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd6, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            let err6 = errno
+            Darwin.close(fd6)
+            if br6 != 0 && (err6 == EADDRINUSE || err6 == EACCES) {
+                let errStr = String(cString: strerror(err6))
+                throw TailDeskError(message: L10n.t("Failed to bind UDP port \(port): \(errStr)", "监听 UDP 端口 \(port) 失败: \(errStr)"))
+            }
+        }
+    }
+
+    private static func openUDPSocket(localPort preferredLocalPort: UInt16 = 0, connectHost: String?, connectPort: UInt16, preferIPv6: Bool = false) -> (Int32, UInt16)? {
         let wantV6 = preferIPv6 || (connectHost?.contains(":") == true)
         let family: Int32 = wantV6 ? AF_INET6 : AF_INET
         let fd = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
@@ -4473,7 +4546,7 @@ final class TailLinkEngine: @unchecked Sendable {
             var addr6 = sockaddr_in6()
             addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
             addr6.sin6_family = sa_family_t(AF_INET6)
-            addr6.sin6_port = 0
+            addr6.sin6_port = preferredLocalPort.bigEndian
             addr6.sin6_addr = in6addr_any
             let br = withUnsafePointer(to: &addr6) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -4492,7 +4565,7 @@ final class TailLinkEngine: @unchecked Sendable {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = 0
+            addr.sin_port = preferredLocalPort.bigEndian
             addr.sin_addr.s_addr = INADDR_ANY
             let br = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {

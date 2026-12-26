@@ -342,10 +342,24 @@ struct SettingsView: View {
                 SettingsDivider()
 
                 SettingsRow(
-                    title: L10n.t("Listening Port", "监听端口"),
-                    subtitle: L10n.t("Local TCP port for incoming connections (default 7788)", "本机 TCP 被控端口，默认为 7788")
+                    title: L10n.t("Listening Port (TCP)", "监听端口 (TCP)"),
+                    subtitle: L10n.t("Local TCP port for signaling & pairing (default 7788)", "本机 TCP 信令与配对端口，默认为 7788")
                 ) {
                     TextField("7788", value: $state.hostPort, format: .number.grouping(.never))
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .frame(width: 96)
+                        .disabled(state.isHosting)
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L10n.t("Media Port (UDP)", "传输端口 (UDP)"),
+                    subtitle: L10n.t("Fixed host UDP port for video, audio & control (default 7789, 0 = random)", "被控端固定 UDP 媒体与控制端口，默认为 7789（填 0 使用随机端口）")
+                ) {
+                    TextField("7789", value: $state.hostUDPPort, format: .number.grouping(.never))
                         .textFieldStyle(.roundedBorder)
                         .multilineTextAlignment(.trailing)
                         .monospacedDigit()

@@ -116,8 +116,8 @@ final class TailDeskTransport: @unchecked Sendable {
         tailLink.setQuality(cfg)
     }
 
-    func startHost(port: UInt16 = 7788, pin: String = "") -> Result<UInt16, TailDeskError> {
-        tailLink.startHost(port: port, pin: pin)
+    func startHost(port: UInt16 = 7788, udpPort: UInt16 = 7789, pin: String = "") -> Result<UInt16, TailDeskError> {
+        tailLink.startHost(port: port, udpPort: udpPort, pin: pin)
     }
 
     func stopHost() {

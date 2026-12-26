@@ -5,6 +5,7 @@ struct AppPreferences: Codable, Sendable {
     var deviceID: String = UUID().uuidString
     var trustedDevices: [TrustedDevice] = []
     var hostPort: UInt16 = 7788
+    var hostUDPPort: UInt16 = 7789
     private(set) var schemaVersion = 1
     var autoStartHost: Bool = true
     var preventSleepWhileHosting: Bool = true
@@ -29,7 +30,7 @@ struct AppPreferences: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case deviceID, trustedDevices
-        case hostPort, schemaVersion, autoStartHost, preventSleepWhileHosting
+        case hostPort, hostUDPPort, schemaVersion, autoStartHost, preventSleepWhileHosting
         case localCursorEnabled, clipboardSyncEnabled, wifiPacing
         case audioEnabled, muteHostSpeaker, autoLockOnDisconnect, language
         case qualityConfig
@@ -42,6 +43,7 @@ struct AppPreferences: Codable, Sendable {
         deviceID: String = UUID().uuidString,
         trustedDevices: [TrustedDevice] = [],
         hostPort: UInt16 = 7788,
+        hostUDPPort: UInt16 = 7789,
         autoStartHost: Bool = true,
         preventSleepWhileHosting: Bool = true,
         localCursorEnabled: Bool = true,
@@ -66,6 +68,7 @@ struct AppPreferences: Codable, Sendable {
         self.deviceID = deviceID
         self.trustedDevices = trustedDevices
         self.hostPort = hostPort
+        self.hostUDPPort = hostUDPPort
         self.autoStartHost = autoStartHost
         self.preventSleepWhileHosting = preventSleepWhileHosting
         self.localCursorEnabled = localCursorEnabled
@@ -101,6 +104,7 @@ struct AppPreferences: Codable, Sendable {
         deviceID = value(String.self, .deviceID, UUID().uuidString)
         trustedDevices = value([TrustedDevice].self, .trustedDevices, [])
         hostPort = value(UInt16.self, .hostPort, 7788)
+        hostUDPPort = value(UInt16.self, .hostUDPPort, 7789)
         autoStartHost = value(Bool.self, .autoStartHost, false)
         preventSleepWhileHosting = value(Bool.self, .preventSleepWhileHosting, true)
         localCursorEnabled = value(Bool.self, .localCursorEnabled, true)

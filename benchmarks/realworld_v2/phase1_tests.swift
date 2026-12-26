@@ -628,10 +628,120 @@ struct Phase1Tests {
         print("  PASS: IDR progressive pacing checks, expiry, RTT growth, budget and renewal")
     }
 
+    static func testFixedHostUDPPort() {
+        print("[FixedUDP] Testing fixed host UDP port binding, data transfer, reconnect, takeover & conflict detection...")
+        // Pick a guaranteed free ephemeral UDP port by binding 0 and closing it.
+        let probeFD = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        precondition(probeFD >= 0)
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = INADDR_ANY
+        let br = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(probeFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        precondition(br == 0)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(probeFD, $0, &len)
+            }
+        }
+        let fixedUDPPort = UInt16(bigEndian: addr.sin_port)
+        precondition(fixedUDPPort > 0)
+
+        let hostId = DeviceIdentityManager(ephemeral: true)
+        let client1Id = DeviceIdentityManager(ephemeral: true)
+        let client2Id = DeviceIdentityManager(ephemeral: true)
+        let hostStore = TrustedPeerStore(storageKey: nil)
+        let client1Store = TrustedPeerStore(storageKey: nil)
+        let client2Store = TrustedPeerStore(storageKey: nil)
+
+        let host = TailLinkEngine(identity: hostId, trustStore: hostStore)
+        let client1 = TailLinkEngine(identity: client1Id, trustStore: client1Store)
+        let client2 = TailLinkEngine(identity: client2Id, trustStore: client2Store)
+        host.setAllowLoopbackAutoPair(true)
+        client1.setAllowLoopbackAutoPair(true)
+        client2.setAllowLoopbackAutoPair(true)
+
+        // While probeFD holds fixedUDPPort, startHost must fail cleanly.
+        if case .success = host.startHost(port: 0, udpPort: fixedUDPPort) {
+            fatalError("startHost should fail when fixed UDP port \(fixedUDPPort) is occupied")
+        }
+        Darwin.close(probeFD)
+
+        guard case .success(let tcpPort) = host.startHost(port: 0, udpPort: fixedUDPPort) else {
+            fatalError("startHost failed with free fixed UDP port \(fixedUDPPort)")
+        }
+        defer { host.stopHost() }
+
+        let rxLock = NSLock()
+        var receivedMessages: [String] = []
+        host.onControlJSON = { msg in
+            rxLock.lock()
+            receivedMessages.append(msg)
+            rxLock.unlock()
+        }
+
+        // 1. Initial connect must return the exact fixed UDP port and pass control traffic.
+        guard case .success(let resp1) = client1.connectClient(host: "127.0.0.1", port: tcpPort) else {
+            fatalError("client1 connect failed")
+        }
+        precondition(resp1.hostUDPPort == fixedUDPPort, "expected fixed UDP port \(fixedUDPPort), got \(resp1.hostUDPPort)")
+        client1.sendControlJSON(#"{"type":"fixed_udp_ping","n":1}"#)
+
+        let d1 = Date().addingTimeInterval(2.0)
+        while Date() < d1 {
+            rxLock.lock()
+            let ok = receivedMessages.contains { $0.contains("\"n\":1") }
+            rxLock.unlock()
+            if ok { break }
+            usleep(10_000)
+        }
+        rxLock.lock()
+        precondition(receivedMessages.contains { $0.contains("\"n\":1") }, "host did not receive control over fixed UDP port")
+        rxLock.unlock()
+
+        // 2. Disconnect + immediate reconnect must cleanly rebind the same fixed UDP port.
+        client1.disconnect()
+        usleep(40_000)
+        guard case .success(let resp2) = client1.connectClient(host: "127.0.0.1", port: tcpPort) else {
+            fatalError("client1 reconnect failed on fixed UDP port")
+        }
+        precondition(resp2.hostUDPPort == fixedUDPPort, "reconnect expected UDP port \(fixedUDPPort), got \(resp2.hostUDPPort)")
+
+        // 3. Active takeover by client2 while client1 is connected must also cleanly rebind fixedUDPPort.
+        guard case .success(let resp3) = client2.connectClient(host: "127.0.0.1", port: tcpPort, forceTakeover: true) else {
+            fatalError("client2 takeover failed on fixed UDP port")
+        }
+        precondition(resp3.hostUDPPort == fixedUDPPort, "takeover expected UDP port \(fixedUDPPort), got \(resp3.hostUDPPort)")
+        client2.sendControlJSON(#"{"type":"fixed_udp_ping","n":2}"#)
+
+        let d2 = Date().addingTimeInterval(2.0)
+        while Date() < d2 {
+            rxLock.lock()
+            let ok = receivedMessages.contains { $0.contains("\"n\":2") }
+            rxLock.unlock()
+            if ok { break }
+            usleep(10_000)
+        }
+        rxLock.lock()
+        precondition(receivedMessages.contains { $0.contains("\"n\":2") }, "host did not receive takeover control over fixed UDP port")
+        rxLock.unlock()
+
+        client1.disconnect()
+        client2.disconnect()
+        print("  PASS: Fixed host UDP port bind, transfer, reconnect, takeover & conflict checks passed!")
+    }
+
     static func main() {
         testVideoRepairWindow()
         testRecoveryPressure()
         testKeyBurstPacing()
+        testFixedHostUDPPort()
         testSecurityAndPairingA()
         testAACELDRoundtrip()
         testDynamicResolutionHysteresis()

@@ -742,7 +742,138 @@ struct Phase1Tests {
 
         client1.disconnect()
         client2.disconnect()
-        print("  PASS: Fixed host UDP port bind, transfer, reconnect, takeover & conflict checks passed!")
+
+        // 4. Symmetric NAT / FlClash proxy traversal: client advertises a wrong clientUDPPort (59999),
+        // spoofed UDP garbage must NOT latch the host, and an authenticated PING from a NAT-rewritten
+        // port MUST latch the host, trigger an IDR keyframe request, and deliver PONG + video to the NAT port!
+        let natClientId = DeviceIdentityManager(ephemeral: true)
+        let (natPriv, natPubB64) = TailLinkSessionCipher.generateKeyPair()
+        let natNonce = TailLinkSecurity.randomNonceBase64()
+        let natInitDigest = Data(SHA256.hash(data: Data("TailLink-connect:\(natClientId.publicKeyBase64):\(natPubB64):\(natNonce)".utf8)))
+        let natSig = TailLinkSecurity.sign(privateKey: natClientId.privateKey, label: "client-connect", transcript: natInitDigest)
+        let natReq = TailLinkConnectRequest(
+            protoVersion: TailLinkSecurity.protocolVersion,
+            clientID: natClientId.deviceID,
+            clientName: "nat-client",
+            clientEdPub: natClientId.publicKeyBase64,
+            clientPubKey: natPubB64,
+            clientNonce: natNonce,
+            clientSig: natSig,
+            clientUDPPort: 59999,
+            encrypt: true,
+            forceTakeover: true
+        )
+        var kfRequested = false
+        let kfLock = NSLock()
+        host.onKeyframeReq = {
+            kfLock.lock(); kfRequested = true; kfLock.unlock()
+        }
+        guard case .success(let natResp) = TailLinkSignalingClient.connect(host: "127.0.0.1", port: tcpPort, request: natReq),
+              natResp.ok, natResp.hostUDPPort == fixedUDPPort else {
+            fatalError("NAT test connect failed")
+        }
+        let natTranscript = TailLinkSecurity.transcriptHash(
+            clientEdPubB64: natClientId.publicKeyBase64,
+            hostEdPubB64: natResp.hostEdPub,
+            clientX25519B64: natPubB64,
+            hostX25519B64: natResp.hostPubKey,
+            sessionID: natResp.sessionID,
+            clientNonce: natNonce,
+            hostNonce: natResp.hostNonce
+        )
+        guard let natCipher = TailLinkSessionCipher.derive(
+            localPrivateKey: natPriv,
+            peerPublicKeyBase64: natResp.hostPubKey,
+            sessionID: natResp.sessionID,
+            isHost: false,
+            transcriptHash: natTranscript
+        ) else {
+            fatalError("NAT cipher derive failed")
+        }
+
+        // Helper to open connected loopback UDP socket on ephemeral port
+        func openLoopbackUDP(to port: UInt16) -> Int32 {
+            let s = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            precondition(s >= 0)
+            var tv = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = port.bigEndian
+            dst.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let cr = withUnsafePointer(to: &dst) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            precondition(cr == 0)
+            return s
+        }
+
+        // 4a. Attacker sends forged PING (wrong MAC) -> must NOT latch!
+        let attackerFD = openLoopbackUDP(to: fixedUDPPort)
+        defer { Darwin.close(attackerFD) }
+        var fakePing = [UInt8](repeating: 0, count: 16)
+        fakePing[0] = 0xD5 // kTLMagic
+        fakePing[1] = 12   // TLMType.ping
+        fakePing[4] = 42
+        _ = fakePing.withUnsafeBytes { Darwin.send(attackerFD, $0.baseAddress!, 16, 0) }
+        usleep(30_000)
+
+        // 4b. Real client sends authenticated PING from its NAT-rewritten ephemeral port (not 59999)
+        let realNATFD = openLoopbackUDP(to: fixedUDPPort)
+        defer { Darwin.close(realNATFD) }
+        let pingID: UInt32 = 777
+        let mac = TailLinkSessionCipher.ctrlMac24(
+            k0: natCipher.ctrlKey0, k1: natCipher.ctrlKey1,
+            type: 12, flags: 0, id: pingID, shard: 0, total: 0, payloadLen: 0
+        )
+        var authPing = [UInt8](repeating: 0, count: 16)
+        authPing[0] = 0xD5
+        authPing[1] = 12
+        authPing[3] = UInt8((mac >> 16) & 0xFF)
+        authPing[4] = UInt8(pingID & 0xFF)
+        authPing[5] = UInt8((pingID >> 8) & 0xFF)
+        authPing[6] = UInt8((pingID >> 16) & 0xFF)
+        authPing[7] = UInt8((pingID >> 24) & 0xFF)
+        authPing[14] = UInt8(mac & 0xFF)
+        authPing[15] = UInt8((mac >> 8) & 0xFF)
+        _ = authPing.withUnsafeBytes { Darwin.send(realNATFD, $0.baseAddress!, 16, 0) }
+
+        // Expect authenticated PONG back on realNATFD!
+        var gotPong = false
+        var rxBuf = [UInt8](repeating: 0, count: 2048)
+        let pongDeadline = Date().addingTimeInterval(2.0)
+        while Date() < pongDeadline {
+            let n = Darwin.recv(realNATFD, &rxBuf, rxBuf.count, 0)
+            if n >= 16 && rxBuf[0] == 0xD5 && rxBuf[1] == 13 {
+                let rxID = UInt32(rxBuf[4]) | (UInt32(rxBuf[5]) << 8) | (UInt32(rxBuf[6]) << 16) | (UInt32(rxBuf[7]) << 24)
+                if rxID == pingID {
+                    gotPong = true
+                    break
+                }
+            }
+        }
+        precondition(gotPong, "Host failed to latch onto NAT-rewritten UDP source port and return PONG!")
+        kfLock.lock()
+        let sawKF = kfRequested
+        kfLock.unlock()
+        precondition(sawKF, "Host should request a fresh IDR keyframe after latching onto a NAT-rewritten UDP address!")
+
+        // 4c. Host sending a video frame must reach realNATFD!
+        host.sendHEVCFrame(data: Data(repeating: 0xAB, count: 600), ptsUs: 1000, isKeyframe: true)
+        var gotVideo = false
+        let vidDeadline = Date().addingTimeInterval(2.0)
+        while Date() < vidDeadline {
+            let n = Darwin.recv(realNATFD, &rxBuf, rxBuf.count, 0)
+            if n > 16 && rxBuf[0] == 0xD5 && rxBuf[1] == 1 {
+                gotVideo = true
+                break
+            }
+        }
+        precondition(gotVideo, "Host video frame did not arrive at latched NAT-rewritten UDP port!")
+        print("  PASS: Fixed host UDP port bind, transfer, reconnect, takeover, conflict & symmetric NAT latching checks passed!")
     }
 
     static func main() {

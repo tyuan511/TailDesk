@@ -672,6 +672,11 @@ final class TailLinkEngine: @unchecked Sendable {
     private var signalingServer: TailLinkSignalingServer?
     private var configuredHostUDPPort: UInt16 = 0
     private var udpFD: Int32 = -1
+    private var udpConnected = true
+    private var udpPeerAddr = sockaddr_storage()
+    private var udpPeerAddrLen: socklen_t = 0
+    private var rxFromAddr = sockaddr_storage()
+    private var rxFromAddrLen: socklen_t = 0
     private var cipher: TailLinkSessionCipher?
     private var sessionTag: UInt32 = 0
     private var ctrlKey0: UInt64 = 0
@@ -1462,7 +1467,16 @@ final class TailLinkEngine: @unchecked Sendable {
         let tag = derivedCipher.sessionTag
         let cKey = (derivedCipher.ctrlKey0, derivedCipher.ctrlKey1)
         let mtuPayload = (viaTailscale || isTailscaleIP(peerIP)) ? 1172 : 1420
-        guard let (fd, localUDPPort) = Self.openUDPSocket(localPort: targetUDPPort, connectHost: peerIP, connectPort: req.clientUDPPort) else {
+        // Keep the host UDP socket unconnected until the first cryptographically authenticated
+        // client datagram arrives, so symmetric NATs / FlClash Tailscale proxies that rewrite
+        // the client's UDP source IP or port seamlessly latch instead of being dropped.
+        var hostSocketFamily: Int32 = AF_INET6
+        var opened = Self.openUDPSocket(localPort: targetUDPPort, connectHost: nil, connectPort: 0, preferIPv6: true)
+        if opened == nil {
+            hostSocketFamily = AF_INET
+            opened = Self.openUDPSocket(localPort: targetUDPPort, connectHost: nil, connectPort: 0, preferIPv6: false)
+        }
+        guard let (fd, localUDPPort) = opened else {
             return TailLinkConnectResponse(
                 ok: false, sessionID: "", hostPubKey: "", hostUDPPort: 0, maxPayload: mtuPayload,
                 displays: [], encrypt: true,
@@ -1471,6 +1485,7 @@ final class TailLinkEngine: @unchecked Sendable {
                     : L10n.t("Failed to open UDP socket", "无法创建 UDP 通道")
             )
         }
+        let initialPeer = Self.resolveUDPAddress(host: peerIP, port: req.clientUDPPort, family: hostSocketFamily)
 
         lock.lock()
         activePeerEdPub = req.clientEdPub
@@ -1478,7 +1493,18 @@ final class TailLinkEngine: @unchecked Sendable {
         lock.unlock()
 
         onHostPeerConnected?(resolvedPeerName, clientFP, sessionViewOnly)
-        startSession(fd: fd, cipher: derivedCipher, tag: tag, ctrlKey: cKey, payloadMTU: mtuPayload, isHost: true, filePeer: req.clientEdPub, peerLabel: "\(peerIP):\(req.clientUDPPort)")
+        startSession(
+            fd: fd,
+            cipher: derivedCipher,
+            tag: tag,
+            ctrlKey: cKey,
+            payloadMTU: mtuPayload,
+            isHost: true,
+            filePeer: req.clientEdPub,
+            peerLabel: "\(peerIP):\(req.clientUDPPort)",
+            udpAlreadyConnected: false,
+            initialPeerAddr: initialPeer
+        )
         return TailLinkConnectResponse(
             ok: true,
             protoVersion: TailLinkSecurity.protocolVersion,
@@ -1698,9 +1724,30 @@ final class TailLinkEngine: @unchecked Sendable {
 
     // MARK: - Session Management
 
-    private func startSession(fd: Int32, cipher: TailLinkSessionCipher?, tag: UInt32, ctrlKey: (UInt64, UInt64), payloadMTU: Int, isHost: Bool, filePeer: String, peerLabel: String) {
+    private func startSession(
+        fd: Int32,
+        cipher: TailLinkSessionCipher?,
+        tag: UInt32,
+        ctrlKey: (UInt64, UInt64),
+        payloadMTU: Int,
+        isHost: Bool,
+        filePeer: String,
+        peerLabel: String,
+        udpAlreadyConnected: Bool = true,
+        initialPeerAddr: (sockaddr_storage, socklen_t)? = nil
+    ) {
         lock.lock()
         udpFD = fd
+        udpConnected = udpAlreadyConnected
+        if let initial = initialPeerAddr {
+            udpPeerAddr = initial.0
+            udpPeerAddrLen = initial.1
+        } else {
+            udpPeerAddr = sockaddr_storage()
+            udpPeerAddrLen = 0
+        }
+        rxFromAddr = sockaddr_storage()
+        rxFromAddrLen = 0
         self.cipher = cipher
         self.sessionTag = tag
         trafficSnapshot = nil
@@ -2344,14 +2391,26 @@ final class TailLinkEngine: @unchecked Sendable {
                 let batchNow = tlNowNs()
                 var batch = 0
                 while batch < 512 {
-                    let n = Darwin.recv(fd, rxBuf, 2048, 0)
+                    let n: Int
+                    if udpConnected {
+                        n = Darwin.recv(fd, rxBuf, 2048, 0)
+                    } else {
+                        rxFromAddrLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                        n = withUnsafeMutablePointer(to: &rxFromAddr) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                Darwin.recvfrom(fd, rxBuf, 2048, 0, $0, &rxFromAddrLen)
+                            }
+                        }
+                    }
                     if n <= 0 { break }
                     batch += 1
                     guard n >= kTLHeader, rxBuf[0] == kTLMagic else { continue }
-                    rxBytesLocal &+= UInt64(n)
-                    rxFeedbackBytes &+= UInt64(n)
-                    rxTotalBytesSession &+= UInt64(n)
-                    lastPeerActivityNs = batchNow
+                    if udpConnected {
+                        rxBytesLocal &+= UInt64(n)
+                        rxFeedbackBytes &+= UInt64(n)
+                        rxTotalBytesSession &+= UInt64(n)
+                        lastPeerActivityNs = batchNow
+                    }
 
                     if handleIncomingPacket(
                         fd: fd, raw: rxBuf, len: n, decBuf: decBuf, rxFramePlainSlab: rxFramePlainSlab,
@@ -2514,9 +2573,19 @@ final class TailLinkEngine: @unchecked Sendable {
 
     @inline(__always)
     private func reliableSend(_ fd: Int32, _ buf: UnsafeRawPointer, _ len: Int) {
+        if !udpConnected && udpPeerAddrLen == 0 { return }
         var tries = 0
         while tries < 8 {
-            let r = Darwin.send(fd, buf, len, 0)
+            let r: Int
+            if udpConnected {
+                r = Darwin.send(fd, buf, len, 0)
+            } else {
+                r = withUnsafePointer(to: &udpPeerAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.sendto(fd, buf, len, 0, $0, udpPeerAddrLen)
+                    }
+                }
+            }
             if r >= 0 {
                 sentDatagramBytes &+= UInt64(r)
                 return
@@ -2579,20 +2648,34 @@ final class TailLinkEngine: @unchecked Sendable {
         len: Int,
         txScratch: UnsafeMutablePointer<UInt8>
     ) {
+        if !udpConnected && udpPeerAddrLen == 0 { return }
         writeHeader(txScratch, type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: UInt16(len), meta: lastShardLen)
         let wireLen = kTLHeader + len
         var iovs = (
             iovec(iov_base: UnsafeMutableRawPointer(txScratch), iov_len: kTLHeader),
             iovec(iov_base: UnsafeMutableRawPointer(mutating: payload), iov_len: len)
         )
+        let sendConnected = udpConnected
+        var dstAddr = udpPeerAddr
+        let dstLen = udpPeerAddrLen
         withUnsafeMutablePointer(to: &iovs) { ptr in
             ptr.withMemoryRebound(to: iovec.self, capacity: 2) { iovPtr in
                 var msg = msghdr()
                 msg.msg_iov = iovPtr
                 msg.msg_iovlen = len > 0 ? 2 : 1
+                let emit: () -> Int = {
+                    if sendConnected {
+                        return Darwin.sendmsg(fd, &msg, 0)
+                    }
+                    return withUnsafeMutablePointer(to: &dstAddr) { addrPtr in
+                        msg.msg_name = UnsafeMutableRawPointer(addrPtr)
+                        msg.msg_namelen = dstLen
+                        return Darwin.sendmsg(fd, &msg, 0)
+                    }
+                }
                 var tries = 0
                 while tries < 8 {
-                    let r = Darwin.sendmsg(fd, &msg, 0)
+                    let r = emit()
                     if r >= 0 {
                         sentDatagramBytes &+= UInt64(r)
                         break
@@ -3310,6 +3393,35 @@ final class TailLinkEngine: @unchecked Sendable {
 
     // MARK: - RX Handling (Zero-Lock Hot Path)
 
+    /// Latches the host UDP socket onto the client's true NAT/proxy source address once a
+    /// cryptographically authenticated packet arrives (SipHash control MAC or AES-256-GCM).
+    @inline(__always)
+    private func latchPeerIfNeeded(fd: Int32, len: Int, now: UInt64) {
+        if udpConnected { return }
+        rxBytesLocal &+= UInt64(len)
+        rxFeedbackBytes &+= UInt64(len)
+        rxTotalBytesSession &+= UInt64(len)
+        lastPeerActivityNs = now
+        guard rxFromAddrLen > 0 else { return }
+        let addrChanged = (udpPeerAddrLen == 0) || !Self.sockaddrsEqual(udpPeerAddr, udpPeerAddrLen, rxFromAddr, rxFromAddrLen)
+        udpPeerAddr = rxFromAddr
+        udpPeerAddrLen = rxFromAddrLen
+        let rc = withUnsafePointer(to: &rxFromAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, rxFromAddrLen)
+            }
+        }
+        if rc == 0 {
+            udpConnected = true
+        }
+        if addrChanged {
+            for seq in Array(txReliableLane0.keys) {
+                txReliableLane0[seq]?.lastSentNs = 0
+            }
+            onKeyframeReq?()
+        }
+    }
+
     private func handleIncomingPacket(
         fd: Int32,
         raw: UnsafeMutablePointer<UInt8>,
@@ -3339,14 +3451,17 @@ final class TailLinkEngine: @unchecked Sendable {
         switch type {
         case .ping:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
+            latchPeerIfNeeded(fd: fd, len: len, now: now)
             sendTaggedControl(fd: fd, type: .pong, id: id, ck0: ck0, ck1: ck1)
             return false
         case .ltrAck:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
+            latchPeerIfNeeded(fd: fd, len: len, now: now)
             if id != 0 { onLTRAck?(id) }
             return false
         case .refreshReq:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
+            latchPeerIfNeeded(fd: fd, len: len, now: now)
             if let cb = onRefreshReq {
                 cb()
             } else {
@@ -3355,6 +3470,7 @@ final class TailLinkEngine: @unchecked Sendable {
             return false
         case .pong:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
+            latchPeerIfNeeded(fd: fd, len: len, now: now)
             let pongNow = tlNowNs()
             if keyBurst?.accept(id: id, now: pongNow, sentBytes: txTotalBytesSession) == true {
                 if keyBurst?.queueGrew == true {
@@ -3402,6 +3518,7 @@ final class TailLinkEngine: @unchecked Sendable {
             return false
         case .ack:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
+            latchPeerIfNeeded(fd: fd, len: len, now: now)
             if (flags & kTLFlagLane1) != 0 {
                 if txReliableLane1.removeValue(forKey: id) != nil {
                     if id > lane1HighestAcked { lane1HighestAcked = id }
@@ -3434,6 +3551,7 @@ final class TailLinkEngine: @unchecked Sendable {
             return false
         case .nack:
             guard verifyControlMAC(type: type, flags: flags, extra: extra, id: id, shard: shard, total: total, payloadLen: rawPayloadLen16, meta: meta, ck0: ck0, ck1: ck1) else { return false }
+            latchPeerIfNeeded(fd: fd, len: len, now: now)
             let count = Int(shard)
             guard len >= kTLHeader + count * 2, let slotIdx = txRingByFID[id] else { return false }
             let slot = txRing[slotIdx]
@@ -3514,8 +3632,10 @@ final class TailLinkEngine: @unchecked Sendable {
             guard decoded >= 0 else { return false }
             payloadPtr = UnsafePointer(decBuf)
             plainLen = decoded
+            latchPeerIfNeeded(fd: fd, len: len, now: now)
         } else {
             guard cipher == nil, len >= kTLHeader + plainLen else { return false }
+            latchPeerIfNeeded(fd: fd, len: len, now: now)
         }
 
         switch type {
@@ -4589,6 +4709,56 @@ final class TailLinkEngine: @unchecked Sendable {
             }
         }
         return (fd, localPort)
+    }
+
+    private static func resolveUDPAddress(host: String, port: UInt16, family: Int32) -> (sockaddr_storage, socklen_t)? {
+        guard port > 0 else { return nil }
+        let targetHost = (family == AF_INET6 && !host.contains(":")) ? "::ffff:\(host)" : host
+        var hints = addrinfo()
+        hints.ai_family = family
+        hints.ai_socktype = SOCK_DGRAM
+        hints.ai_protocol = IPPROTO_UDP
+        var resPtr: UnsafeMutablePointer<addrinfo>?
+        let rc = getaddrinfo(targetHost, String(port), &hints, &resPtr)
+        guard rc == 0, let first = resPtr else { return nil }
+        defer { freeaddrinfo(first) }
+        guard let sa = first.pointee.ai_addr,
+              Int(first.pointee.ai_addrlen) <= MemoryLayout<sockaddr_storage>.size else { return nil }
+        var storage = sockaddr_storage()
+        withUnsafeMutableBytes(of: &storage) { dst in
+            dst.copyMemory(from: UnsafeRawBufferPointer(start: sa, count: Int(first.pointee.ai_addrlen)))
+        }
+        return (storage, first.pointee.ai_addrlen)
+    }
+
+    private static func sockaddrsEqual(_ a: sockaddr_storage, _ aLen: socklen_t, _ b: sockaddr_storage, _ bLen: socklen_t) -> Bool {
+        guard a.ss_family == b.ss_family, aLen == bLen else { return false }
+        if a.ss_family == sa_family_t(AF_INET) {
+            var sa = a
+            var sb = b
+            return withUnsafeBytes(of: &sa) { ra in
+                withUnsafeBytes(of: &sb) { rb in
+                    let pa = ra.bindMemory(to: sockaddr_in.self).baseAddress!.pointee
+                    let pb = rb.bindMemory(to: sockaddr_in.self).baseAddress!.pointee
+                    return pa.sin_port == pb.sin_port && pa.sin_addr.s_addr == pb.sin_addr.s_addr
+                }
+            }
+        }
+        if a.ss_family == sa_family_t(AF_INET6) {
+            var sa = a
+            var sb = b
+            return withUnsafeBytes(of: &sa) { ra in
+                withUnsafeBytes(of: &sb) { rb in
+                    let pa = ra.bindMemory(to: sockaddr_in6.self).baseAddress!.pointee
+                    let pb = rb.bindMemory(to: sockaddr_in6.self).baseAddress!.pointee
+                    guard pa.sin6_port == pb.sin6_port else { return false }
+                    var ia = pa.sin6_addr
+                    var ib = pb.sin6_addr
+                    return memcmp(&ia, &ib, MemoryLayout<in6_addr>.size) == 0
+                }
+            }
+        }
+        return false
     }
 
     private static func connectUDPSocket(fd: Int32, host: String, port: UInt16, family: Int32 = AF_UNSPEC) -> Bool {

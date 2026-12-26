@@ -55,7 +55,7 @@ final class HEVCEncoder: @unchecked Sendable {
     private var session: VTCompressionSession?
     private var width: Int32 = 0
     private var height: Int32 = 0
-    private var currentBitrateMbps: Double = 16.0
+    private var currentBitrateMbps: Double = 32.0
     private var currentFps: Int32 = 60
     private var forceNextKeyframe = true
     private var forceNextLTRRefresh = false
@@ -273,9 +273,8 @@ final class HEVCEncoder: @unchecked Sendable {
         if rate != nil || keyframePacing.budget != previousBudget {
             applyDynamicPropertiesLocked(rateOnly: true)
         }
-        // Dynamic static/motion QP switching: razor-sharp text when static, smooth when scrolling.
-        // Bypass the 300ms cooldown for an explicit post-scroll settle pass (dirtyRatio == 0.0)
-        // so stopped text snaps immediately to Quality=0.92, while keeping hysteresis during motion.
+        // Dynamic static/motion QP switching: keep text crisp even during rapid scrolling (0.88),
+        // upgrading to 0.94 when static. Bypass cooldown for explicit post-scroll settle pass.
         let wantStatic = dirtyRatio < 0.015
         let wantMotion = dirtyRatio > 0.15
         let settleCrisp = (dirtyRatio == 0.0 && !dynamicStaticMode)
@@ -283,7 +282,7 @@ final class HEVCEncoder: @unchecked Sendable {
             if settleCrisp || (nowNs &- lastQualitySwitchNs >= 300_000_000) {
                 dynamicStaticMode = wantStatic
                 lastQualitySwitchNs = nowNs
-                let q: Double = (dynamicStaticMode && staticSharp) ? 0.92 : 0.72
+                let q: Double = staticSharp ? (dynamicStaticMode ? 0.94 : 0.88) : 0.78
                 VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
             }
         }
@@ -479,9 +478,10 @@ final class HEVCEncoder: @unchecked Sendable {
         let target = keyframePacing.targetMbps(currentBitrateMbps)
         let bps = Int(target * 1_000_000.0)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
-        // Sub-second 250ms burst cap prevents hardware encoder spikes from overflowing shallow Wi-Fi queues.
-        let burstMult: Double = congestionTightCap ? 1.08 : (currentFps >= 90 ? 1.35 : 1.20)
-        let windowSec = 0.25
+        // Allow short 500ms scroll bursts enough bitrate headroom to keep HiDPI text sharp
+        // (TailLink's pacer and SVC-lite enhancement shedding protect network queues cleanly).
+        let burstMult: Double = congestionTightCap ? 1.25 : (currentFps >= 90 ? 1.65 : 1.55)
+        let windowSec = 0.50
         let peakBytesPerWindow = Int((target * burstMult * 1_000_000.0 / 8.0) * windowSec)
         let limits: [CFNumber] = [peakBytesPerWindow as CFNumber, windowSec as CFNumber]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
@@ -495,7 +495,7 @@ final class HEVCEncoder: @unchecked Sendable {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: clockHintFps as CFNumber)
         let baseFps = Double(max(15, currentFps / 2))
         _ = VTSessionSetProperty(s, key: kVTCompressionPropertyKey_BaseLayerFrameRate, value: baseFps as CFNumber)
-        let q: Double = (dynamicStaticMode && staticSharp) ? 0.92 : (staticSharp ? 0.84 : 0.72)
+        let q: Double = staticSharp ? (dynamicStaticMode ? 0.94 : 0.88) : 0.78
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: q as CFNumber)
     }
 

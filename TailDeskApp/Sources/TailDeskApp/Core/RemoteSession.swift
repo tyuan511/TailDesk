@@ -676,7 +676,7 @@ final class RemoteSession: Identifiable {
         var cfg = qualityConfig
         if mbps <= 0 {
             cfg.preset = .auto
-            cfg.maxBitrateMbps = 40
+            cfg.maxBitrateMbps = 60
             cfg.minBitrateMbps = 4
             cfg.staticSharp = true
             applyQualityConfig(cfg)

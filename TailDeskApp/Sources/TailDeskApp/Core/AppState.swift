@@ -1492,12 +1492,14 @@ final class AppState {
 
     private func evaluateDynamicResolution(targetMbps: Double) {
         guard isHostRoleActive, sessionState == "connected", hostQuality.preset == .auto else { return }
+        // Protect native Retina sharpness during normal scrolling/browsing; only downscale
+        // under sustained severe bandwidth starvation (< 8 Mbps) and recover promptly (>= 10.5 Mbps).
         let desiredScale: Double
-        if targetMbps < 7.0 {
-            desiredScale = 0.55
-        } else if targetMbps < 13.5 {
-            desiredScale = 0.75
-        } else if targetMbps >= 16.5 {
+        if targetMbps < 4.5 {
+            desiredScale = 0.60
+        } else if targetMbps < 8.0 {
+            desiredScale = 0.80
+        } else if targetMbps >= 10.5 {
             desiredScale = 1.0
         } else {
             return
@@ -1505,7 +1507,7 @@ final class AppState {
         guard abs(desiredScale - dynamicScale) > 0.01 else { return }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let isDowngrade = desiredScale < dynamicScale
-        let cooldownNs: UInt64 = isDowngrade ? 2_500_000_000 : 4_500_000_000
+        let cooldownNs: UInt64 = isDowngrade ? 3_500_000_000 : 2_500_000_000
         if lastDynamicScaleNs != 0 && nowNs &- lastDynamicScaleNs < cooldownNs {
             return
         }
@@ -2114,7 +2116,7 @@ final class AppState {
         var cfg = qualityConfig
         if mbps <= 0 {
             cfg.preset = .auto
-            cfg.maxBitrateMbps = 40
+            cfg.maxBitrateMbps = 60
             cfg.minBitrateMbps = 4
             cfg.staticSharp = true
             applyQualityConfig(cfg)

@@ -48,7 +48,7 @@ struct SettingsView: View {
                 SettingsRow(
                     title: L10n.t("Target Bitrate", "目标码率"),
                     subtitle: state.currentBitrateChoice == 0
-                        ? L10n.t("Dynamically adapts to network bandwidth (up to 40 Mbps)", "根据网络带宽自动动态调节（最高 40 Mbps）")
+                        ? L10n.t("Dynamically adapts to network bandwidth (up to 60 Mbps)", "根据网络带宽自动动态调节（最高 60 Mbps）")
                         : L10n.t("Fixed cap at \(state.currentBitrateChoice) Mbps", "固定上限 \(state.currentBitrateChoice) Mbps")
                 ) {
                     Picker(L10n.t("Target Bitrate", "目标码率"), selection: Binding(
@@ -314,15 +314,8 @@ struct SettingsView: View {
                         SettingsDivider()
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(peer.name)
-                                        .font(.callout.weight(.medium))
-                                    Text(peer.viaTailscale ? "Tailscale" : L10n.t("LAN", "局域网"))
-                                        .font(.caption2.weight(.medium))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background((peer.viaTailscale ? Color.blue : Color.green).opacity(0.15), in: Capsule())
-                                }
+                                Text(peer.name)
+                                    .font(.callout.weight(.medium))
                                 Text(peer.deviceID)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
@@ -620,9 +613,6 @@ struct SettingsView: View {
                                                 .foregroundStyle(rec.direction == "incoming" ? .green : .cyan)
                                             Text(rec.peerName)
                                                 .font(.caption2.weight(.medium))
-                                            Text("(\(rec.pathType))")
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
                                             Spacer()
                                             Text("\(rec.durationSeconds)s")
                                                 .font(.caption2.monospacedDigit())

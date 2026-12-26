@@ -669,8 +669,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         onPixelBuffer?(frame.buffer, safePts, frame.dirty, frame.displayNs, frame.arrivalNs)
 
         // Post-scroll crisp refinement: when motion stops, macOS stops delivering .complete
-        // frames, leaving the softer motion-QP frame on screen. Arm a single 180ms settle pass
-        // that re-submits the latest frame with dirtyRatio = 0.0 so HEVC upgrades to Quality=0.92.
+        // frames. Arm a fast 90ms settle pass that re-submits the latest frame with dirtyRatio = 0.0
+        // so HEVC upgrades immediately from motion Quality=0.88 to static Quality=0.94.
         crispSettleTimer?.cancel()
         crispSettleTimer = nil
         if frame.dirty > 0.05 {
@@ -681,10 +681,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 self.lastEmittedFrame = nil
                 self.crispSettleTimer?.cancel()
                 self.crispSettleTimer = nil
-                let crispPts = self.monotonicPts(CMTimeAdd(settled.pts, CMTime(value: 180, timescale: 1000)))
+                let crispPts = self.monotonicPts(CMTimeAdd(settled.pts, CMTime(value: 90, timescale: 1000)))
                 self.onPixelBuffer?(settled.buffer, crispPts, 0.0, 0, tailDeskUptimeNs())
             }
-            timer.schedule(deadline: .now() + .milliseconds(180))
+            timer.schedule(deadline: .now() + .milliseconds(90))
             crispSettleTimer = timer
             timer.activate()
         } else {

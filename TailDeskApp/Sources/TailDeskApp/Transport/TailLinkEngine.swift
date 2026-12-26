@@ -1966,7 +1966,7 @@ final class TailLinkEngine: @unchecked Sendable {
         keyBurst = nil
         keyBackoffUntilNs = 0
         keyDrainUntilNs = 0
-        targetBitrateMbps = max(q.minBitrateMbps, min(q.maxBitrateMbps, q.preset == .sharp ? 36.0 : (q.preset == .balanced ? 20.0 : 24.0)))
+        targetBitrateMbps = max(q.minBitrateMbps, min(q.maxBitrateMbps, q.preset == .sharp ? 45.0 : (q.preset == .balanced ? 24.0 : 32.0)))
         lastEmittedBitrateMbps = targetBitrateMbps
         activeFecK = 0
         observedRemoteLossPct = 0

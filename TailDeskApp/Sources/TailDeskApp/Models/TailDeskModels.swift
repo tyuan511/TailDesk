@@ -200,9 +200,9 @@ enum QualityPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     func defaultConfig() -> QualityConfig {
         switch self {
         case .auto:
-            QualityConfig(preset: .auto, maxBitrateMbps: 40, minBitrateMbps: 4, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: true, wifiPacing: true)
+            QualityConfig(preset: .auto, maxBitrateMbps: 60, minBitrateMbps: 4, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: true, wifiPacing: true)
         case .sharp:
-            QualityConfig(preset: .sharp, maxBitrateMbps: 50, minBitrateMbps: 10, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: true, staticSharp: true, hidpi: true, wifiPacing: true)
+            QualityConfig(preset: .sharp, maxBitrateMbps: 70, minBitrateMbps: 10, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: true, staticSharp: true, hidpi: true, wifiPacing: true)
         case .balanced:
             QualityConfig(preset: .balanced, maxBitrateMbps: 28, minBitrateMbps: 5, targetFps: 60, scale: 1.0, prefer444: false, prefer10bit: false, staticSharp: true, hidpi: true, wifiPacing: true)
         case .lowLatency:

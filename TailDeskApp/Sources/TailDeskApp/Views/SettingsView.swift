@@ -899,14 +899,19 @@ private struct UpdateSettings: View {
                         if updater.canInstall {
                             Button(L10n.t("Install & Restart…", "安装并重启…")) { confirmRestart = true }
                                 .buttonStyle(.glassProminent)
-                                .disabled(!state.canInstallUpdate)
+                                .disabled(!state.canInstallUpdateInteractively)
                         } else if !updater.busy {
                             Button(L10n.t("Download Update", "下载更新")) { updater.download() }
                                 .buttonStyle(.glassProminent)
                         }
                     }
-                    if updater.canInstall && !state.canInstallUpdate {
-                        Text(UpdateFailure.busy.localizedDescription).font(.caption).foregroundStyle(.secondary)
+                    if updater.canInstall && !state.canInstallUpdateInteractively {
+                        Text(L10n.t(
+                            "Finish active file transfers, resolve pending approvals, and close any other TailDesk instances first.",
+                            "请先完成正在进行的文件传输与配对确认，并关闭其他 TailDesk 实例。"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                     if updater.phase == .downloading {
                         HStack {
@@ -942,10 +947,18 @@ private struct UpdateSettings: View {
         .alert(L10n.t("Restart TailDesk to install?", "安装更新并重启 TailDesk？"), isPresented: $confirmRestart) {
             Button(L10n.t("Cancel", "取消"), role: .cancel) {}
             Button(L10n.t("Install & Restart", "安装并重启")) {
-                if state.canInstallUpdate { updater.installAndRestart() }
+                state.installUpdateAndRestart()
             }
         } message: {
-            Text(L10n.t("The host service will briefly stop during restart.", "重启期间被控服务会短暂停止。"))
+            Text(state.hasActiveSessionsForUpdate
+                ? L10n.t(
+                    "Active remote sessions will briefly pause during restart and reconnect automatically once the update finishes.",
+                    "重启更新期间会短暂中断当前远程连接，新版启动后将自动重连恢复画面。"
+                )
+                : L10n.t(
+                    "The host service will briefly stop during restart.",
+                    "重启期间被控服务会短暂停止。"
+                ))
         }
     }
 }

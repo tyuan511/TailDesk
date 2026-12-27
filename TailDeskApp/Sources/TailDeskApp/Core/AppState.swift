@@ -119,11 +119,27 @@ final class AppState {
 
     var supportsUpdates: Bool { devHostPort == nil && benchScene == nil && benchConnectTarget == nil }
 
+    /// Strict idle gate used for silent quit-time auto-install (`finishOnQuit`).
     var canInstallUpdate: Bool {
         supportsUpdates && sessions.isEmpty && connectingHostKeys.isEmpty && sessionState != "connected"
             && incomingSessionApproval == nil && incomingPairingRequest == nil
             && !transfers.contains { !$0.completed }
             && NSRunningApplication.runningApplications(withBundleIdentifier: UpdateChecker.bundleID).count <= 1
+    }
+
+    /// Interactive gate used when the user explicitly clicks "Install & Restart":
+    /// allows updating during active remote desktop sessions (which auto-reconnect after restart),
+    /// while still blocking active file transfers, pending approvals, or duplicate instances.
+    var canInstallUpdateInteractively: Bool {
+        supportsUpdates
+            && !isRestartingForUpdate
+            && incomingSessionApproval == nil && incomingPairingRequest == nil
+            && !transfers.contains { !$0.completed }
+            && NSRunningApplication.runningApplications(withBundleIdentifier: UpdateChecker.bundleID).count <= 1
+    }
+
+    var hasActiveSessionsForUpdate: Bool {
+        !sessions.isEmpty || !connectingHostKeys.isEmpty || (isHostRoleActive && sessionState == "connected")
     }
 
     struct TakeoverPrompt: Identifiable, Sendable {
@@ -260,6 +276,9 @@ final class AppState {
     private var captureTask: Task<Void, Never>?
     private var captureRecoveryTask: Task<Void, Never>?
     private var captureAutoRecoveryTimestamps: [UInt64] = []
+    private var deferredAutoLockTask: Task<Void, Never>?
+    private var deferAutoLockForClientUpdate = false
+    private(set) var isRestartingForUpdate = false
     private var prewarmTask: Task<Void, Never>?
     private var hostSessionGen: UInt64 = 0
     private var toastTask: Task<Void, Never>?
@@ -508,6 +527,7 @@ final class AppState {
             if let target = self.benchConnectTarget {
                 self.runAutomatedBenchClient(host: target.host, port: target.port)
             } else if self.devHostPort == nil && !self.isLoginWindowHost {
+                self.restorePostUpdateSessionsIfNeeded()
                 await refreshTailscaleAndProbes()
                 self.startAutoDiscoveryLoop()
             }
@@ -776,6 +796,9 @@ final class AppState {
                     self.captureRecoveryTask?.cancel()
                     self.captureRecoveryTask = nil
                     self.captureAutoRecoveryTimestamps.removeAll()
+                    self.deferredAutoLockTask?.cancel()
+                    self.deferredAutoLockTask = nil
+                    self.deferAutoLockForClientUpdate = false
                     self.updatePowerAssertions()
                     if self.isHostRoleActive {
                         self.powerAssertions.wakeDisplay()
@@ -858,9 +881,15 @@ final class AppState {
                         await prevCapture?.value
                         guard self.hostSessionGen == gen, self.sessionState != "connected" else { return }
                         await self.capture.stop()
-                        if self.autoLockOnDisconnect && self.devHostPort == nil && self.benchScene == nil && self.benchConnectTarget == nil {
-                            PrivacyShield.lockHostScreen()
-                            self.appendLog(L10n.t("Remote disconnected; locked local screen", "远端已断开，已自动锁定本机屏幕"))
+                        let shouldDeferLock = self.deferAutoLockForClientUpdate
+                        self.deferAutoLockForClientUpdate = false
+                        if self.autoLockOnDisconnect && !self.isRestartingForUpdate && self.devHostPort == nil && self.benchScene == nil && self.benchConnectTarget == nil {
+                            if shouldDeferLock {
+                                self.scheduleDeferredAutoLockAfterClientUpdate(gen: gen)
+                            } else {
+                                PrivacyShield.lockHostScreen()
+                                self.appendLog(L10n.t("Remote disconnected; locked local screen", "远端已断开，已自动锁定本机屏幕"))
+                            }
                         }
                     }
                 }
@@ -1070,6 +1099,107 @@ final class AppState {
         proc.arguments = ["-c", "sleep 0.6; open -n \"$1\"", "_", bundlePath]
         try? proc.run()
         NSApp.terminate(nil)
+    }
+
+    private struct PostUpdateReopenPayload: Codable {
+        let savedAt: TimeInterval
+        let machines: [MachineRecord]
+    }
+
+    private static let postUpdateReopenKey = "updates.reopenSessions"
+
+    /// Installs a staged update and restarts TailDesk while coordinating automatic reconnection
+    /// for both incoming host sessions (`host_updating`) and outgoing viewer sessions (`updates.reopenSessions`).
+    func installUpdateAndRestart() {
+        guard canInstallUpdateInteractively, updater.canInstall else { return }
+        isRestartingForUpdate = true
+        let nextVersion = updater.release?.version.text ?? ""
+        var needsFlushDelay = false
+
+        // 1. If we are currently hosting a remote viewer, tell it we are updating so it holds the
+        //    window open, ignores our shutdown `.bye`, and fast-reconnects once the new app launches.
+        if isHostRoleActive && sessionState == "connected" {
+            if let json = encodeControlJSON(["type": "host_updating", "version": nextVersion]) {
+                bridge.sendControlJSON(json)
+                needsFlushDelay = true
+            }
+        }
+
+        // 2. If we have active outgoing viewer sessions, persist them for automatic reopen after restart
+        //    and let each remote host defer `autoLockOnDisconnect` briefly while we restart.
+        let activeOutgoing = sessions.values.filter { !$0.isClosed }
+        if !activeOutgoing.isEmpty {
+            let records: [MachineRecord] = activeOutgoing.map { session in
+                var m = session.machine
+                m.pin = ""
+                return m
+            }
+            if let encoded = try? JSONEncoder().encode(PostUpdateReopenPayload(
+                savedAt: Date().timeIntervalSince1970,
+                machines: records
+            )) {
+                UserDefaults.standard.set(encoded, forKey: Self.postUpdateReopenKey)
+            }
+            for session in activeOutgoing where session.isConnected {
+                session.notifyClientUpdating()
+                needsFlushDelay = true
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            if needsFlushDelay {
+                try? await Task.sleep(for: .milliseconds(180))
+            }
+            guard let self else { return }
+            let started = self.updater.installAndRestart()
+            if !started {
+                self.isRestartingForUpdate = false
+                UserDefaults.standard.removeObject(forKey: Self.postUpdateReopenKey)
+            }
+        }
+    }
+
+    private func restorePostUpdateSessionsIfNeeded() {
+        guard let data = UserDefaults.standard.data(forKey: Self.postUpdateReopenKey) else { return }
+        // Always consume immediately so a stale record can never loop on future launches.
+        UserDefaults.standard.removeObject(forKey: Self.postUpdateReopenKey)
+        guard let payload = try? JSONDecoder().decode(PostUpdateReopenPayload.self, from: data) else { return }
+        let age = Date().timeIntervalSince1970 - payload.savedAt
+        guard age >= -5 && age <= 90, !payload.machines.isEmpty else { return }
+
+        bringMainWindowToFront()
+        let savedMachines = payload.machines
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let self else { return }
+            for saved in savedMachines {
+                let target = self.machines.first(where: { $0.id == saved.id })
+                    ?? self.machines.first(where: { $0.host == saved.host && $0.port == saved.port })
+                    ?? saved
+                self.requestConnect(to: target)
+            }
+            self.showToast(L10n.t("Update complete; reconnecting previous session…", "更新完成，正在自动重连先前的远程会话…"))
+        }
+    }
+
+    private func scheduleDeferredAutoLockAfterClientUpdate(gen: UInt64) {
+        deferredAutoLockTask?.cancel()
+        appendLog(L10n.t(
+            "Remote controller is updating; deferring auto-lock for 30s while waiting for reconnect",
+            "主控端正在更新重启，已暂缓自动锁屏 30 秒等待重连"
+        ))
+        deferredAutoLockTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(30))
+            guard let self, !Task.isCancelled, self.hostSessionGen == gen,
+                  self.sessionState != "connected", self.autoLockOnDisconnect,
+                  !self.isRestartingForUpdate else { return }
+            self.deferredAutoLockTask = nil
+            PrivacyShield.lockHostScreen()
+            self.appendLog(L10n.t(
+                "Updating controller did not reconnect within 30s; locked local screen",
+                "主控端更新后 30 秒内未重连，已自动锁定本机屏幕"
+            ))
+        }
     }
 
     func retryHostCapture() {
@@ -1579,6 +1709,9 @@ final class AppState {
         captureRecoveryTask?.cancel()
         captureRecoveryTask = nil
         captureAutoRecoveryTimestamps.removeAll()
+        deferredAutoLockTask?.cancel()
+        deferredAutoLockTask = nil
+        deferAutoLockForClientUpdate = false
         powerAssertions.setLockScreenKeepAwake(false)
         matchResolutionTask?.cancel()
         matchResolutionTask = nil
@@ -2908,6 +3041,10 @@ final class AppState {
         case "retry_capture":
             if isHostRoleActive {
                 retryHostCapture()
+            }
+        case "client_updating":
+            if isHostRoleActive && sessionState == "connected" {
+                deferAutoLockForClientUpdate = true
             }
         case "quality_config":
             if isHostRoleActive,

@@ -46,6 +46,8 @@ final class RemoteSession: Identifiable {
     var remoteCaptureErrorCode: String? = nil
     var remoteCaptureErrorMessage: String? = nil
     var hasDecodedFirstFrame: Bool = false
+    var remoteHostUpdating: Bool = false
+    var remoteUpdatingVersion: String = ""
     var autoUnlockOnConnect: Bool = false
     var hasSavedUnlockPassword: Bool = false
     var laserAnnotateMode: Bool = false
@@ -143,6 +145,7 @@ final class RemoteSession: Identifiable {
     }
 
     private let peerByeState = PeerByeState()
+    private let hostUpdatingState = PeerByeState()
     private var toastTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
@@ -265,11 +268,18 @@ final class RemoteSession: Identifiable {
                 self.sessionMessage = msg
                 self.onLog?("[\(self.machine.name)] [\(state)] \(msg)")
                 if state == "connected" {
+                    let wasHostUpdating = self.hostUpdatingState.isSet() || self.remoteHostUpdating
+                    self.hostUpdatingState.reset()
+                    self.remoteHostUpdating = false
+                    self.remoteUpdatingVersion = ""
                     self.isConnected = true
                     self.connectedAtEpoch = UInt64(Date().timeIntervalSince1970)
                     self.reconnectTask?.cancel()
                     self.isReconnecting = false
                     self.reconnectAttempt = 0
+                    if wasHostUpdating {
+                        self.showToast(L10n.t("Remote Mac updated and reconnected", "远端更新完成，已自动重连"))
+                    }
                     self.autoUnlockAttemptedThisConnection = false
                     self.remoteUnlockError = nil
                     self.remoteLockPromptDismissed = false
@@ -321,13 +331,20 @@ final class RemoteSession: Identifiable {
                     self.laserAnnotateMode = false
                     self.remoteCursorShape = .arrow
                     self.decoder.invalidate()
-                    if self.peerByeState.isSet() {
+                    if self.peerByeState.isSet() && !self.hostUpdatingState.isSet() {
                         self.disconnectReason = L10n.t("Host ended the session", "对方已断开连接")
                         self.onDisconnectedByPeer?(self.machine.name)
                         self.disconnect()
                     } else if !self.userInitiatedDisconnect && !self.isClosed {
-                        self.disconnectReason = msg.isEmpty ? L10n.t("Network connection interrupted", "网络连接已中断") : msg
-                        self.scheduleReconnect()
+                        if self.hostUpdatingState.isSet() {
+                            self.peerByeState.reset()
+                            self.remoteHostUpdating = true
+                            self.disconnectReason = nil
+                            self.scheduleReconnect()
+                        } else {
+                            self.disconnectReason = msg.isEmpty ? L10n.t("Network connection interrupted", "网络连接已中断") : msg
+                            self.scheduleReconnect()
+                        }
                     }
                 }
             }
@@ -456,7 +473,7 @@ final class RemoteSession: Identifiable {
             guard !userInitiatedDisconnect, !isClosed else {
                 return .failure(TailDeskError(message: L10n.t("Session closed", "会话已关闭")))
             }
-            if candidateHosts.count > 1 {
+            if candidateHosts.count > 1 && (!hostUpdatingState.isSet() || reconnectAttempt > 3) {
                 // Multi-path failover: cycle between LAN and Tailscale alternate addresses on reconnect!
                 candidateHostIndex = (candidateHostIndex + 1) % candidateHosts.count
                 activeHostAddress = candidateHosts[candidateHostIndex]
@@ -465,6 +482,9 @@ final class RemoteSession: Identifiable {
         } else {
             userInitiatedDisconnect = false
             peerByeState.reset()
+            hostUpdatingState.reset()
+            remoteHostUpdating = false
+            remoteUpdatingVersion = ""
             isClosed = false
             remoteDisplays = []
             reconnectAttempt = 0
@@ -617,8 +637,23 @@ final class RemoteSession: Identifiable {
         reconnectTask?.cancel()
         reconnectAttempt += 1
         isReconnecting = true
-        let delay = min(15.0, pow(2.0, Double(min(reconnectAttempt - 1, 4))))
-        sessionMessage = String(format: L10n.t("Connection lost. Reconnecting in %.0fs (attempt %d)…", "网络中断，%.0fs 后自动重连（第 %d 次）…"), delay, reconnectAttempt)
+        let updating = hostUpdatingState.isSet()
+        let delay: Double
+        if updating {
+            let schedule: [Double] = [1.5, 2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 5.0]
+            delay = schedule[min(reconnectAttempt - 1, schedule.count - 1)]
+            let verSuffix = remoteUpdatingVersion.isEmpty ? "" : " v\(remoteUpdatingVersion)"
+            sessionMessage = String(
+                format: L10n.t(
+                    "Remote Mac is updating%@. Waiting to reconnect in %.0fs (attempt %d)…",
+                    "远端正在更新%@并重启，%.0f 秒后自动重连（第 %d 次）…"
+                ),
+                verSuffix, delay.rounded(), reconnectAttempt
+            )
+        } else {
+            delay = min(15.0, pow(2.0, Double(min(reconnectAttempt - 1, 4))))
+            sessionMessage = String(format: L10n.t("Connection lost. Reconnecting in %.0fs (attempt %d)…", "网络中断，%.0fs 后自动重连（第 %d 次）…"), delay, reconnectAttempt)
+        }
         onLog?("[\(machine.name)] \(sessionMessage)")
 
         reconnectTask = Task { @MainActor [weak self] in
@@ -1568,7 +1603,19 @@ final class RemoteSession: Identifiable {
             }
         case "clipboard_text", "clipboard_begin", "clipboard_chunk", "clipboard_end":
             clipboardSync.handleControlMessage(type: type, obj: obj)
+        case "host_updating":
+            let ver = (obj["version"] as? String) ?? ""
+            hostUpdatingState.mark()
+            remoteHostUpdating = true
+            remoteUpdatingVersion = ver
+            remoteCaptureErrorCode = nil
+            remoteCaptureErrorMessage = nil
+            sessionMessage = ver.isEmpty
+                ? L10n.t("Remote Mac is updating and restarting. Reconnecting automatically…", "远端 Mac 正在更新并重启，即将自动重连…")
+                : L10n.t("Remote Mac is updating to v\(ver). Reconnecting automatically…", "远端 Mac 正在更新至 v\(ver) 并重启，即将自动重连…")
+            showToast(sessionMessage)
         case "bye":
+            guard !hostUpdatingState.isSet() else { break }
             peerByeState.mark()
             onDisconnectedByPeer?(machine.name)
             disconnect()
@@ -1580,6 +1627,13 @@ final class RemoteSession: Identifiable {
             }
         default:
             break
+        }
+    }
+
+    func notifyClientUpdating() {
+        guard isConnected, !isClosed else { return }
+        if let json = encodeControlJSON(["type": "client_updating"]) {
+            bridge.sendControlJSON(json)
         }
     }
 

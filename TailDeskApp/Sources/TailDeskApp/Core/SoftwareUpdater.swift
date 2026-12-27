@@ -158,16 +158,19 @@ final class SoftwareUpdater {
         }
     }
 
-    func installAndRestart() {
-        guard let update = prepared, !busy else { return }
+    @discardableResult
+    func installAndRestart() -> Bool {
+        guard let update = prepared, !busy else { return false }
         phase = .installing
         do {
             try UpdateInstaller.install(update, restart: true)
             prepared = nil
             NSApp.terminate(nil)
+            return true
         } catch {
             if case UpdateFailure.rollback = error { prepared = nil }
             fail(error, token: generation)
+            return false
         }
     }
 

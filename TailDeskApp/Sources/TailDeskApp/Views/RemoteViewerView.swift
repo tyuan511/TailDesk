@@ -455,9 +455,11 @@ private struct ViewerConnectingOverlay: View {
                             ? L10n.t("Remote Mac Needs Screen Recording", "远端 Mac 缺少屏幕录制权限")
                             : (hasCaptureError
                                 ? L10n.t("Remote Screen Capture Failed", "远端屏幕采集启动失败")
-                                : (session.isReconnecting
-                                    ? L10n.t("Reconnecting to \(session.machine.name)…", "正在重新连接 \(session.machine.name)…")
-                                    : L10n.t("Connecting to \(session.machine.name)…", "正在连接 \(session.machine.name)…"))))
+                                : (session.remoteHostUpdating
+                                    ? L10n.t("Updating \(session.machine.name)…", "等待 \(session.machine.name) 更新重启…")
+                                    : (session.isReconnecting
+                                        ? L10n.t("Reconnecting to \(session.machine.name)…", "正在重新连接 \(session.machine.name)…")
+                                        : L10n.t("Connecting to \(session.machine.name)…", "正在连接 \(session.machine.name)…")))))
                             .font(.system(size: 15, weight: .semibold))
                             .lineLimit(1)
 

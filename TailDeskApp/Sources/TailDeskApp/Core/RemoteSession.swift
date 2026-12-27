@@ -45,6 +45,7 @@ final class RemoteSession: Identifiable {
     var remoteLockPromptDismissed: Bool = false
     var remoteCaptureErrorCode: String? = nil
     var remoteCaptureErrorMessage: String? = nil
+    var hasDecodedFirstFrame: Bool = false
     var autoUnlockOnConnect: Bool = false
     var hasSavedUnlockPassword: Bool = false
     var laserAnnotateMode: Bool = false
@@ -131,6 +132,13 @@ final class RemoteSession: Identifiable {
 
         func reset() { lock.withLock { received = false } }
         func mark() { lock.withLock { received = true } }
+        func markIfUnset() -> Bool {
+            lock.withLock {
+                if received { return false }
+                received = true
+                return true
+            }
+        }
         func isSet() -> Bool { lock.withLock { received } }
     }
 
@@ -288,6 +296,7 @@ final class RemoteSession: Identifiable {
                     self.startupKeyframeTask?.cancel()
                     self.startupKeyframeTask = nil
                     self.firstFrameDecodedState.reset()
+                    self.hasDecodedFirstFrame = false
                     self.browseTimeoutTask?.cancel()
                     self.browseTimeoutTask = nil
                     self.remoteBrowseLoading = false
@@ -404,7 +413,15 @@ final class RemoteSession: Identifiable {
 
         decoder.onDecodedFrame = { [weak self] pb, ptsUs, decMs, timing in
             self?.frameRelay.render(pb, ptsUs: ptsUs, timing: timing)
-            self?.firstFrameDecodedState.mark()
+            let isFirstFrame = self?.firstFrameDecodedState.markIfUnset() ?? false
+            if isFirstFrame {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.hasDecodedFirstFrame = true
+                    self.remoteCaptureErrorCode = nil
+                    self.remoteCaptureErrorMessage = nil
+                }
+            }
             guard let sample = self?.decodeMeter.record(decMs) else { return }
             Task { @MainActor in
                 guard let self else { return }
@@ -460,6 +477,7 @@ final class RemoteSession: Identifiable {
         }
         renderFps = 0
         firstFrameDecodedState.reset()
+        hasDecodedFirstFrame = false
         startupKeyframeTask?.cancel()
         startupKeyframeTask = nil
         decodeMeter.reset()
@@ -633,7 +651,9 @@ final class RemoteSession: Identifiable {
     /// dropped during NAT latching, MTU probing, or host encoder reconfiguration.
     private func armStartupKeyframeWatchdog() {
         startupKeyframeTask?.cancel()
-        firstFrameDecodedState.reset()
+        if !hasDecodedFirstFrame {
+            firstFrameDecodedState.reset()
+        }
         startupKeyframeTask = Task { @MainActor [weak self] in
             for delayMs in [450, 750, 1000] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
@@ -1407,13 +1427,7 @@ final class RemoteSession: Identifiable {
                 is10Bit: codecStatus.bitDepth >= 10,
                 is444: codecStatus.chroma == "4:4:4"
             )
-            if let w = obj["width"] as? NSNumber {
-                codecStatus.width = w.uint32Value
-                if w.uint32Value > 0 {
-                    remoteCaptureErrorCode = nil
-                    remoteCaptureErrorMessage = nil
-                }
-            }
+            if let w = obj["width"] as? NSNumber { codecStatus.width = w.uint32Value }
             if let h = obj["height"] as? NSNumber { codecStatus.height = h.uint32Value }
         case "host_capture_error":
             let code = (obj["code"] as? String) ?? "capture_failed"
@@ -1572,6 +1586,8 @@ final class RemoteSession: Identifiable {
     func requestHostRetryCapture() {
         remoteCaptureErrorCode = nil
         remoteCaptureErrorMessage = nil
+        firstFrameDecodedState.reset()
+        hasDecodedFirstFrame = false
         sessionMessage = L10n.t("Requesting remote screen capture…", "正在重试请求远端画面…")
         if let json = encodeControlJSON(["type": "retry_capture"]) {
             bridge.sendControlJSON(json)

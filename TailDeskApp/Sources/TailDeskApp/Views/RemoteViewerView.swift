@@ -59,11 +59,11 @@ struct RemoteViewerView: View {
 
                 ViewerZoomPill(session: session)
 
-                if session.isConnected && session.remoteScreenLocked && !session.remoteLockPromptDismissed {
+                if session.isConnected && session.remoteScreenLocked && !session.remoteLockPromptDismissed && session.remoteCaptureErrorCode == nil {
                     ViewerRemoteUnlockOverlay(session: session)
                 }
 
-                if session.isReconnecting || session.remoteCaptureErrorCode != nil || (session.codecStatus.width == 0 && !session.remoteScreenLocked) {
+                if session.isReconnecting || session.remoteCaptureErrorCode != nil || (!session.hasDecodedFirstFrame && !session.remoteScreenLocked) {
                     ViewerConnectingOverlay(session: session, onClose: closeViewer)
                 }
 

@@ -258,6 +258,8 @@ final class AppState {
     private let inputDecoder = JSONDecoder()
 
     private var captureTask: Task<Void, Never>?
+    private var captureRecoveryTask: Task<Void, Never>?
+    private var captureAutoRecoveryTimestamps: [UInt64] = []
     private var prewarmTask: Task<Void, Never>?
     private var hostSessionGen: UInt64 = 0
     private var toastTask: Task<Void, Never>?
@@ -544,10 +546,11 @@ final class AppState {
         refreshSystemServiceStatus()
     }
 
-    private func updatePowerAssertions() {
+    private func updatePowerAssertions(forcePreventDisplay: Bool = false) {
         let preventSys = preventSleepWhileHosting && isHosting
-        let preventDisp = preventSleepWhileHosting && isHosting && sessionState == "connected"
+        let preventDisp = preventSleepWhileHosting && isHosting && (sessionState == "connected" || forcePreventDisplay)
         powerAssertions.update(preventSystem: preventSys, preventDisplay: preventDisp)
+        powerAssertions.setLockScreenKeepAwake(preventDisp && hostWasLocked && isHostRoleActive)
     }
 
     func applyDockIconPolicy() {
@@ -697,6 +700,7 @@ final class AppState {
             guard let self, self.isHostRoleActive, self.sessionState == "connected" else { return }
             let transitionedFromLocked = self.hostWasLocked && !status.locked
             self.hostWasLocked = status.locked
+            self.powerAssertions.setLockScreenKeepAwake(status.locked && self.preventSleepWhileHosting)
             self.sendHostLockStateToClient(status)
             if transitionedFromLocked {
                 self.capture.invalidateContentCache()
@@ -719,6 +723,9 @@ final class AppState {
                 self.hostSessionViewOnly = viewOnly
                 self.hostConnectedAtEpoch = UInt64(Date().timeIntervalSince1970)
                 self.hostChatMessages.removeAll()
+                // Acquire PreventUserIdleDisplaySleep BEFORE declaring UserIsActive so powerd
+                // does not arm a 10s lock-screen dim-to-sleep timer when the display wakes.
+                self.updatePowerAssertions(forcePreventDisplay: true)
                 self.powerAssertions.wakeDisplay()
                 self.syncHostControlBar()
                 if self.devHostPort == nil && self.benchScene == nil {
@@ -766,6 +773,10 @@ final class AppState {
                 self.appendLog("[\(state)] \(msg)")
                 if state == "connected" {
                     self.hostSessionGen &+= 1
+                    self.captureRecoveryTask?.cancel()
+                    self.captureRecoveryTask = nil
+                    self.captureAutoRecoveryTimestamps.removeAll()
+                    self.updatePowerAssertions()
                     if self.isHostRoleActive {
                         self.powerAssertions.wakeDisplay()
                         self.audioPlayer.start()
@@ -776,7 +787,6 @@ final class AppState {
                     self.reconnectTask?.cancel()
                     self.isReconnecting = false
                     self.reconnectAttempt = 0
-                    self.updatePowerAssertions()
                     if self.clipboardSyncEnabled {
                         self.clipboardSync.start()
                     }
@@ -792,6 +802,10 @@ final class AppState {
                 } else if state == "disconnected" || (state == "listening" && wasConnected) {
                     self.hostSessionGen &+= 1
                     let gen = self.hostSessionGen
+                    self.captureRecoveryTask?.cancel()
+                    self.captureRecoveryTask = nil
+                    self.captureAutoRecoveryTimestamps.removeAll()
+                    self.powerAssertions.setLockScreenKeepAwake(false)
                     self.clipboardSync.stop()
                     self.cursorMonitor.stop()
                     self.audioPlayer.stop()
@@ -953,15 +967,19 @@ final class AppState {
             }
         }
 
-        capture.onError = { [weak self] err in
+        capture.onError = { [weak self] error in
             Task { @MainActor in
                 guard let self else { return }
-                self.appendLog(L10n.t("Capture error: \(err)", "采集错误: \(err)"))
-                if ScreenCaptureEngine.isScreenCapturePermissionMessage(err) {
-                    self.handleHostScreenPermissionDenied(rawDetail: err)
+                let errDesc = error.localizedDescription
+                self.appendLog(L10n.t("Capture error: \(errDesc)", "采集错误: \(errDesc)"))
+                if ScreenCaptureEngine.isScreenCapturePermissionError(error) {
+                    self.handleHostScreenPermissionDenied(rawDetail: errDesc)
+                } else if ScreenCaptureEngine.isSystemStoppedError(error),
+                          self.scheduleHostCaptureAutoRecovery(reason: errDesc) {
+                    return
                 } else {
-                    self.errorBanner = L10n.t("Screen capture error: \(err)", "屏幕采集异常: \(err)")
-                    self.sendHostCaptureError(code: "capture_failed", message: err)
+                    self.errorBanner = L10n.t("Screen capture error: \(errDesc)", "屏幕采集异常: \(errDesc)")
+                    self.sendHostCaptureError(code: "capture_failed", message: errDesc)
                 }
             }
         }
@@ -1056,11 +1074,62 @@ final class AppState {
 
     func retryHostCapture() {
         screenCaptureTCCFailed = false
+        captureRecoveryTask?.cancel()
+        captureRecoveryTask = nil
+        captureAutoRecoveryTimestamps.removeAll()
         refreshPermissions()
         errorBanner = nil
         if isHosting && isHostRoleActive && sessionState == "connected" {
+            updatePowerAssertions()
+            powerAssertions.wakeDisplay()
+            capture.invalidateContentCache()
             startHostCaptureIfNeeded(preferInPlaceSwitch: false)
         }
+    }
+
+    private func scheduleHostCaptureAutoRecovery(reason: String) -> Bool {
+        guard isHosting && isHostRoleActive && sessionState == "connected" else { return false }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let windowNs: UInt64 = 20_000_000_000
+        captureAutoRecoveryTimestamps.removeAll { nowNs &- $0 > windowNs }
+        guard captureAutoRecoveryTimestamps.count < 3 else { return false }
+        captureAutoRecoveryTimestamps.append(nowNs)
+
+        appendLog(L10n.t(
+            "Screen capture paused by system (\(reason)); waking display and restarting stream…",
+            "系统暂停了屏幕采集（\(reason)），正在唤醒显示器并自动恢复画面…"
+        ))
+        updatePowerAssertions()
+        powerAssertions.wakeDisplay()
+        capture.invalidateContentCache()
+        let gen = hostSessionGen
+        captureRecoveryTask?.cancel()
+        captureRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, self.hostSessionGen == gen,
+                  self.isHosting, self.isHostRoleActive, self.sessionState == "connected" else { return }
+            self.captureRecoveryTask = nil
+            self.startHostCaptureIfNeeded(preferInPlaceSwitch: false)
+        }
+        return true
+    }
+
+    private func waitForDisplayWakeIfAsleep(targetDisplayID: CGDirectDisplayID, gen: UInt64) async {
+        let initialAsleep = ScreenCaptureEngine.isDisplayAsleep(targetDisplayID)
+            || ScreenCaptureEngine.areAllOnlineDisplaysAsleep()
+        guard initialAsleep else { return }
+        updatePowerAssertions()
+        powerAssertions.wakeDisplay()
+        for _ in 0..<25 {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled, self.hostSessionGen == gen,
+                  self.isHostRoleActive, self.sessionState == "connected" else { return }
+            if !ScreenCaptureEngine.isDisplayAsleep(targetDisplayID)
+                && !ScreenCaptureEngine.areAllOnlineDisplaysAsleep() {
+                break
+            }
+        }
+        capture.invalidateContentCache()
     }
 
     private func handleHostScreenPermissionDenied(rawDetail: String) {
@@ -1507,6 +1576,10 @@ final class AppState {
 
     func stopHosting() {
         captureTask?.cancel()
+        captureRecoveryTask?.cancel()
+        captureRecoveryTask = nil
+        captureAutoRecoveryTimestamps.removeAll()
+        powerAssertions.setLockScreenKeepAwake(false)
         matchResolutionTask?.cancel()
         matchResolutionTask = nil
         resetDynamicScale()
@@ -1673,6 +1746,10 @@ final class AppState {
         guard isHostRoleActive else { return }
         bridge.sendControlJSON("{\"type\":\"bye\"}")
         captureTask?.cancel()
+        captureRecoveryTask?.cancel()
+        captureRecoveryTask = nil
+        captureAutoRecoveryTimestamps.removeAll()
+        powerAssertions.setLockScreenKeepAwake(false)
         matchResolutionTask?.cancel()
         matchResolutionTask = nil
         resetDynamicScale()
@@ -1853,6 +1930,8 @@ final class AppState {
             await previousCapture?.value
             guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else { return }
             do {
+                await waitForDisplayWakeIfAsleep(targetDisplayID: hostActiveDisplayID, gen: gen)
+                guard !Task.isCancelled, self.hostSessionGen == gen, isHostRoleActive, sessionState == "connected" else { return }
                 await refreshLocalDisplays()
                 if hostDisplays.isEmpty && headlessVirtualDisplay && VirtualDisplayManager.isSupported {
                     if let vid = virtualDisplay.createOrUpdate(logicalWidth: 1920, logicalHeight: 1200, hiDPI: true, refreshRate: 60.0) {
@@ -1938,6 +2017,9 @@ final class AppState {
             } catch {
                 if ScreenCaptureEngine.isScreenCapturePermissionError(error) {
                     handleHostScreenPermissionDenied(rawDetail: error.localizedDescription)
+                } else if ScreenCaptureEngine.isTransientDisplayWakeError(error),
+                          scheduleHostCaptureAutoRecovery(reason: error.localizedDescription) {
+                    return
                 } else {
                     let msg = L10n.t("Failed to start capture: \(error.localizedDescription)", "屏幕采集启动失败: \(error.localizedDescription)")
                     errorBanner = msg

@@ -9,7 +9,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     /// `(pixelBuffer, pts, dirtyRatio, displayTimeNs, captureArrivalNs)`
     var onPixelBuffer: ((CVPixelBuffer, CMTime, Double, UInt64, UInt64) -> Void)?
     var onAudioBuffer: ((CMSampleBuffer) -> Void)?
-    var onError: ((String) -> Void)?
+    var onError: ((any Error) -> Void)?
 
     private struct AppliedStreamConfig: Equatable {
         var displayID: CGDirectDisplayID
@@ -41,6 +41,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
     private let cacheLock = NSLock()
     private var stream: SCStream?
+    private var activeStreamID: ObjectIdentifier?
     private var appliedConfig: AppliedStreamConfig?
     private var snapshotContext: SnapshotContext?
     private var cachedContent: SCShareableContent?
@@ -182,12 +183,35 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         CGRequestScreenCaptureAccess()
     }
 
+    static func isDisplayAsleep(_ displayID: CGDirectDisplayID) -> Bool {
+        CGDisplayIsAsleep(displayID) != 0
+    }
+
+    static func areAllOnlineDisplaysAsleep() -> Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success, count > 0 else { return false }
+        return ids.prefix(Int(count)).allSatisfy { CGDisplayIsAsleep($0) != 0 }
+    }
+
     /// Detects ScreenCaptureKit TCC / Screen Recording denial (`SCStreamError.userDeclined`, -3801)
     /// even when `CGPreflightScreenCaptureAccess()` returns a stale `true` after an app upgrade.
+    /// Non-permission `SCStreamErrorDomain` codes (e.g. `-3821 systemStoppedStream`, `-3814 noDisplayList`,
+    /// `-3802 failedToStart`) are strictly excluded so localized Chinese descriptions containing "捕捉"
+    /// never trigger a false permission error.
     static func isScreenCapturePermissionError(_ error: any Error) -> Bool {
         let ns = error as NSError
-        if ns.domain == SCStreamErrorDomain && ns.code == SCStreamError.userDeclined.rawValue {
-            return true
+        if ns.domain == SCStreamErrorDomain {
+            return ns.code == SCStreamError.userDeclined.rawValue
+        }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+            if underlying.domain == SCStreamErrorDomain {
+                return underlying.code == SCStreamError.userDeclined.rawValue
+            }
+            if isScreenCapturePermissionError(underlying) {
+                return true
+            }
         }
         return isScreenCapturePermissionMessage(error.localizedDescription)
     }
@@ -195,13 +219,33 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     static func isScreenCapturePermissionMessage(_ text: String) -> Bool {
         let lower = text.lowercased()
         return lower.contains("tcc")
-            || lower.contains("declined")
             || lower.contains("user declined")
+            || lower.contains("declined")
             || lower.contains("not permitted")
-            || lower.contains("screen recording")
+            || lower.contains("permission denied")
             || text.contains("拒绝")
-            || text.contains("捕捉")
-            || text.contains("录屏")
+            || text.contains("没有权限")
+            || text.contains("无权限")
+    }
+
+    static func isSystemStoppedError(_ error: any Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == SCStreamErrorDomain && ns.code == SCStreamError.systemStoppedStream.rawValue
+    }
+
+    static func isTransientDisplayWakeError(_ error: any Error) -> Bool {
+        let ns = error as NSError
+        guard ns.domain == SCStreamErrorDomain else { return false }
+        switch ns.code {
+        case SCStreamError.systemStoppedStream.rawValue,
+             SCStreamError.noDisplayList.rawValue,
+             SCStreamError.noCaptureSource.rawValue,
+             SCStreamError.failedApplicationConnectionInterrupted.rawValue,
+             SCStreamError.failedToStart.rawValue:
+            return true
+        default:
+            return false
+        }
     }
 
     private func buildStreamConfig(display: SCDisplay, config: QualityConfig, use10Bit: Bool, use444: Bool = false, showsCursor: Bool, capturesAudio: Bool) -> (SCStreamConfiguration, UInt32, Bool) {
@@ -381,6 +425,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             let (sc, w, h, fps, isNative, filter, streamCfg, key) = try makeStream(from: content)
             setCadence(fps, nativeRefresh: isNative, for: sc, clearLatestFrame: true)
             cacheLock.withLock {
+                activeStreamID = ObjectIdentifier(sc)
                 snapshotContext = SnapshotContext(
                     streamID: ObjectIdentifier(sc),
                     filter: filter,
@@ -404,6 +449,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             }
             return (w, h, fps)
         } catch {
+            cacheLock.withLock {
+                activeStreamID = nil
+                snapshotContext = nil
+            }
             guard usedCache else { throw error }
             // Stale cached SCShareableContent: refresh once and retry cleanly.
             let fresh = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -412,6 +461,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             let (sc, w, h, fps, isNative, filter, streamCfg, key) = try makeStream(from: fresh)
             setCadence(fps, nativeRefresh: isNative, for: sc, clearLatestFrame: true)
             cacheLock.withLock {
+                activeStreamID = ObjectIdentifier(sc)
                 snapshotContext = SnapshotContext(
                     streamID: ObjectIdentifier(sc),
                     filter: filter,
@@ -423,7 +473,15 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     use444: use444
                 )
             }
-            try await sc.startCapture()
+            do {
+                try await sc.startCapture()
+            } catch {
+                cacheLock.withLock {
+                    activeStreamID = nil
+                    snapshotContext = nil
+                }
+                throw error
+            }
             self.stream = sc
             self.appliedConfig = key
             return (w, h, fps)
@@ -556,7 +614,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         guard let sc = stream else { return }
         stream = nil
         appliedConfig = nil
-        cacheLock.withLock { snapshotContext = nil }
+        cacheLock.withLock {
+            activeStreamID = nil
+            snapshotContext = nil
+        }
         setCadence(0, nativeRefresh: false, for: nil, clearLatestFrame: true)
         try? await sc.stopCapture()
     }
@@ -790,6 +851,12 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        onError?(error.localizedDescription)
+        let isCurrent = cacheLock.withLock {
+            guard activeStreamID == ObjectIdentifier(stream) else { return false }
+            activeStreamID = nil
+            return true
+        }
+        guard isCurrent else { return }
+        onError?(error)
     }
 }
